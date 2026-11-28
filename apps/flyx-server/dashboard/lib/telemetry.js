@@ -3,6 +3,7 @@
 // and ten minutes of the server's per-second counts (tokens out, prompt tokens computed, rounds verified, their drafts
 // and the drafts accepted).  The page draws from `live` on every change.
 import { headers } from "./api.js";
+import { api } from "./base.js";
 
 export const ttftSeconds = (r) => Number.isFinite(r.ttft_ms) && r.ttft_ms >= 0 ? r.ttft_ms / 1000 : null;
 // A finished request's prompt tokens computed (not reused) a second, up to its first token; null when none were.
@@ -66,7 +67,7 @@ function away(msg) {
 export async function poll() {
   let r;
   try {
-    r = await fetch("/v1/telemetry?recent=40", { headers: headers(), cache: "no-store" });
+    r = await fetch(api("v1/telemetry?recent=40"), { headers: headers(), cache: "no-store" });
   } catch (e) {
     return away("The server does not answer: stopped, or restarting. Retrying.");
   }

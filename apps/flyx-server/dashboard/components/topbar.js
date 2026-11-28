@@ -110,7 +110,7 @@ export function TopBar({ title, go }) {
   return html`
     <header class="topbar">
       <a class="word" href="#overview" aria-label="FLYX" onClick=${(e) => { e.preventDefault(); go("overview"); }}>
-        <img src=${"/dashboard/brand/flyx-lockup" + (shownTheme() === "dark" ? "-dark" : "") + ".svg"} alt="" width="102" height="24"/></a>
+        <img src=${"brand/flyx-lockup" + (shownTheme() === "dark" ? "-dark" : "") + ".svg"} alt="" width="102" height="24"/></a>
       <span class="sep">/</span><h1 class="crumb" id="page-title">${t(title)}</h1>
       <div class="right">
         <${ModelMenu} go=${go}/>

@@ -684,7 +684,7 @@ def dashboard_checks(cl: Client):
 
     for path, accept in (("/", "text/html,application/xhtml+xml,*/*;q=0.8"), ("/dashboard", "*/*"), ("/dashboard/", "*/*")):
         st, ct, body = fetch(path, accept)
-        check(st == 200 and ct.startswith("text/html") and "/dashboard/app.js" in body and body.rstrip().endswith("</html>"),
+        check(st == 200 and ct.startswith("text/html") and "app.js" in body and body.rstrip().endswith("</html>"),
               f"GET {path} for {accept.split(',')[0]}: the page", f"{st} {ct}")
     for path in ("/dashboard/app.js", "/dashboard/lib/telemetry.js", "/dashboard/vendor/preact.module.js",
                  "/dashboard/vendor/hooks.module.js", "/dashboard/vendor/htm.module.js"):
