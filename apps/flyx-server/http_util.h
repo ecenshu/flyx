@@ -72,7 +72,7 @@ struct PathSafetyProbe {
 
 std::string ascii_lower(std::string_view s);
 
-// Bearer token or x-api-key, when the server has a key.
+// Bearer token, Basic auth with empty username and the key as password, or x-api-key, when the server has a key.
 bool authorized(const Server& s, const httplib::Request& req);
 // Unified management access policy check.
 bool has_access(const Server& s, const httplib::Request& req, Access level);

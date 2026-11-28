@@ -769,6 +769,33 @@ bool browser_request_safe(const Server& s, const httplib::Request& req) {
 namespace {
 
 // Whether `given` is the key, in a time that does not tell how much of it matched.
+static bool base64_decode(std::string_view in, std::string* out) {
+  auto val = [](char c) -> int {
+    if (c >= 'A' && c <= 'Z') return c - 'A';
+    if (c >= 'a' && c <= 'z') return c - 'a' + 26;
+    if (c >= '0' && c <= '9') return c - '0' + 52;
+    if (c == '+') return 62;
+    if (c == '/') return 63;
+    return -1;
+  };
+  std::string out_str;
+  int acc = 0, bits = 0;
+  for (char c : in) {
+    if (c == '=') break;
+    const int v = val(c);
+    if (v < 0) return false;
+    acc = (acc << 6) | v;
+    bits += 6;
+    if (bits >= 8) {
+      bits -= 8;
+      out_str.push_back(static_cast<char>((acc >> bits) & 0xff));
+    }
+  }
+  if (bits > 0) return false;
+  *out = out_str;
+  return true;
+}
+
 bool same_key(std::string_view given, std::string_view key) {
   unsigned char diff = given.size() == key.size() ? 0 : 1;
   for (size_t i = 0; i < key.size(); ++i)
@@ -794,8 +821,18 @@ bool authorized(const Server& s, const httplib::Request& req) {
   if (s.cfg.api_key.empty()) return true;
   if (same_key(req.get_header_value("x-api-key"), s.cfg.api_key)) return true;
   const std::string auth = req.get_header_value("Authorization");
-  return auth.size() > 7 && iequals(std::string_view(auth).substr(0, 7), "Bearer ") &&
-         same_key(std::string_view(auth).substr(7), s.cfg.api_key);
+  if (auth.size() > 7 && iequals(std::string_view(auth).substr(0, 7), "Bearer ") &&
+      same_key(std::string_view(auth).substr(7), s.cfg.api_key)) return true;
+  // Basic auth with empty username and the api key as password.
+  if (auth.size() > 6 && iequals(std::string_view(auth).substr(0, 6), "Basic ")) {
+    std::string decoded;
+    if (base64_decode(std::string_view(auth).substr(6), &decoded)) {
+      const auto colon = decoded.find(':');
+      if (colon != std::string::npos && decoded.substr(0, colon).empty() &&
+          same_key(std::string_view(decoded).substr(colon + 1), s.cfg.api_key)) return true;
+    }
+  }
+  return false;
 }
 
 bool has_access(const Server& s, const httplib::Request& req, Access level) {
