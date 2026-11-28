@@ -1,5 +1,6 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // The server's API as the page calls it, with the API key if one was given, and the viewer's own settings.
+import { api } from "./base.js";
 
 // Per-viewer conveniences only (the page, the language, the theme, the sidebar): the page works without storage.
 export const saved = {
@@ -34,7 +35,7 @@ const message = (r, j) => (j && j.error && j.error.message) || "HTTP " + r.statu
 
 // A GET whose answer is JSON; an error answer throws with the server's message.
 export async function getJson(path) {
-  const r = await fetch(path, { headers: headers(), cache: "no-store" });
+  const r = await fetch(api(path), { headers: headers(), cache: "no-store" });
   const j = await r.json().catch(() => null);
   if (!r.ok) throw new Error(message(r, j));
   return j;
@@ -44,7 +45,7 @@ export async function getJson(path) {
 export async function call(method, path, body) {
   let r;
   try {
-    r = await fetch(path, {
+    r = await fetch(api(path), {
       method, headers: headers(body === undefined ? {} : { "Content-Type": "application/json" }),
       body: body === undefined ? undefined : JSON.stringify(body),
     });

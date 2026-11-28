@@ -3,6 +3,7 @@
 // that shows one request as a conversation, or its JSON.  Without the log, the list is telemetry's recent requests.
 import { html, useState, useEffect, useRef, useLayoutEffect } from "../lib/html.js";
 import { headers } from "../lib/api.js";
+import { api } from "../lib/base.js";
 import { t } from "../lib/i18n.js";
 import { fmt, secs, clock } from "../lib/format.js";
 import { Icon, statusName } from "../lib/ui.js";
@@ -70,7 +71,7 @@ export function Requests({ active, openId, select }) {
     let timer;
     async function refresh() {
       try {
-        const r = await fetch("/v1/requests?limit=50", {
+        const r = await fetch(api("v1/requests?limit=50"), {
           headers: headers(etag.current ? { "If-None-Match": etag.current } : {}),
           cache: "no-store", signal: controller.signal,
         });

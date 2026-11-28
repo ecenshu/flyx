@@ -172,7 +172,7 @@ def check_light(page, shots):
     assert tokens(page, PAPER) == PAPER, tokens(page, PAPER)
     assert background(page, "body") == rgb(PAPER["--frame"])
     assert page.evaluate("getComputedStyle(document.documentElement).colorScheme") == "light"
-    expect(page.locator(".word img")).to_have_attribute("src", "/dashboard/brand/flyx-lockup.svg")
+    expect(page.locator(".word img")).to_have_attribute("src", "brand/flyx-lockup.svg")
     expect(page.locator("#theme use")).to_have_attribute("href", "#i-sun")
     assert inked(page, "canvas.spark", rgb(PAPER["--chart"])), "the sparkline is not in the light theme's colour"
     for (cls, prop, light, _), got in zip(STATE_FILLS, state_fills(page)):
@@ -190,7 +190,7 @@ def check_dark(page, shots):
     expect(html).to_have_attribute("data-theme", "dark")
     assert saved_theme(page) == "dark"
     assert page.evaluate("getComputedStyle(document.documentElement).colorScheme") == "dark"
-    expect(page.locator(".word img")).to_have_attribute("src", "/dashboard/brand/flyx-lockup-dark.svg")
+    expect(page.locator(".word img")).to_have_attribute("src", "brand/flyx-lockup-dark.svg")
     expect(page.locator("#theme use")).to_have_attribute("href", "#i-moon")
 
     tk = {k: rgb(v) for k, v in tokens(page, GROUNDS + ("--text", "--muted", "--faint", "--accent", "--success",

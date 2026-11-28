@@ -3,6 +3,7 @@
 // the newest line.  Only the lines after the last one seen are asked for.
 import { html, memo, useState, useEffect, useRef, useLayoutEffect } from "../lib/html.js";
 import { headers } from "../lib/api.js";
+import { api } from "../lib/base.js";
 import { t, currentLang } from "../lib/i18n.js";
 import { fmt } from "../lib/format.js";
 import { Icon } from "../lib/ui.js";
@@ -46,7 +47,7 @@ export function Logs({ active }) {
     if (busy.current) return;
     busy.current = true;
     try {
-      const r = await fetch("/v1/logs?after=" + next.current + "&limit=2000", { headers: headers(), cache: "no-store" });
+      const r = await fetch(api("v1/logs?after=" + next.current + "&limit=2000"), { headers: headers(), cache: "no-store" });
       if (r.status === 401 || r.status === 403)
         return setNote("The log is for this machine, with --api-key, or with --no-auth on a trusted LAN.");
       if (r.status === 404) return setNote("This server keeps no system log.");
