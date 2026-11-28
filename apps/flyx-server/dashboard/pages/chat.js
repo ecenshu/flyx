@@ -4,6 +4,7 @@
 // kept in this browser (lib/chats.js); the history button at the top right lists them.
 import { html, useState, useEffect, useRef, useLayoutEffect } from "../lib/html.js";
 import { headers } from "../lib/api.js";
+import { api } from "../lib/base.js";
 import { t } from "../lib/i18n.js";
 import { fmt, ktok, secs, ago } from "../lib/format.js";
 import { Icon, CopyButton, confirmBox } from "../lib/ui.js";
@@ -283,7 +284,7 @@ export function Chat({ active, showModel }) {
     const t0 = performance.now();
     let first = 0, reply = "", thinking = "", usage = null, id = "";
     try {
-      const r = await fetch("/v1/chat/completions", {
+      const r = await fetch(api("v1/chat/completions"), {
         method: "POST", signal: controller.current.signal, headers: headers({ "Content-Type": "application/json" }),
         body: JSON.stringify({ model: (live.last && live.last.model && live.last.model.id) || "", messages: turns, stream: true,
                                stream_options: { include_usage: true }, chat_template_kwargs: { enable_thinking: think } }),
