@@ -19,8 +19,10 @@
 // none | fetching | loading | ready | failed, progress, error; model is null while none is served).
 #include <algorithm>
 
+#include "apps/common/chat_options.h"
 #include "apps/common/version.h"
 #include "apps/flyx-server/agent_launch.h"
+#include "apps/flyx-server/gpu_apps.h"
 #include "apps/flyx-server/server.h"
 #include "core/os/os.h"
 #include "core/plan/budget.h"
@@ -28,6 +30,15 @@
 namespace flyx::server {
 
 namespace {
+
+// What a request that names no thinking mode gets, as inference resolves it from the server's defaults
+// (resolve_chat_options: --no-think, --chat-template-kwargs' enable_thinking, a reasoning_effort of "none"); null where
+// the defaults say nothing of either, the chat template's own default then deciding.
+ojson thinking_default(const ojson& defaults) {
+  if (!defaults.is_object() || (!defaults.contains("enable_thinking") && !defaults.contains("reasoning_effort")))
+    return nullptr;
+  return apps::resolve_chat_options(defaults, ojson::object()).enable_thinking;
+}
 
 const char* phase_name(TelemetrySnapshot::Phase p) {
   switch (p) {
@@ -67,10 +78,18 @@ ojson snapshot_json(const Server& s, int recent) {
   if (served.sched) {
     served.sched->telemetry(&t, &d, &device_ok);
   } else {  // no model: none named yet, or one being fetched or loaded (the "load" object says which)
+    s.host->telemetry(&t);  // what the models before counted
     t.loaded = false;
     t.phase = TelemetrySnapshot::kUnloaded;
-    t.started_at = s.started_at;
+    // The GPU's live figures all the same, from NVML alone (nvml_device_stats): no backend call, which would make a
+    // CUDA context and hold GPU memory a server without a model has given back.  The device the start-up probe
+    // found, else the one the models before ran on.
+    const std::string hint = s.device_probe.is_object() ? s.device_probe.value("name", t.model.device) : t.model.device;
+    std::string name;
+    device_ok = nvml_device_stats(hint, &d, &name);
+    if (device_ok) t.model.device = name;
   }
+  t.started_at = s.started_at;  // the server's, not the served model's
   const double now = os::unix_seconds();
   const auto& m = t.model;
 
@@ -92,6 +111,7 @@ ojson snapshot_json(const Server& s, int recent) {
     model["max_sessions"] = m.max_sessions;
     model["memory"] = m.memory;
     model["load_s"] = m.load_s;
+    model["loaded_at"] = t.loaded_at;  // the figures of "the last request" are of requests since
     ojson deg = ojson::array();
     for (const LoadAdjustment& a : m.load_adjustments)
       deg.push_back({{"kind", a.kind}, {"from", a.from}, {"to", a.to}, {"detail", a.detail}});
@@ -132,8 +152,8 @@ ojson snapshot_json(const Server& s, int recent) {
   for (const auto& sl : t.sessions) sessions.push_back({{"id", sl.id}, {"tokens", sl.tokens}});
   ojson device = served.sched ? ojson(nullptr) : s.device_probe;  // no model: what the start-up probe found
   if (!served.sched && device.is_object()) {
-    const uint64_t fresh = s.probe_mem_used.load(std::memory_order_relaxed);
-    if (fresh > 0) device["mem_used"] = fresh;
+    const int64_t fresh = s.probe_mem_used.load(std::memory_order_relaxed);  // -1: no reading (0 is one)
+    if (fresh >= 0) device["mem_used"] = fresh;
   }
   if (device_ok) {
     device = {{"name", m.device},
@@ -192,8 +212,10 @@ ojson snapshot_json(const Server& s, int recent) {
           {"server", {{"name", "flyx-server"}, {"version", apps::kVersion}, {"pid", os::process_id()}, {"started_at", t.started_at},
                       {"uptime_s", now - t.started_at}, {"api_key_required", !s.cfg.api_key.empty()},
                       {"agent_launch", os::shell_window_supported() ? ojson(launch_agents()) : ojson::array()},
+                      {"enable_thinking", thinking_default(s.cfg.chat_defaults)},
                       {"cors", {{"loopback", s.cfg.cors_loopback}, {"any", s.cfg.cors_any}, {"origins", s.cfg.cors_origins}}}}},
           {"model", model},
+          {"sampling_defaults", served.sampling ? ojson(served.sampling->describe()) : ojson(nullptr)},
           {"state", state},
           {"rates", {{"decode_tok_s", t.decode_tok_s},
                      {"tokens_per_round", known(t.window_tokens_per_round)},

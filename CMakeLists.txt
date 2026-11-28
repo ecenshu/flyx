@@ -1,6 +1,6 @@
 # Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 cmake_minimum_required(VERSION 3.24)
-project(flyx VERSION 0.2.1 LANGUAGES C CXX)
+project(flyx VERSION 0.2.2 LANGUAGES C CXX)
 
 option(FLYX_CUDA "Build the CUDA backend (needs CUDA 13)" ON)
 option(FLYX_TESTS "Build tests" ON)
@@ -168,6 +168,7 @@ add_library(flyx_core STATIC
   core/hub/hub_fetch.cpp
   core/hub/sha256.cpp
   core/modelfile/modelfile.cpp
+  core/modelfile/sampling.cpp
   core/modelfile/flyx_format.cpp
   core/modelfile/gguf_format.cpp
   core/modelfile/drafter_dir.cpp
@@ -186,6 +187,7 @@ add_library(flyx_core STATIC
   core/exec/generation.cpp
   core/exec/request.cpp
   core/exec/reply_text.cpp
+  core/exec/thinking_budget.cpp
   core/exec/scheduler.cpp
   core/exec/telemetry.cpp
   core/resources/ledger.cpp
@@ -208,6 +210,7 @@ add_library(flyx_models OBJECT models/model.cpp models/dv.cpp
             models/drafters/dflash2.cpp models/drafters/dspark.cpp models/drafters/dspine.cpp
             models/drafters/eagle4.cpp
             models/drafters/registry.cpp models/llama/llama.cpp models/qwen35/qwen35.cpp models/inkling2/inkling2.cpp
+            models/qwen4exp/qwen4exp.cpp
             models/vision/preprocess.cpp
             models/formats/formats.cpp models/formats/pytext.cpp models/formats/calls.cpp
             models/formats/tags.cpp models/formats/grammar.cpp models/formats/qwen35.cpp models/formats/inkling2.cpp)
@@ -257,8 +260,9 @@ set(FLYX_CLI_SOURCES
     apps/flyx-server/telemetry.cpp apps/flyx-server/model_host.cpp apps/flyx-server/manage.cpp
     apps/flyx-server/request_log.cpp apps/flyx-server/system_log.cpp apps/flyx-server/agent_launch.cpp
     apps/flyx-server/gpu_apps.cpp apps/flyx-server/network.cpp apps/flyx-server/drafter_speeds.cpp
+    apps/flyx-server/hub_search.cpp
     ${FLYX_DASHBOARD_CPP}
-    apps/common/engine_flags.cpp apps/common/numbers.cpp apps/common/model_source.cpp)
+    apps/common/sampling_defaults.cpp apps/common/engine_flags.cpp apps/common/numbers.cpp apps/common/model_source.cpp)
 set(FLYX_CLI_LIBRARIES flyx_core Threads::Threads)
 if(WIN32)
   list(APPEND FLYX_CLI_SOURCES apps/flyx-cli/flyx.rc)

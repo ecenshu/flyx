@@ -39,6 +39,7 @@ struct Meter {  // bytes of all the files of one fetch, for its progress reports
   std::atomic<uint64_t> done{0};
   uint64_t total = 0;
   std::string file;
+  bool fetched = false;  // a file is being, or was, fetched (Progress::fetched)
   double last_ms = 0, rate = 0;
   uint64_t last_bytes = 0;
   void report(bool checking, bool force = false) {
@@ -50,7 +51,7 @@ struct Meter {  // bytes of all the files of one fetch, for its progress reports
       rate = rate > 0 ? 0.7 * rate + 0.3 * r : r;
     }
     last_ms = now, last_bytes = d;
-    fn(Progress{file, d, total, rate, checking});
+    fn(Progress{file, d, total, rate, checking, fetched});
   }
 };
 
@@ -657,6 +658,21 @@ bool read_text(const Repo& r, const RepoFile& f, uint64_t max, std::string* text
   return true;
 }
 
+std::string gguf_prefix(const Repo& r, const RepoFile& f, const PathAllowFn& allow_path) {
+  if (r.from_cache || offline() || !f.size) return {};
+  fs::path local;
+  os::HttpGet g;
+  std::string prefix, ignored;
+  if (!file_of(r, f, &local, &g, &ignored) || (allow_path && !allow_path(from_path(local)))) return {};
+  const size_t bytes = size_t(std::min<uint64_t>(f.size, 64 << 10));
+  g.ranged = true;
+  g.last = bytes - 1;
+  int status = 0;
+  if (!os::http_get_text(g, &prefix, &status, &ignored, bytes) || prefix.size() != bytes ||
+      (status != 206 && !(status == 200 && bytes == f.size))) return {};
+  return prefix;
+}
+
 bool safetensors_header(const Repo& r, const RepoFile& f, std::string* header, std::string* err,
                         const PathAllowFn& allow_path) {
   fs::path local;
@@ -807,6 +823,7 @@ bool fetch(const Repo& r, const std::vector<RepoFile>& files, std::vector<std::s
         if (!has_room(r, blobs, missing, err)) return false;
         checked_space = true;
       }
+      meter.fetched = true;
       if (!fetch_blob(r, *f, blob, &meter, stop, err)) return false;
     }
     if (!detail::place(blob, dst, err)) return false;

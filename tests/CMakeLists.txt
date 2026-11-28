@@ -226,10 +226,22 @@ flyx_add_unit_test(reply_text_test core/exec/reply_text_test.cpp)
 flyx_add_unit_test(chooser_test core/speculation/chooser_test.cpp)
 flyx_add_unit_test(calibrate_test core/speculation/calibrate_test.cpp)
 flyx_add_unit_test(round_costs_test core/speculation/round_costs_test.cpp)
+flyx_add_unit_test(thinking_budget_test core/exec/thinking_budget_test.cpp)
 flyx_add_unit_test(budget_test core/plan/budget_test.cpp)
 flyx_add_unit_test(golden_test e2e/golden_test.cpp)
 flyx_add_unit_test(gguf_test core/modelfile/gguf_test.cpp)
 flyx_add_unit_test(ggml_test ops/dtype/ggml_test.cpp)
+flyx_add_unit_test(qwen4exp_ops_test ops/ple/qwen4exp_test.cpp)
+add_test(NAME qwen4exp_ops COMMAND qwen4exp_ops_test)
+flyx_add_unit_test(packed_rows_test backends/common/packed_rows_test.cpp)
+add_test(NAME packed_rows COMMAND packed_rows_test)
+flyx_add_unit_test(qwen4exp_e2e_test e2e/qwen4exp_test.cpp)
+add_dependencies(qwen4exp_e2e_test flyx-cpu_ref)
+set(qwen4exp_assets ${CMAKE_BINARY_DIR}/qwen4exp)
+add_test(NAME make_qwen4exp COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/e2e/make_qwen4exp.py ${qwen4exp_assets})
+set_tests_properties(make_qwen4exp PROPERTIES FIXTURES_SETUP qwen4exp_models LABELS tiny)
+add_test(NAME qwen4exp_cpu_ref COMMAND qwen4exp_e2e_test ${qwen4exp_assets})
+set_tests_properties(qwen4exp_cpu_ref PROPERTIES FIXTURES_REQUIRED qwen4exp_models LABELS golden)
 flyx_add_unit_test(sums_test ops/sums_test.cpp)
 flyx_add_unit_test(dv_tree_test ops/draft/dv_tree_test.cpp)
 flyx_add_unit_test(canvas_test ops/canvas/canvas_test.cpp)
@@ -249,6 +261,10 @@ add_dependencies(inkling2_test flyx-cpu_ref)
 flyx_register_test(inkling2_cpu_ref inkling2_test ${CMAKE_BINARY_DIR}/inkling2_assets/cpu_ref cpu_ref)
 set_tests_properties(inkling2_cpu_ref PROPERTIES FIXTURES_SETUP inkling2_models)
 
+flyx_add_unit_test(sampling_defaults_test apps/common/sampling_defaults_test.cpp)
+target_sources(sampling_defaults_test PRIVATE ${CMAKE_SOURCE_DIR}/apps/common/sampling_defaults.cpp)
+flyx_register_test(sampling_defaults sampling_defaults_test)
+
 add_executable(numbers_test apps/common/numbers_test.cpp ${CMAKE_SOURCE_DIR}/apps/common/numbers.cpp)
 target_include_directories(numbers_test PRIVATE ${CMAKE_SOURCE_DIR})
 add_executable(model_source_test apps/common/model_source_test.cpp ${CMAKE_SOURCE_DIR}/apps/common/model_source.cpp)
@@ -257,6 +273,8 @@ add_executable(known_drafters_test apps/common/known_drafters_test.cpp ${CMAKE_S
 target_link_libraries(known_drafters_test PRIVATE flyx_core)
 add_executable(drafter_speeds_test apps/flyx-server/drafter_speeds_test.cpp ${CMAKE_SOURCE_DIR}/apps/flyx-server/drafter_speeds.cpp)
 target_link_libraries(drafter_speeds_test PRIVATE flyx_core)
+add_executable(hub_search_test apps/flyx-server/hub_search_test.cpp ${CMAKE_SOURCE_DIR}/apps/flyx-server/hub_search.cpp)
+target_link_libraries(hub_search_test PRIVATE flyx_core Threads::Threads)
 add_executable(strata_snapshot_test backends/cuda/strata_snapshot_test.cpp)
 target_include_directories(strata_snapshot_test PRIVATE ${CMAKE_SOURCE_DIR})
 add_executable(draft_ring_test backends/cuda/draft_ring_test.cpp)
@@ -277,6 +295,7 @@ target_link_libraries(gpu_apps_test PRIVATE flyx_core)
 add_executable(http_util_test apps/flyx-server/http_util_test.cpp
                               ${CMAKE_SOURCE_DIR}/apps/flyx-server/http_util.cpp
                               ${CMAKE_SOURCE_DIR}/apps/flyx-server/model_host.cpp
+                              ${CMAKE_SOURCE_DIR}/apps/common/sampling_defaults.cpp
                               ${CMAKE_SOURCE_DIR}/apps/flyx-server/request_log.cpp
                               ${CMAKE_SOURCE_DIR}/apps/flyx-server/drafter_speeds.cpp
                               ${CMAKE_SOURCE_DIR}/apps/common/model_source.cpp
@@ -289,6 +308,11 @@ target_include_directories(flyx-test-host-kv PRIVATE ${CMAKE_SOURCE_DIR}/include
 set_target_properties(flyx-test-host-kv PROPERTIES PREFIX "lib")
 flyx_add_unit_test(backend_errors_test core/exec/backend_errors_test.cpp flyx-test-host-kv)
 flyx_register_test(backend_errors backend_errors_test)
+set_tests_properties(backend_errors PROPERTIES TIMEOUT 30)
+flyx_add_unit_test(ple_recovery_test core/session/ple_recovery_test.cpp flyx-test-host-kv)
+add_dependencies(ple_recovery_test flyx-cpu_ref)
+add_test(NAME ple_recovery_cpu COMMAND ple_recovery_test ${qwen4exp_assets}/qwen4exp_parent.gguf cpu_ref)
+set_tests_properties(ple_recovery_cpu PROPERTIES FIXTURES_REQUIRED qwen4exp_models LABELS golden)
 flyx_add_unit_test(session_budget_test core/session/budget_test.cpp flyx-test-host-kv)
 add_dependencies(session_budget_test flyx-cpu_ref)
 flyx_add_unit_test(generation_test core/exec/generation_test.cpp flyx-test-host-kv)
@@ -302,6 +326,7 @@ flyx_add_unit_test(scheduler_test core/exec/scheduler_test.cpp flyx-test-host-kv
 # A model switch in flyx serve's host: the server's model host and model sources over the tiny model.
 flyx_add_unit_test(model_host_test apps/flyx-server/model_host_test.cpp flyx-test-host-kv)
 target_sources(model_host_test PRIVATE ${CMAKE_SOURCE_DIR}/apps/flyx-server/model_host.cpp
+                                       ${CMAKE_SOURCE_DIR}/apps/common/sampling_defaults.cpp
                                        ${CMAKE_SOURCE_DIR}/apps/common/model_source.cpp
                                        ${CMAKE_SOURCE_DIR}/apps/common/numbers.cpp
                                        ${CMAKE_SOURCE_DIR}/apps/flyx-server/drafter_speeds.cpp)
@@ -384,12 +409,15 @@ flyx_add_py_test(server_hardening ${CMAKE_CURRENT_SOURCE_DIR}/apps/flyx-server/h
                  ARGS $<TARGET_FILE:flyx-cli> ${ASSETS}/tiny.flyx FIXTURES assets TIMEOUT 120)
 flyx_add_py_test(queued_request_log ${CMAKE_CURRENT_SOURCE_DIR}/apps/flyx-server/queued_request_log.py
                  ARGS $<TARGET_FILE:flyx-cli> ${ASSETS}/tiny.flyx FIXTURES assets TIMEOUT 90)
+flyx_add_py_test(stream_cancel_log ${CMAKE_CURRENT_SOURCE_DIR}/apps/flyx-server/stream_cancel_log.py
+                 ARGS $<TARGET_FILE:flyx-cli> ${ASSETS}/tiny.flyx FIXTURES assets TIMEOUT 90)
 flyx_add_py_test(client_conversations ${CMAKE_CURRENT_SOURCE_DIR}/apps/flyx-server/client_conversations.py
                  ARGS $<TARGET_FILE:flyx-cli> ${ASSETS}/tiny.flyx FIXTURES assets TIMEOUT 90)
 flyx_add_py_test(codex_threads ${CMAKE_CURRENT_SOURCE_DIR}/apps/flyx-server/codex_threads.py
                  ARGS $<TARGET_FILE:flyx-cli> ${ASSETS}/tiny.flyx FIXTURES assets TIMEOUT 90)
 flyx_add_py_test(model_timestamps ${CMAKE_CURRENT_SOURCE_DIR}/apps/flyx-server/model_timestamps.py
-                 ARGS $<TARGET_FILE:flyx-cli> ${ASSETS}/tiny.flyx FIXTURES assets)
+                 ARGS $<TARGET_FILE:flyx-cli> ${ASSETS}/tiny.flyx ${ASSETS}/tiny_draft.flyx ${ASSETS}/tiny_dflash.flyx
+                 FIXTURES assets)
 
 add_test(NAME chat COMMAND chat_test ${ASSETS}/tiny.flyx ${ASSETS}/chat_cases.json
                                      ${CMAKE_SOURCE_DIR}/tests/core/render/templates)
@@ -411,10 +439,16 @@ add_test(NAME peft_dir COMMAND peft_dir_test)
 add_test(NAME flag_numbers COMMAND numbers_test)
 # The DSpark drafter published beside a model, taken by default: beside a GGUF on disk, and in its repository (a
 # Hugging Face cache read offline).
-flyx_register_test(model_source model_source_test)
+flyx_register_test(model_source model_source_test ${CMAKE_BINARY_DIR}/inkling2_assets/cpu_ref)
+set_tests_properties(model_source PROPERTIES FIXTURES_REQUIRED inkling2_models)
+flyx_add_py_test(auto_dspark_fetch ${CMAKE_CURRENT_SOURCE_DIR}/apps/common/auto_dspark_fetch.py
+                 ARGS $<TARGET_FILE:flyx-cli> ${CMAKE_BINARY_DIR}/inkling2_assets/cpu_ref FIXTURES inkling2_models
+                 SKIP_RETURN_CODE 77 TIMEOUT 90)
 add_test(NAME known_drafters COMMAND known_drafters_test)
 set_tests_properties(known_drafters PROPERTIES ENVIRONMENT "HF_HUB_OFFLINE=1")  # no network
 add_test(NAME drafter_speeds COMMAND drafter_speeds_test)
+# GET /v1/hub/search's pages for a query: GGUF repositories and safetensors drafters paged together (a stand-in Hub).
+add_test(NAME hub_search COMMAND hub_search_test)
 add_test(NAME chat_replies COMMAND tags_test)
 # Qwen3.5's own renderer against the Jinja engine on generated conversations, and its calls read back.
 add_test(NAME chat_qwen35 COMMAND qwen35_format_test ${ASSETS}/tiny.flyx
@@ -440,6 +474,8 @@ add_test(NAME round_chooser COMMAND chooser_test)
 add_test(NAME round_costs_plausible COMMAND calibrate_test)
 # Round costs learned from the rounds read, and the controller choosing by them at the context (no model).
 add_test(NAME round_costs_learned COMMAND round_costs_test)
+# A reply's thinking counted, and closed by the format's marker once the budget is spent (no model).
+add_test(NAME thinking_budget COMMAND thinking_budget_test)
 # The memory budget: a context the caller did not ask for shrinks to what fits (no model, no GPU).
 add_test(NAME memory_budget COMMAND budget_test)
 # The round plans: a drafter whose state follows its own rounds (DV) beside plain decoding's and lookup's (pinned:
@@ -493,6 +529,7 @@ flyx_add_py_test(bench_prompts_grammar ${CMAKE_SOURCE_DIR}/tests/apps/flyx-cli/b
 # Two builds' flyx bench --prompts records of one command: the same answers and rounds over the prompts both hold, and
 # what fails (bench/ab/same_runs.py; records made up, no model).
 flyx_add_py_test(same_runs ${CMAKE_SOURCE_DIR}/tests/bench/ab/same_runs_test.py)
+flyx_add_py_test(dashboard_syntax ${CMAKE_CURRENT_SOURCE_DIR}/apps/flyx-server/dashboard_syntax.py SKIP_RETURN_CODE 77)
 flyx_add_py_test(layering ${CMAKE_SOURCE_DIR}/tools/check_layering.py ARGS ${CMAKE_SOURCE_DIR})
 flyx_add_py_test(numerics ${CMAKE_SOURCE_DIR}/tools/check_numerics.py ARGS ${CMAKE_SOURCE_DIR})
 flyx_add_py_test(docs ${CMAKE_SOURCE_DIR}/tools/check_docs.py ARGS ${CMAKE_SOURCE_DIR})
@@ -612,6 +649,12 @@ if(TARGET flyx-cuda)
   add_test(NAME gguf_cuda_unfused COMMAND gguf_e2e_test ${ASSETS} cuda fusion=0)
   add_test(NAME gguf_cuda_pdl COMMAND gguf_e2e_test ${ASSETS} cuda pdl=1)
   add_test(NAME gguf_cuda_no_pdl COMMAND gguf_e2e_test ${ASSETS} cuda pdl=0)
+  add_test(NAME ple_recovery_cuda COMMAND ple_recovery_test ${qwen4exp_assets}/qwen4exp_parent.gguf cuda)
+  set_tests_properties(ple_recovery_cuda PROPERTIES FIXTURES_REQUIRED qwen4exp_models LABELS "gpu;golden")
+  add_test(NAME qwen4exp_cuda COMMAND qwen4exp_e2e_test ${qwen4exp_assets} cuda)
+  set_tests_properties(qwen4exp_cuda PROPERTIES FIXTURES_REQUIRED qwen4exp_models LABELS "gpu;golden")
+  add_test(NAME qwen4exp_cuda_unfused COMMAND qwen4exp_e2e_test ${qwen4exp_assets} cuda unfused)
+  set_tests_properties(qwen4exp_cuda_unfused PROPERTIES FIXTURES_REQUIRED qwen4exp_models LABELS "gpu;golden")
   flyx_add_golden_test(golden_cuda_qwen3_gguf ARGS cuda qwen3 ${ASSETS}/tiny_qwen3_gguf.gguf FIXTURES gguf_assets)
   flyx_add_golden_test(golden_cuda_qwen3_gguf_lora ARGS cuda qwen3_lora ${ASSETS}/tiny_qwen3_gguf.gguf
                        ${ASSETS}/peft_qwen3 FIXTURES gguf_assets)

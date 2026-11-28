@@ -17,6 +17,7 @@
 #include <fstream>
 #include <limits>
 #include <map>
+#include <sstream>
 #include <stdexcept>
 #include <string_view>
 
@@ -134,7 +135,7 @@ class Cursor {
     }
   }
   // A metadata value of GGUF type `type` (0..12; 9 is an array).
-  json value(uint32_t type, int depth = 0) {
+  json value(uint32_t type, bool sampling, int depth = 0) {
     switch (type) {
       case 0: return read<uint8_t>();
       case 1: return read<int8_t>();
@@ -142,9 +143,10 @@ class Cursor {
       case 3: return read<int16_t>();
       case 4: return read<uint32_t>();
       case 5: return read<int32_t>();
-      case 6: return finite(read<float>());
+      case 6: return metadata_number(read<float>(), sampling);
       case 7: {
         const uint8_t b = read<uint8_t>();
+        if (sampling && b > 1) return nullptr;
         if (b > 1) invalid("invalid GGUF boolean");
         return b != 0;
       }
@@ -156,17 +158,22 @@ class Cursor {
         const size_t min_sz = min_elem_bytes(element);
         if (!min_sz || n > remaining() / min_sz) invalid("invalid GGUF array type or length");
         json result = json::array();
-        for (uint64_t i = 0; i < n; ++i) result.push_back(value(element, depth + 1));
+        for (uint64_t i = 0; i < n; ++i) result.push_back(value(element, sampling, depth + 1));
         return result;
       }
       case 10: return read<uint64_t>();
       case 11: return read<int64_t>();
-      case 12: return finite(read<double>());
+      case 12: return metadata_number(read<double>(), sampling);
       default: invalid("unsupported GGUF metadata type " + std::to_string(type));
     }
   }
 
  private:
+  // A malformed optional default is diagnosed by read_model_sampling. Keep strict validation of model metadata.
+  static json metadata_number(double v, bool sampling) {
+    if (sampling && !std::isfinite(v)) return nullptr;
+    return finite(v);
+  }
   static double finite(double v) {
     if (!std::isfinite(v)) invalid("non-finite GGUF metadata number");
     return v;
@@ -558,7 +565,7 @@ ShardHeader parse_shard_header(const uint8_t* data, size_t size, bool allow_zero
     } else {
       const std::string k(key);
       if (h.meta.contains(k)) invalid("empty or duplicate GGUF metadata key");
-      h.meta[k] = r.value(type);
+      h.meta[k] = r.value(type, key.starts_with("general.sampling."));
     }
   }
   h.alignment = h.meta.contains("general.alignment")
@@ -570,7 +577,8 @@ ShardHeader parse_shard_header(const uint8_t* data, size_t size, bool allow_zero
 }
 
 void append_shard_tensors(const uint8_t* data, size_t size, const ShardHeader& h, ModelFile::Contents* result,
-                          bool* quantized) {
+                          bool* quantized, const os::MappedFile* file = nullptr) {
+  if (!h.n_tensors) return;  // A metadata-only split shard has no tensor data section to align.
   Cursor r(data + h.tensor_pos, size - h.tensor_pos);
   struct Entry {
     uint64_t offset;
@@ -627,6 +635,13 @@ void append_shard_tensors(const uint8_t* data, size_t size, const ShardHeader& h
     if (e.offset > size - base || v.nbytes > size - base - e.offset)
       invalid("GGUF tensor outside the file: " + result->names[e.tensor]);
     v.data = data + base + size_t(e.offset);
+    if (file) {
+      v.file = file;
+      v.file_offset = base + e.offset;
+      v.read_at = [](const void* f, uint64_t at, void* dst, size_t bytes) {
+        return static_cast<const os::MappedFile*>(f)->read_at(at, dst, bytes) ? 0 : -1;
+      };
+    }
     ranges.push_back({e.offset, e.offset + v.nbytes});
   }
   std::sort(ranges.begin(), ranges.end());
@@ -703,7 +718,7 @@ bool read_gguf(std::vector<std::unique_ptr<os::MappedFile>>* maps, const std::st
       file_type(initial.meta, need_tokenizer);
       ModelFile::Contents result;
       bool quantized = false;
-      append_shard_tensors((*maps)[0]->data(), (*maps)[0]->size(), initial, &result, &quantized);
+      append_shard_tensors((*maps)[0]->data(), (*maps)[0]->size(), initial, &result, &quantized, (*maps)[0].get());
       finalize_contents(std::move(initial.meta), initial.tok, initial.version, 1, quantized, need_tokenizer, &result);
       *out = std::move(result);
       return true;
@@ -750,7 +765,7 @@ bool read_gguf(std::vector<std::unique_ptr<os::MappedFile>>* maps, const std::st
 
     ModelFile::Contents result;
     bool quantized = false;
-    append_shard_tensors(shards[0]->data(), shards[0]->size(), h0, &result, &quantized);
+    append_shard_tensors(shards[0]->data(), shards[0]->size(), h0, &result, &quantized, shards[0].get());
     for (int i = 1; i < split_count; ++i) {
       ShardHeader hi =
           i == initial_no ? std::move(initial)
@@ -764,7 +779,7 @@ bool read_gguf(std::vector<std::unique_ptr<os::MappedFile>>* maps, const std::st
       if (!hi.meta.contains("split.no") ||
           int(integer(hi.meta.at("split.no"), "split.no", 0, split_count - 1)) != i)
         invalid("shard " + std::to_string(i + 1) + " split.no does not match its index");
-      append_shard_tensors(shards[size_t(i)]->data(), shards[size_t(i)]->size(), hi, &result, &quantized);
+      append_shard_tensors(shards[size_t(i)]->data(), shards[size_t(i)]->size(), hi, &result, &quantized, shards[size_t(i)].get());
     }
     if (expected_tensors >= 0 && int64_t(result.tensors.size()) != expected_tensors)
       invalid("split GGUF tensor count mismatch: header says " + std::to_string(expected_tensors) + ", shards hold " +
@@ -785,7 +800,7 @@ namespace {
 // A GGUF header read sequentially through a buffer, skipping values not needed (such as tokenizer tables).
 class HeaderReader {
  public:
-  explicit HeaderReader(const std::string& path) : f_(os::to_path(path), std::ios::binary), buf_(size_t(1) << 20) {}
+  explicit HeaderReader(std::istream& input) : f_(input), buf_(size_t(1) << 20) {}
   bool read(void* out, size_t n) {
     char* o = static_cast<char*>(out);
     while (n > 0) {
@@ -818,7 +833,7 @@ class HeaderReader {
     if (f_.eof()) f_.clear();
     return len_ > 0;
   }
-  std::ifstream f_;
+  std::istream& f_;
   std::vector<char> buf_;
   size_t at_ = 0, len_ = 0;
 };
@@ -847,13 +862,9 @@ std::string hub_repo_of_url(const std::string& url) {
              : id;
 }
 
-}  // namespace
-
-GgufPeek gguf_peek(const std::string& path, const PathAllowFn& allow_path) {
+GgufPeek read_gguf_peek(std::istream& input) {
   GgufPeek out;
-  const std::string header = gguf_header_path(path);
-  if (allow_path && !allow_path(header)) return out;
-  modelfile::HeaderReader r(header);
+  modelfile::HeaderReader r(input);
   char magic[4];
   uint32_t version = 0;
   if (!r.read(magic, 4) || std::memcmp(magic, "GGUF", 4) != 0 || !r.get(&version) || version < 1 || version > 3)
@@ -925,6 +936,20 @@ GgufPeek gguf_peek(const std::string& path, const PathAllowFn& allow_path) {
   out.mtp_layers = it == layers.end() || it->second < 0 ? 0 : int(std::min<int64_t>(it->second, 1 << 20));
   out.has_markov_context = arch == "dflash" && has_markov;
   return out;
+}
+
+}  // namespace
+
+GgufPeek gguf_peek(const std::string& path, const PathAllowFn& allow_path) {
+  const std::string header = gguf_header_path(path);
+  if (allow_path && !allow_path(header)) return {};
+  std::ifstream input(os::to_path(header), std::ios::binary);
+  return read_gguf_peek(input);
+}
+
+GgufPeek gguf_peek_prefix(std::string prefix) {
+  std::istringstream input(std::move(prefix));
+  return read_gguf_peek(input);
 }
 
 }  // namespace flyx

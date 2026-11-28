@@ -112,6 +112,7 @@ void pause_owned_console() {
                "  --chat-template-kwargs JSON  default chat template variables for every chat request (JSON object)\n"
                "  --keep-billing-header  keep Claude Code's x-anthropic-billing-header line in the system prompt\n"
                "                       (left out by default: it changes on every request and defeats prompt reuse)\n"
+               "  --sampling-profile NAME  thinking (default) or thinking_coding for thinking requests\n"
                "  --temperature T      default sampling for requests that do not set it\n"
                "  --top-p P / --top-k K\n"
                "  --presence-penalty P  default presence penalty (-2..2); without it Qwen3.5's own: 1.5 for\n"
@@ -123,6 +124,9 @@ void pause_owned_console() {
                "  --cors ORIGIN        let the pages of ORIGIN call the API from a browser (repeatable): https://host[:port],\n"
                "                       an extension's origin, null (a page opened from a file); '*': any page; none: not\n"
                "                       even this machine's own pages (localhost), which may by default\n"
+               "  --max-tokens N       the most tokens a reply takes when its request names no limit (default 0: the\n"
+               "                       model's own generation limit if its file has one, else up to the end of the\n"
+               "                       context, as other servers do)\n"
                "  --queue N            requests allowed to wait (default 16)\n"
                "  --queue-timeout S    longest wait in the queue (default 600)\n"
                "  --idle-unload S      free sessions after S idle seconds (default 0 = never)\n"
@@ -191,6 +195,7 @@ struct ServeArgs {
   bool monitor_wanted = true, browser_wanted = true, request_log = true, system_log = true;
   EngineOptions eo;
   SchedulerOptions so;
+  apps::SamplingOverrides sampling;
   Config cfg;
 };
 
@@ -199,7 +204,6 @@ struct ServeArgs {
 ServeArgs parse_args(int argc, char** argv) {
   ServeArgs a;
   a.eo.ctx_max = true;  // default: model's trained context, or the longest GPU and host memory hold
-  apps::SamplingOverrides sampling_overrides;
   bool no_think = false;
   for (int i = 1; i < argc; ++i) {
     const std::string f = argv[i];
@@ -222,7 +226,8 @@ ServeArgs parse_args(int argc, char** argv) {
     else if (f == "--no-think") no_think = true;
     else if (f == "--chat-template-kwargs") a.cfg.chat_defaults = apps::chat_template_kwargs_flag(next());
     else if (f == "--keep-billing-header") a.cfg.keep_billing_header = true;
-    else if (apps::sampling_flag(f, next, &sampling_overrides)) continue;
+    else if (f == "--sampling-profile") a.sampling.thinking_profile = apps::thinking_profile_flag(next());
+    else if (apps::sampling_flag(f, next, &a.sampling)) continue;
     else if (f == "--api-key") a.cfg.api_key = next();
     else if (f == "--no-auth") a.no_auth = true;
     else if (f == "--cors") {
@@ -232,6 +237,7 @@ ServeArgs parse_args(int argc, char** argv) {
       else if (const std::string o = cors_origin_of(v); !o.empty()) a.cfg.cors_origins.push_back(o);
       else bad_usage("--cors " + v + ": an origin (https://host[:port], chrome-extension://ID, null), '*' or none");
     }
+    else if (f == "--max-tokens") a.eo.max_new_tokens = apps::whole_flag("--max-tokens", next(), 0, INT_MAX);
     else if (f == "--queue") a.so.queue_limit = apps::whole_flag("--queue", next(), 1, INT_MAX);
     else if (f == "--queue-timeout") a.so.queue_timeout_ms = apps::whole_flag("--queue-timeout", next(), 1, INT_MAX / 1000) * 1000;
     else if (f == "--idle-unload") a.so.idle_unload_ms = apps::whole_flag("--idle-unload", next(), 0, INT_MAX / 1000) * 1000;
@@ -250,8 +256,6 @@ ServeArgs parse_args(int argc, char** argv) {
     }
   }
   if (no_think) a.cfg.chat_defaults["enable_thinking"] = false;
-  sampling_overrides.apply(&a.cfg.think_defaults);
-  sampling_overrides.apply(&a.cfg.plain_defaults);
   if (a.no_auth && !a.cfg.api_key.empty()) bad_usage("--no-auth cannot be combined with --api-key");
   if (!a.no_auth && a.cfg.api_key.empty()) a.cfg.api_key = apps::api_key_from_env();
   for (const std::string& d : apps::models_dirs_from_env()) a.models_dirs.push_back(d);
@@ -491,7 +495,7 @@ int run(int argc, char** argv) {
         std::fprintf(stderr, "flyx-server: ignoring saved hub_endpoint (%s)\n", ep_err.c_str());
     }
   }
-  ModelHost models(args.so);
+  ModelHost models(args.so, args.sampling);
   EngineOptions start_from = eo;
   start_from.drafter_files.clear();  // the command line's model's own: a model named on the page names its drafters
   start_from.mmproj_file.clear();    // likewise: a model named on the page names its own vision projector
@@ -543,7 +547,7 @@ int run(int argc, char** argv) {
                           {"mem_used", info.mem_total ? ojson(info.mem_total - info.mem_free) : ojson(nullptr)},
                           {"backend", backend}};
       srv.device_reserve_floor = info.reserve_floor;
-      if (info.mem_total) srv.probe_mem_used.store(info.mem_total - info.mem_free, std::memory_order_relaxed);
+      if (info.mem_total) srv.probe_mem_used.store(int64_t(info.mem_total - info.mem_free), std::memory_order_relaxed);
       if (!remembered)
         std::fprintf(stderr, "flyx-server: %s (%s), %.1f GB free\n", info.name, backend.c_str(), info.mem_free / 1e9);
     }
@@ -551,6 +555,37 @@ int run(int argc, char** argv) {
   // Connections past the workers wait for one, as many again at most: more are closed at once, not left to hang.
   http.new_task_queue = [threads = args.threads] { return new httplib::ThreadPool(threads, threads); };
   http.set_payload_max_length(flyx::apps::kHttpMaxPayloadBytes);
+  // What httplib answers itself (no route, a body past the limit, a request it cannot read) in the error body the
+  // API's clients read, as the handlers' own errors are: Anthropic's on its paths, OpenAI's elsewhere.  A response
+  // that already has a body (a handler's error) is left as it is.
+  http.set_error_handler([](const httplib::Request& req, httplib::Response& res) {
+    if (!res.body.empty()) return httplib::Server::HandlerResponse::Unhandled;
+    std::string message;
+    const char* type = "invalid_request_error";
+    switch (res.status) {
+      case 404: message = "no such endpoint: " + req.method + " " + req.path, type = "not_found_error"; break;
+      case 405: message = req.method + " is not allowed on " + req.path; break;
+      case 413:
+        // httplib parses a body named a form into fields before any handler (or the API key's check) runs, so such a
+        // body keeps its 8 KiB limit (CPPHTTPLIB_FORM_URL_ENCODED_PAYLOAD_MAX_LENGTH); curl -d names one so.
+        message = req.get_header_value("Content-Type").rfind("application/x-www-form-urlencoded", 0) == 0
+                      ? "a body sent as application/x-www-form-urlencoded is read up to " +
+                            std::to_string(CPPHTTPLIB_FORM_URL_ENCODED_PAYLOAD_MAX_LENGTH >> 10) +
+                            " KiB: send JSON with Content-Type: application/json"
+                      : "request body larger than " + std::to_string(flyx::apps::kHttpMaxPayloadBytes >> 20) + " MiB";
+        type = "request_too_large";
+        break;
+      case 414: message = "request line too long"; break;
+      case 431: message = "request headers too large"; break;
+      default:
+        message = res.status < 500 ? "malformed HTTP request (a POST needs a Content-Length or a chunked body)"
+                                   : "internal server error";
+        if (res.status >= 500) type = "api_error";
+    }
+    if (req.path.rfind("/v1/messages", 0) == 0) flyx::server::send_anthropic_error(res, res.status, message, type);
+    else flyx::server::send_openai_error(res, res.status, message, type);
+    return httplib::Server::HandlerResponse::Handled;
+  });
   http.set_read_timeout(flyx::apps::kHttpReadTimeoutSec, 0);
   http.set_write_timeout(flyx::apps::kHttpTimeoutSec, 0);
   http.set_pre_routing_handler([&srv](const httplib::Request& req, httplib::Response& res) {

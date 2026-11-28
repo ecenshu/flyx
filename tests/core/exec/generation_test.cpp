@@ -3,8 +3,10 @@
 // 1. Grammar rollback near max_ctx must not launch a speculative round past flyx_room(at, max_ctx).
 // 2. Failed Session::prepare() (rewind error) must reset device and host session state cleanly.
 // 3. Session::tokenize() must not match an empty history_text_ against every subsequent prompt.
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <memory>
 #include <string>
 #include <vector>
@@ -27,6 +29,15 @@ int32_t g_tracked_pos = 0;
 int32_t g_max_ctx = 64;
 bool g_oob_launch = false;
 bool g_fail_rewind = false;
+
+const Engine* sharing_during_launch = nullptr;
+int interrupt_launch(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g) {
+  if (sharing_during_launch) {
+    sharing_during_launch->generation_began();
+    sharing_during_launch->generation_ended();
+  }
+  return g_cpu->launch(p, s, g);
+}
 
 int hook_prefill(flyx_plan* p, flyx_seq* s, const int32_t* t, int32_t n, const flyx_gen_params* g) {
   g_tracked_pos += n;
@@ -310,7 +321,9 @@ void test_empty_history_text_tokenize(const char* model, const flyx_backend_api*
 // lookup, one in flight (each launched with none ahead of it, timed from its launch), and MTP's rounds besides.
 void test_round_costs_learned(const char* model, const flyx_backend_api* cpu) {
   g_cpu = cpu;
-  flyx_test_delegate(cpu);
+  auto delegated = *cpu;
+  delegated.launch = interrupt_launch;
+  flyx_test_delegate(&delegated);
   EngineOptions eo;
   eo.backend = "test-host-kv";
   eo.max_ctx = 512;
@@ -341,6 +354,29 @@ void test_round_costs_learned(const char* model, const flyx_backend_api* cpu) {
     for (size_t k = 0; costs && k < costs->size(); ++k) c.push_back(costs->cost(k, at));
     return c;
   };
+  for (const char* name : {"dspark", "dflash2"}) {
+    Engine parallel;
+    EngineOptions block = eo;
+    block.drafter = name;
+    const auto path = block.drafter == "dspark" ? std::filesystem::path(model).parent_path() / "tiny_dspark.flyx"
+                                                : std::filesystem::path(model);
+    if (!parallel.load(path.string(), block, &err)) { check(false, err); return; }
+    RoundChoice round;
+    round.drafter = 0;
+    check(round.measures_fixed_cost(parallel.model()), block.drafter + " fixed rounds teach fixed costs");
+    round.adaptive = true;
+    check(!round.measures_fixed_cost(parallel.model()), block.drafter + " adaptive rounds pay for the full block");
+  }
+  RoundChoice sequential;
+  sequential.drafter = 0;
+  sequential.adaptive = true;
+  check(sequential.measures_fixed_cost(engine.model()), "stopped MTP rounds teach the verified width's cost");
+  // A wide round's calibrated price can stay at its narrower neighbour's floor even after an observation.
+  // Start below the duration of a cpu_ref round so every timed sample changes the price deterministically.
+  for (RoundCosts* costs : {engine.lookup_costs(), engine.round_costs()}) {
+    if (!costs) { check(false, "missing learned cost table"); return; }
+    costs->reset(std::vector<double>(costs->size(), 0.001), nullptr, 0);
+  }
   const std::vector<double> lookup_before = costs_of(engine.lookup_costs()), before = costs_of(engine.round_costs());
   GenerateResult res;
   const int rc = generate(s, rq, [](std::string_view, const int32_t*, int) { return true; }, &res, &err);
@@ -378,9 +414,118 @@ void test_round_costs_learned(const char* model, const flyx_backend_api* cpu) {
               std::to_string(gb.result().usage.new_tokens) + " tokens" + (ga.failed() ? ", " + ga.error() : "") +
               (gb.failed() ? ", " + gb.error() : ""));
   }
+  sharing_during_launch = &engine;
+  const int interrupted = generate(a, rq, [](std::string_view, const int32_t*, int) { return true; }, &res, &err);
+  sharing_during_launch = nullptr;
+  check(interrupted == 0 && res.usage.rounds > 2 && costs_of(engine.round_costs()) == shared &&
+            costs_of(engine.lookup_costs()) == lookup_shared, "overlap entirely inside backend launch excludes its timing");
   check(engine.generations() == 0, "none under way after");
   check(costs_of(engine.round_costs()) == shared && costs_of(engine.lookup_costs()) == lookup_shared,
         "two generations at once: no round's cost learned");
+}
+
+// A request naming no limit (max_new_tokens 0): the engine's default (EngineOptions::max_new_tokens, serve's
+// --max-tokens), else the end of the context; one that names a limit keeps it.
+void test_default_max_new_tokens(const char* model, const flyx_backend_api* cpu) {
+  g_cpu = cpu;
+  flyx_test_delegate(cpu);
+  auto run = [&](int engine_default, int asked, int* got) {
+    EngineOptions eo;
+    eo.backend = "test-host-kv";
+    eo.max_ctx = 96;
+    eo.speculative = false;
+    eo.max_new_tokens = engine_default;
+    Engine engine;
+    std::string err;
+    if (!engine.load(model, eo, &err)) return check(false, "load engine for the default reply limit: " + err), false;
+    Session s(&engine);
+    if (!s.init(&err)) return check(false, "session init: " + err), false;
+    GenerateRequest rq;
+    rq.prompt = engine.tokenizer().encode("one two three");
+    rq.max_new_tokens = asked;
+    rq.ignore_eos = true;
+    GenerateResult res;
+    if (generate(s, rq, [](std::string_view, const int32_t*, int) { return true; }, &res, &err) != 0)
+      return check(false, "generate: " + err), false;
+    *got = res.usage.new_tokens;
+    return true;
+  };
+  int got = 0;
+  if (run(7, 0, &got)) check(got == 7, "no limit asked: the engine's default, 7 tokens (" + std::to_string(got) + ")");
+  if (run(7, 3, &got)) check(got == 3, "a limit asked: its own, 3 tokens (" + std::to_string(got) + ")");
+  if (run(0, 0, &got))
+    check(got > 7 && got <= 96, "no limit anywhere: up to the context's end (" + std::to_string(got) + " tokens)");
+}
+
+// A thinking budget (GenerateRequest::thinking_budget): the reply thinks that many tokens and then writes the closing
+// marker, with a drafter as without one (the budget is held as a grammar is: a speculative round gives plain
+// decoding's tokens).  The markers here are ordinary words, so the model writes them only when made to.
+void test_thinking_budget(const char* model, const flyx_backend_api* cpu) {
+  g_cpu = cpu;
+  flyx_test_delegate(cpu);
+  constexpr int kBudget = 9, kReply = 40;
+  // A reply from `prompt`: under the budget (budget >= 0) or none; its tokens.
+  auto run = [&](bool speculative, const std::vector<int32_t>* prompt, int budget, int max_new,
+                 std::vector<int32_t>* out, std::vector<int32_t>* base, std::vector<int32_t>* close) {
+    EngineOptions eo;
+    eo.backend = "test-host-kv";
+    eo.max_ctx = 160;
+    eo.speculative = speculative;
+    if (speculative) eo.drafter = "mtp";
+    Engine engine;
+    std::string err;
+    if (!engine.load(model, eo, &err)) return check(false, "load engine for the thinking budget: " + err), false;
+    Session s(&engine);
+    if (!s.init(&err)) return check(false, "session init: " + err), false;
+    GenerateRequest rq;
+    if (prompt) {
+      rq.prompt = *prompt;
+    } else {
+      for (int k = 0; k < 3; ++k) {
+        const auto ids = engine.tokenizer().encode("one two three four five six seven eight ");
+        rq.prompt.insert(rq.prompt.end(), ids.begin(), ids.end());
+      }
+    }
+    if (base) *base = rq.prompt;
+    rq.max_new_tokens = max_new;
+    rq.ignore_eos = true;
+    rq.thinking_budget = budget;
+    rq.thinking_open = engine.tokenizer().encode(" open");
+    rq.thinking_close = engine.tokenizer().encode(" lighthouse harbor");
+    if (close) *close = rq.thinking_close;
+    rq.thinking_inside = true;
+    GenerateResult res;
+    if (generate(s, rq, [](std::string_view, const int32_t*, int) { return true; }, &res, &err) != 0)
+      return check(false, "generate: " + err), false;
+    // The reply: the tokens after the prompt (a drafter's session may hold a round's past the reply's end).
+    const auto from = s.tokens().begin() + long(rq.prompt.size());
+    *out = std::vector<int32_t>(from, from + res.usage.new_tokens);
+    return true;
+  };
+  std::vector<int32_t> plain, spec, base, close;
+  if (!run(false, nullptr, kBudget, kReply, &plain, &base, &close) ||
+      !run(true, nullptr, kBudget, kReply, &spec, nullptr, nullptr))
+    return;
+  const size_t marked = kBudget + close.size();
+  const bool at_budget = plain.size() > marked && std::equal(close.begin(), close.end(), plain.begin() + kBudget);
+  check(at_budget, "the closing marker written right after the " + std::to_string(kBudget) + " tokens of the budget");
+  size_t differ = 0;
+  while (differ < spec.size() && differ < plain.size() && spec[differ] == plain[differ]) ++differ;
+  std::string around;
+  for (size_t k = differ > 2 ? differ - 2 : 0; k < std::min(plain.size(), differ + 3); ++k)
+    around += " " + std::to_string(plain[k]) + "/" + (k < spec.size() ? std::to_string(spec[k]) : "-");
+  check(spec == plain, "a drafter's reply under a thinking budget is plain decoding's (" +
+                           std::to_string(spec.size()) + " and " + std::to_string(plain.size()) +
+                           " tokens; first difference at " + std::to_string(differ) + ", plain/drafted:" + around + ")");
+  if (!at_budget) return;
+  // After the marker the reply goes on as the model would from it: what follows the prompt, the thought and the
+  // marker with no budget (two rounds in flight must not write a second marker, nor drop a token).
+  std::vector<int32_t> head = base, after;
+  head.insert(head.end(), plain.begin(), plain.begin() + long(marked));
+  if (!run(false, &head, -1, kReply - int(marked), &after, nullptr, nullptr)) return;
+  const std::vector<int32_t> tail(plain.begin() + long(marked), plain.end());
+  check(tail == after, "after the marker, the model's own continuation (" + std::to_string(tail.size()) +
+                           " tokens against " + std::to_string(after.size()) + ")");
 }
 
 }  // namespace
@@ -405,5 +550,7 @@ int main(int argc, char** argv) {
   test_prepare_failure_resets_session(argv[1], cpu);
   test_empty_history_text_tokenize(argv[1], cpu);
   test_round_costs_learned(argv[1], cpu);
+  test_default_max_new_tokens(argv[1], cpu);
+  test_thinking_budget(argv[1], cpu);
   return flyx::test::finish("generation_test");
 }

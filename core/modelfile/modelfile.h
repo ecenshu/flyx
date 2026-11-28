@@ -40,7 +40,11 @@ class ModelFile {
   // companion_name(i, their name); its blobs are not read.  models/<arch>
   // decides what it takes from each, by name: nothing of one stands in for
   // this file's tensors or another companion's.
+  enum class CompanionRole { Any, Drafter, Projector, Lora };
   bool add(const std::string& path, std::string* err, const PathAllowFn& allow_path = {});
+  bool add(const std::string& path, std::string* err, const PathAllowFn& allow_path, CompanionRole role);
+  // Undo a successful add after testing a candidate, once no model refers to that companion's views.
+  void remove_last_companion();
   static constexpr const char* kCompanion = "companion/";
   static std::string companion_name(int i, const std::string& name) {
     return kCompanion + std::to_string(i) + "/" + name;
@@ -55,6 +59,9 @@ class ModelFile {
   // Empty view if the blob does not exist.
   std::string_view blob(const std::string& name) const;
   std::vector<int32_t> eos_ids() const;
+  // The most tokens a reply takes where the request names no limit, as the model's maker set it (Hugging Face's
+  // generation_config.json max_new_tokens, kept by the converter); 0 where the file names none.
+  int max_new_tokens() const;
   // The bytes of this file and its companions.
   uint64_t bytes() const;
   // Reads this file and then its companions from disk, front to back a piece at a time (os::MappedFile::read_ahead),
@@ -64,6 +71,7 @@ class ModelFile {
   // What a reader fills (views and blobs point into the mapping, or into `owned`).
   struct Contents {
     nlohmann::json header;
+    nlohmann::json directory_config;  // raw config.json for a mapped directory
     std::string arch;
     std::vector<std::string> names;  // the tensors' names (their views point here)
     std::vector<flyx_tensor_view> tensors;
@@ -72,10 +80,14 @@ class ModelFile {
     std::map<std::string, std::vector<uint8_t>> owned;  // blobs a reader built (GGUF: the tokenizer tables)
   };
 
+  CompanionRole companion_role(int i) const { return companions_.at(size_t(i))->role; }
+  const Contents& companion(int i) const { return companions_.at(size_t(i))->c; }
+
  private:
   std::vector<std::unique_ptr<os::MappedFile>> maps_;  // one file, or a split GGUF's shards
   Contents c_;
   struct Companion {
+    CompanionRole role = CompanionRole::Any;
     std::vector<std::unique_ptr<os::MappedFile>> maps;  // a file, or a drafter directory's shards
     Contents c;
   };
@@ -94,6 +106,8 @@ struct GgufPeek {
 };
 std::string gguf_header_path(const std::string& path);  // shard 1 for a split GGUF
 GgufPeek gguf_peek(const std::string& path, const PathAllowFn& allow_path = {});
+// A bounded prefix supplied by a Hub range request. An incomplete metadata table leaves valid false.
+GgufPeek gguf_peek_prefix(std::string prefix);
 // Where a model file says it comes from, read from its header alone: the Hub repository it is (a .flyx file's
 // "source": "repo", as flyx_convert --repo writes it; a GGUF never says which repository holds it) and the
 // repositories it names as its bases (a GGUF's GgufPeek::base_models, general.source.repo_url included; a .flyx file's
@@ -111,5 +125,10 @@ std::string drafter_kind_of(const std::vector<std::string>& architectures);
 // mapping it: "dflash2", "dflash", "dspark", "dspine"; "" when it holds none (a GGUF drafter's kind is its
 // header's: gguf_peek).
 std::string drafter_source_kind(const std::string& path, const PathAllowFn& allow_path = {});
+// Whether a path holds a drafter alone, no model: a drafter's directory, or a .flyx file whose header says "kind":
+// "drafter" (python/convert --draft alone).  What ModelFile::open refuses to open as a model, read without mapping it:
+// a model list shows such a file as the drafter it is, and a server asked to load it refuses before giving up the
+// model it serves.  (A model file with its own drafter beside it is a model.)
+bool holds_drafter_alone(const std::string& path, const PathAllowFn& allow_path = {});
 
 }  // namespace flyx

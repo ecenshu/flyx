@@ -60,8 +60,7 @@ std::wstring wide(const std::string& s) { return win::to_wide(s); }
 std::string narrow(const std::wstring& w) { return win::to_utf8(w); }
 
 // The text of GetLastError()'s code.
-std::string last_error() {
-  const DWORD code = GetLastError();
+std::string last_error(DWORD code = GetLastError()) {
   char* text = nullptr;
   const DWORD n = FormatMessageA(FORMAT_MESSAGE_ALLOCATE_BUFFER | FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS,
                                  nullptr, code, 0, reinterpret_cast<char*>(&text), 0, nullptr);
@@ -75,6 +74,7 @@ std::string last_error() {
 
 MappedFile::~MappedFile() {
   if (data_) UnmapViewOfFile(data_);
+  if (handle_ != -1) CloseHandle(reinterpret_cast<HANDLE>(handle_));
 }
 
 bool MappedFile::open(const std::string& path, std::string* err) {
@@ -91,7 +91,7 @@ bool MappedFile::open(const std::string& path, std::string* err) {
     return false;
   }
   HANDLE m = CreateFileMappingW(f, nullptr, PAGE_READONLY, 0, 0, nullptr);
-  CloseHandle(f);  // the mapping holds the file
+  handle_ = reinterpret_cast<intptr_t>(f);  // also serves positioned reads of packed rows
   if (!m) {
     *err = path + ": CreateFileMapping failed: " + last_error();
     return false;
@@ -160,20 +160,30 @@ bool RandomAccessFile::write_at(uint64_t offset, const void* data, size_t n, std
   return true;
 }
 
-bool RandomAccessFile::read_at(uint64_t offset, void* data, size_t n, std::string* err) const {
+static bool read_exact(HANDLE handle, uint64_t offset, void* data, size_t n, std::string* err) {
   auto* p = static_cast<char*>(data);
   while (n > 0) {
     OVERLAPPED at{};
     at.Offset = DWORD(offset), at.OffsetHigh = DWORD(offset >> 32);
     DWORD r = 0;
     const DWORD want = DWORD(std::min<size_t>(n, 1u << 30));
-    if (!ReadFile(reinterpret_cast<HANDLE>(handle_), p, want, &r, &at))
-      return *err = path_ + ": " + last_error(), false;
+    if (!ReadFile(handle, p, want, &r, &at))
+      return *err = last_error(), false;
     if (r == 0)
-      return *err = path_ + ": shorter than expected", false;
+      return *err = "shorter than expected", false;
     p += r, offset += r, n -= r;
   }
   return true;
+}
+bool RandomAccessFile::read_at(uint64_t offset, void* data, size_t n, std::string* err) const {
+  if (read_exact(reinterpret_cast<HANDLE>(handle_), offset, data, n, err)) return true;
+  *err = path_ + ": " + *err;
+  return false;
+}
+
+bool MappedFile::read_at(uint64_t offset, void* data, size_t n) const {
+  std::string err;
+  return offset <= size_ && n <= size_ - offset && read_exact(reinterpret_cast<HANDLE>(handle_), offset, data, n, &err);
 }
 
 FileLock::~FileLock() {
@@ -202,9 +212,14 @@ bool DynLib::open(const std::string& path, std::string* err) {
   std::error_code ec;
   const auto full = std::filesystem::absolute(wide(path), ec);
   if (ec) return *err = ec.message(), false;
+  // A malformed DLL can otherwise block an unattended caller on a Windows Bad Image dialog.
+  DWORD previous = GetThreadErrorMode();
+  const BOOL mode_set = SetThreadErrorMode(previous | SEM_FAILCRITICALERRORS, &previous);
   handle_ = LoadLibraryExW(full.c_str(), nullptr, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
+  const DWORD code = GetLastError();
+  if (mode_set) SetThreadErrorMode(previous, nullptr);
   if (!handle_) {
-    *err = last_error();
+    *err = last_error(code);
     return false;
   }
   return true;

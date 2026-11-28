@@ -22,11 +22,6 @@ namespace flyx::server {
 
 struct Config {
   ojson chat_defaults = ojson::object();
-  // Qwen3.5's recommended settings (its model card): with thinking, the ones
-  // for precise coding (no penalty); without, the general ones, which come
-  // with a presence penalty of 1.5.
-  SamplingParams think_defaults{0.6f, 0.95f, 20, 0, 0.f, 0.f};
-  SamplingParams plain_defaults{0.7f, 0.8f, 20, 0, 1.5f, 0.f};
   std::string api_key;
   // The origins whose pages a browser lets call the inference API (--cors): this machine's own pages unless that is
   // turned off, the origins named, or any.  The model panel, the request log, the logs and the telemetry are never
@@ -69,7 +64,9 @@ struct Server {
   double started_at = 0;  // unix seconds
   ojson device_probe;     // the GPU found at start when no model was named (telemetry's device until one loads)
   uint64_t device_reserve_floor = 0;  // backend-reported reserve floor from start-up probe (for idle telemetry)
-  std::atomic<uint64_t> probe_mem_used{0};  // refreshed by /v1/device/* so idle VRAM bars update after closing apps
+  // The probed device's used bytes, refreshed by /v1/device/* (idle VRAM bars update after closing apps) from a
+  // reading of that device alone (GpuAppSnapshot::device_unique); -1: none (0 is a reading).
+  std::atomic<int64_t> probe_mem_used{-1};
   RequestLog* requests = nullptr;  // the last finished requests, for GET /v1/requests
   SystemLog* logs = nullptr;       // the last lines on standard error, for GET /v1/logs
   std::vector<std::string> models_dirs{};  // canonicalized --models-dir + FLYX_MODELS_DIR roots
@@ -112,30 +109,51 @@ bool wait_stream(httplib::DataSink& sink, const std::string& ping, Poll poll) {
 // `ping` every 5 s it waits (so proxies keep the connection), and is false once the client has gone; write is
 // true when the stream is whole, false when the client went away.  A client gone, here or as the connection
 // drops, cancels the job.  The stream holds the scheduler (`sched`) until it ends: a job reaches back into it.
-// Every event next() gives is shown to `rec` (null: the request log is off), logged once the stream ends.
+// Every event of the job is shown to `rec` (null: the request log is off), logged once the job has ended, so that
+// a request whose client went away is logged with what it cost: its usage and timing come with the terminal event,
+// which a cancelled job sends within a round (collect_events waits for it so too).
 template <class Write>
 void stream_events(httplib::Response& res, const std::shared_ptr<Job>& job, std::shared_ptr<Scheduler> sched,
                    std::shared_ptr<Recording> rec, std::string ping, Write write) {
   res.set_header("Cache-Control", "no-cache");
+  // Whether the job's terminal event was read, and the request logged: by the provider, or by the releaser where
+  // the connection dropped before the provider ran.
+  struct Ending {
+    bool ended = false, logged = false;
+  };
+  auto ending = std::make_shared<Ending>();
+  auto see = [rec, ending](const JobEvent& ev) {
+    if (rec) rec->see(ev);
+    ending->ended = ending->ended || ev.kind == JobEvent::kDone || ev.kind == JobEvent::kError;
+  };
+  // The client is gone: the job cancelled, its events read to the terminal one, the request logged.
+  auto abandon = [job, rec, ending, see] {
+    job->cancel();
+    for (JobEvent ev; !ending->ended;)
+      if (job->next(&ev, 1000)) see(ev);
+    if (rec && !ending->logged) rec->finish();
+    ending->logged = true;
+  };
   res.set_chunked_content_provider(
       "text/event-stream",
-      [job, sched, rec, ping = std::move(ping), write = std::move(write)](size_t, httplib::DataSink& sink) mutable {
+      [job, sched, rec, ending, see, abandon, ping = std::move(ping), write = std::move(write)](
+          size_t, httplib::DataSink& sink) mutable {
         auto next = [&](JobEvent* ev) {
           if (!wait_stream(sink, ping, [&](int ms) { return job->next(ev, ms); })) return false;
-          if (rec) rec->see(*ev);
+          see(*ev);
           return true;
         };
-        const bool whole = write(sink, next);
-        if (rec) rec->finish();
-        if (!whole) {
-          job->cancel();
+        if (!write(sink, next)) {
+          abandon();
           return false;
         }
+        if (rec) rec->finish();
+        ending->logged = true;
         sink.done();
         return true;
       },
-      [job, sched](bool success) {
-        if (!success) job->cancel();
+      [sched, ending, abandon](bool success) {
+        if (!success && !ending->logged) abandon();
       });
 }
 

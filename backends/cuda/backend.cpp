@@ -654,7 +654,7 @@ int probe(flyx_device_info* out) {
   out->sm_count = prop.multiProcessorCount;
   out->fp4_inputs = gemm_w4a4_supported() ? 1 : 0;  // the FP4 tensor cores of sm_120, and a build with them
   size_t fr = 0, tot = 0;
-  cudaMemGetInfo(&fr, &tot);
+  if (!gpu_memory(&fr, &tot)) return fail("cannot query device memory");
   out->mem_free = fr;
   out->mem_total = tot;
   out->reserve_floor = device_reserve_floor();
@@ -684,6 +684,22 @@ int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_
     }
     if (!resolve_options(opts ? opts->options : nullptr, &m->opt, &err)) return fail("options: " + err);
     if (!nvfp4_inputs(*desc, &m->opt.kernels.prefill_fp4, &err)) return fail(err);
+    for (int i = 0; i < desc->n_blocks; ++i)
+      if (desc->blocks[i].kind == FLYX_BLOCK_PLE) {
+        m->ple_placement = opts ? opts->ple_placement : FLYX_PLE_AUTO;
+        if (m->ple_placement == FLYX_PLE_AUTO) {
+          size_t free_b = 0, total_b = 0;
+          if (!gpu_memory(&free_b, &total_b) && cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) {
+            cudaGetLastError();
+            free_b = total_b = 0;
+          }
+          flyx_load_estimate estimate{};
+          if (estimate_load(desc, opts, free_b, total_b, &estimate)) return -1;
+          m->ple_placement = estimate.ple_placement;
+        }
+        m->ple_hot_bytes = opts ? opts->ple_hot_bytes : 0;
+        break;
+      }
     if (m->opt.embed == 0) {
       // embed=auto: host memory frees the table's GPU memory for a few kilobytes of reads a token; where 32 GB stay
       // free after the weights the memory is not missed, and a prefill pass reads its rows faster on the GPU (the
@@ -692,7 +708,7 @@ int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_
       for (int i = 0; i < desc->n_weights; ++i)
         if (desc->weights[i].t) weights += desc->weights[i].t->nbytes;
       size_t free_b = 0, total_b = 0;
-      const bool roomy = cudaMemGetInfo(&free_b, &total_b) == cudaSuccess && free_b > weights &&
+      const bool roomy = gpu_memory(&free_b, &total_b) && free_b > weights &&
                          free_b - weights >= size_t(32) * 1000000000;
       cudaGetLastError();
       m->opt.embed = roomy ? 2 : 1;

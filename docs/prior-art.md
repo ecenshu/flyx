@@ -40,6 +40,12 @@ Test-only data (not shipped in releases): Qwen3.5-4B, Qwen3-4B and MiniCPM5-1B c
 
 ## 2. Algorithmic and Architectural References
 
+### Per-model sampling defaults
+
+- llama.cpp reads `general.sampling.*` from GGUF when initializing its sampler. [Model sampler initialization](https://github.com/ggml-org/llama.cpp/blob/3cadf644b73227331a55bd80b0959ca6a13fc775/common/common.cpp#L1079-L1137)
+- vLLM loads Hugging Face generation configuration and supports operator overrides. SGLang's `--sampling-defaults model` uses the checkpoint's sampling parameters. [vLLM engine arguments](https://docs.vllm.ai/en/stable/configuration/engine_args/#--generation-config) · [SGLang sampling parameters](https://github.com/sgl-project/sglang/blob/2800baa29705614c459de217df489b11d13da70b/docs/docs/basic_usage/sampling_params.mdx)
+- LM Studio supports per-model inference defaults and named presets that bundle generation settings. [Per-model defaults](https://lmstudio.ai/docs/app/advanced/per-model) · [Config presets](https://lmstudio.ai/docs/app/presets)
+
 ### Models and Speculative Drafters
 - **Qwen3.5 / Qwen3** (Qwen team): target architectures; float64 reference (`python/reference/flyx_ref/target.py`) verified against HuggingFace `transformers`.
 - **MiniCPM5** (OpenBMB, `openbmb/MiniCPM5-1B`, Apache-2.0): a Llama, the attention without q/k norms; the tiny Llama's golden tokens and `tests/e2e/check_real_model.py` compare with `transformers`' modeling code; its `tokenizer.json` states the pre-tokenizer (numbers in groups of three, then a Qwen2-like split) that `core/tokenizer` writes by hand; its chat template is a test fixture (`tests/core/render/templates/`). `llama.cpp`'s converter is why a Llama GGUF is refused: it reorders a Llama's q and k rows for its interleaved rotary pairs.
@@ -55,6 +61,7 @@ Test-only data (not shipped in releases): Qwen3.5-4B, Qwen3-4B and MiniCPM5-1B c
 - **Speculative Trees**: Miao et al. (*"SpecInfer"*, 2023), Cai et al. (*"Medusa"*, 2024, typical acceptance), Li et al. (*"EAGLE-2"*, 2024, best-first dynamic tree), Chen et al. (*"Sequoia"*, 2024, cost-budgeted trees), Nguyen et al. (*"Turning Up the Heat"*, 2024, min-p), and hybrid tree analyses (STree, TreeWY, Bole, LumoTree).
 
 ### Kernels, Quantization, and Attention
+- **Qwen4Exp text architecture** uses the published hyper-connections, sparse attention indexer and per-layer n-gram embedding equations. The tiny checkpoint tests evaluate the independent Transformers eager implementation. [Qwen3.8-Flash-Next](https://huggingface.co/Qwen/Qwen3.8-Flash-Next) and [Transformers Qwen4Exp](https://github.com/huggingface/transformers/tree/v5.24.1/src/transformers/models/qwen4_exp).
 - **GGUF & GGML Quants**: [GGUF specification](https://github.com/ggml-org/ggml/blob/master/docs/gguf.md), `llama.cpp` metadata/tensor naming and K-quant/IQ block definitions (I. Kawrakow and ggml authors), packed block GEMMs (`mmvq`, `mmq`, `dp4a`, `get_int_from_table_16`), host-resident input embeddings, and `llama.cpp`'s precision floor (`fattn-mma-f16`, `fattn-vec`, split-bf16 chunked GDN `gated-delta-net-mma.cu`, FP4 prefill on Blackwell).
 - **Stream-K & Parallel Reductions**: Osama et al. (*"Stream-K: Work-centric Parallel Decomposition for Dense Matrix Multiplication on the GPU"*, 2023) and CUDA `threadFenceReduction` counter-and-fence pattern (adapted with shape-fixed K partitions for bitwise invariance).
 - **Small-Row Tensor-Core Block GEMMs**: `YASAKANI` (`yasakani-dev/yasakani`) for lane-ordered weight loads and warp-split K reductions without shared memory (adapted to GGML blocks with fixed 32-stream trees).
@@ -64,4 +71,5 @@ Test-only data (not shipped in releases): Qwen3.5-4B, Qwen3-4B and MiniCPM5-1B c
 ### Runtime, Serving, Chat, and Tooling
 - **Engine & Loop Design**: `llama.cpp` loadable backends (`GGML_BACKEND_DL`), context checkpoints, `test-backend-ops`, and pinned prefetch loader; `vLLM` / `ExLlamaV2` / `MLC-LLM` single-loop stepped execution; `velox-inferer` Profile/Backend/Variant split; `lithos-metal` token ring.
 - **Chat Templates & Grammars**: `llama.cpp` template format detection and input special-token marking; Ollama / vLLM / SGLang Jinja-verified native renderers; XGrammar structural tags; `llama.cpp` optimistic post-sample grammar checking (extended to full speculative rounds); OpenAI Responses API & SDK item/event schemas.
+- **Thinking Budget**: SGLang's thinking-budget logit processor, TensorRT-LLM's `thinking_token_budget` and the vLLM thinking-budget logits processors (NVIDIA NeMo's, and the community `vllm-thinking-budget`): count the reply's thinking tokens and, once the budget is spent, allow only the next token of the closing marker (TensorRT-LLM's guard against a second marker). flyx takes the markers from the chat format and the model's tokenizer (SGLang issue #25536: fixed ids that did not match Qwen3.6) and holds the budget as its grammars are held (`core/exec/thinking_budget.h`). Design only, no code.
 - **Hub, Monitor & Build**: `llama.cpp` `-hf org/name:quant` syntax; `huggingface_hub` cache layout and env vars; `hf_transfer` multi-range downloads; FIPS 180-4 SHA-256; `Strata` (`Niko1221/Strata`) terminal monitor, telemetry snapshot, and conversation snapshot distinction; `Basalt` (`jesdga95/basalt`) built-in server status page; `sccache` / `GGML_CCACHE` auto-detection.

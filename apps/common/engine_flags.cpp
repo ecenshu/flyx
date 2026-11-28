@@ -22,15 +22,20 @@ interfaces::ojson chat_template_kwargs_flag(const std::string& value) {
   return kwargs;
 }
 
+SamplingMode thinking_profile_flag(const std::string& value) {
+  if (value == "thinking") return SamplingMode::Thinking;
+  if (value == "thinking_coding") return SamplingMode::ThinkingCoding;
+  std::fprintf(stderr, "error: --sampling-profile expects thinking or thinking_coding\n");
+  std::exit(2);
+}
+
 void SamplingOverrides::apply(SamplingParams* sp) const {
   if (temperature) sp->temperature = *temperature;
   if (top_p) sp->top_p = *top_p;
   if (top_k) sp->top_k = *top_k;
-  if (seed) sp->seed = *seed;
   if (presence_penalty) sp->presence_penalty = *presence_penalty;
   if (frequency_penalty) sp->frequency_penalty = *frequency_penalty;
-  if (accept_min_p) sp->accept_min_p = *accept_min_p;
-  if (accept_typical) sp->accept_typical = *accept_typical;
+  apply_controls(sp);
 }
 
 bool sampling_flag(const std::string& a, const std::function<std::string()>& value, SamplingOverrides* out,
@@ -78,6 +83,12 @@ bool engine_flag(const std::string& a, const std::function<std::string()>& value
     if (!interfaces::parse_kv_method(v, &spec, &err))
       std::fprintf(stderr, "error: %s\n", err.c_str()), std::exit(2);
     eo->kv_method = v;
+  } else if (a == "--ple") {
+    std::string error;
+    if (!interfaces::parse_ple_placement(value(), &eo->ple_placement, &error))
+      std::fprintf(stderr, "error: %s\n", error.c_str()), std::exit(2);
+  } else if (a == "--ple-hot-mb") {
+    eo->ple_hot_bytes = uint64_t(whole_flag("--ple-hot-mb", value(), 0, INT_MAX)) << 20;
   } else if (a == "--backend-opt") {
     eo->backend_options += (eo->backend_options.empty() ? "" : ",") + value();
   } else if (a == "--backend") {
@@ -178,8 +189,11 @@ std::string engine_flags_help(int ctx) {
          "                       from the cache; BITS 2 to 4, default 2); draft trees read every position: a\n"
          "                       file with DV or DSpark reads so under auto, EAGLE-4 drafts its trees there only\n"
          "                       where the whole context reads exactly\n"
-         "  --backend B          cuda | cpu_ref (default: the first that loads); cuda runs on the first GPU CUDA\n"
-         "                       lists: CUDA_VISIBLE_DEVICES=N in the environment makes that GPU N\n"
+         "  --backend B          cuda | cpu_ref (default: the build's cuda, cpu_ref in a build without it; a CUDA\n"
+         "                       backend that cannot run here is an error, never cpu_ref in its place); cuda runs on\n"
+         "                       the first GPU CUDA lists: CUDA_VISIBLE_DEVICES=N in the environment makes that GPU N\n"
+         "  --ple PLACE          n-gram table placement: auto, gpu, host, disk or hybrid\n"
+         "  --ple-hot-mb N       maximum RAM for cached n-gram rows, in MiB (default 64)\n"
          "  --backend-opt K=V    a backend option (repeatable; also FLYX_BACKEND_OPTIONS=K=V,...)\n"
          "  --no-spec            plain decoding, ignore the drafter\n"
          "  --no-lookup          no rounds drafted from the text itself where it repeats\n"
