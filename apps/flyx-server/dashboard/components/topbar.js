@@ -114,7 +114,7 @@ export function TopBar({ title, go, menuOpen, onMenu }) {
       <button class="iconbtn menubtn" id="menu" title=${t("Menu")} aria-label=${t("Menu")} aria-controls="side"
               aria-expanded=${String(!!menuOpen)} onClick=${onMenu}><${Icon} name="menu"/></button>
       <a class="word" href="#overview" aria-label="FLYX" onClick=${(e) => { e.preventDefault(); go("overview"); }}>
-        <img src=${"/dashboard/brand/flyx-lockup" + (shownTheme() === "dark" ? "-dark" : "") + ".svg"} alt="" width="102" height="24"/></a>
+        <img src=${"brand/flyx-lockup" + (shownTheme() === "dark" ? "-dark" : "") + ".svg"} alt="" width="102" height="24"/></a>
       <span class="sep">/</span><h1 class="crumb" id="page-title">${t(title)}</h1>
       <div class="right">
         <${ModelMenu} go=${go}/>

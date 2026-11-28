@@ -6,12 +6,18 @@
      scripts or styles off this server; the brand's faces are used where they are installed. -->
 <html lang="en" data-style="studio">
 <head>
+<base id="base" href="./">
+<script>
+// The page is served from the subfolder it is hosted under (e.g. behind a reverse proxy): point the base at the dashboard's directory so every relative asset resolves there. A relative base keeps the assets under the subfolder instead of resolving from the server root. The page is served at the subfolder root ("/") or at "/dashboard/"; the files live under "/dashboard/".
+const inDashboard = /\/(dashboard|index\.html)\/?$/.test(location.pathname);
+document.getElementById("base").href = inDashboard ? "./" : "./dashboard/";
+</script>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>FLYX</title>
-<link rel="icon" href="/dashboard/brand/favicon.ico" sizes="any">
-<link rel="icon" href="/dashboard/brand/favicon.svg" type="image/svg+xml">
-<link rel="apple-touch-icon" href="/dashboard/brand/apple-touch-icon.png">
+<link rel="icon" href="brand/favicon.ico" sizes="any">
+<link rel="icon" href="brand/favicon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="brand/apple-touch-icon.png">
 <script>
 // Before the first paint: the sidebar's width (?side= in the address, else as chosen last) and the theme (as chosen
 // last, else the system's; lib/theme.js keeps it after), so a dark page never shows white first.
@@ -24,13 +30,20 @@
   root.dataset.theme = theme;
 })();
 </script>
-<!-- hooks.module.js imports "preact" by name: the map says where it is, so the libraries stay as their authors built them. -->
-<script type="importmap">
-{ "imports": { "preact": "/dashboard/vendor/preact.module.js", "preact/hooks": "/dashboard/vendor/hooks.module.js",
-               "htm": "/dashboard/vendor/htm.module.js" } }
+<!-- hooks.module.js imports "preact" by name: the map says where it is, so the libraries stay as their authors built them. Injected with the same base as the page, so the libraries resolve under the subfolder the page is hosted at. -->
+<script>
+const base = document.getElementById("base").href;
+const im = document.createElement("script");
+im.type = "importmap";
+im.textContent = JSON.stringify({ imports: {
+  "preact": base + "vendor/preact.module.js",
+  "preact/hooks": base + "vendor/hooks.module.js",
+  "htm": base + "vendor/htm.module.js"
+} });
+document.head.appendChild(im);
 </script>
-<link rel="stylesheet" href="/dashboard/style.css">
-<script type="module" src="/dashboard/app.js"></script>
+<link rel="stylesheet" href="style.css">
+<script type="module" src="app.js"></script>
 </head>
 <body>
 <svg width="0" height="0" style="position: absolute" aria-hidden="true">

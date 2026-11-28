@@ -7,6 +7,7 @@ import { psQuote, shQuote } from "../lib/format.js";
 import { t, para, tx } from "../lib/i18n.js";
 import { CodeSnippet, defaultShell } from "../lib/ui.js";
 import { live } from "../lib/telemetry.js";
+import { origin } from "../lib/base.js";
 import { AgentSetup } from "../components/agent_setup.js";
 
 const TOC = [["d-agents", "Coding agents"], ["d-quick", "SDKs and HTTP"], ["d-endpoints", "Endpoints"], ["d-fields", "Request fields"], ["d-sampling", "Sampling defaults"],
@@ -91,7 +92,7 @@ export function Integration({ active }) {
     return () => main.removeEventListener("scroll", spy);
   }, [active]);
   const served = live.last && live.last.model;
-  const origin = location.origin, model = (served && served.id) || "MODEL";
+  const model = (served && served.id) || "MODEL";
   const keyed = live.notice?.withKey || (live.last?.server?.api_key_required ?? !!apiKey());
   const keyVar = keyed ? "$FLYX_KEY" : null;
   const S = snippets(origin, model, keyVar);
