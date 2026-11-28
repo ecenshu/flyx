@@ -26,7 +26,8 @@ export function setKey(k) {
   key = k.trim();
   saved.set("key", key || null);
 }
-export const headers = (extra) => Object.assign(key ? { Authorization: "Bearer " + key } : {}, extra || {});
+// The proxy in front of the server (e.g. llama-swap) strips the Authorization header from upstream requests, so the key goes in x-api-key, which the server accepts as an alternative.
+export const headers = (extra) => Object.assign(key ? { "x-api-key": key } : {}, extra || {});
 
 // The message of an error the server answered with, else the status.
 const message = (r, j) => (j && j.error && j.error.message) || "HTTP " + r.status;

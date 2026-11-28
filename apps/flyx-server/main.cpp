@@ -122,7 +122,7 @@ void pause_owned_console() {
                "  --top-p P / --top-k K\n"
                "  --presence-penalty P  default presence penalty (-2..2; default: model's own, else 0)\n"
                "  --frequency-penalty F  default frequency penalty (-2..2; default: model's own, else 0)\n"
-               "  --api-key KEY        require this key (Authorization: Bearer KEY or x-api-key; default: FLYX_API_KEY)\n"
+               "  --api-key KEY        require this key (Authorization: Bearer KEY, Basic auth with empty username and KEY as password, or x-api-key; default: FLYX_API_KEY)\n"
                "  --no-auth            allow LAN management (loading models, logs, requests, settings) without an API\n"
                "                       key on a trusted network; overrides FLYX_API_KEY (cannot combine with --api-key)\n"
                "  --cors ORIGIN        let the pages of ORIGIN call the API from a browser (repeatable): https://host[:port],\n"
