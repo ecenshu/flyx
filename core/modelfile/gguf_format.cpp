@@ -219,6 +219,7 @@ int dtype_of(uint32_t ggml_type) {
     case 39: return FLYX_DT_GGML_MXFP4;
     case 40: return FLYX_DT_GGML_NVFP4;
     case 42: return FLYX_DT_GGML_Q2_0;
+    case 43: return FLYX_DT_F8E4M3;  // F8_E4M3, its NAME.scale (float32 [1]) beside it
     default: return -1;
   }
 }
@@ -847,6 +848,14 @@ namespace flyx {
 std::string gguf_header_path(const std::string& path) {
   modelfile::SplitPath sp;
   return modelfile::parse_split_suffix(path, &sp) && sp.part != 1 ? modelfile::shard_path(sp, 0) : path;
+}
+
+std::vector<std::string> gguf_part_paths(const std::string& path, int parts) {
+  modelfile::SplitPath sp;
+  if (parts <= 1 || !modelfile::parse_split_suffix(path, &sp)) return {path};
+  std::vector<std::string> out;
+  for (int i = 0; i < parts; ++i) out.push_back(modelfile::shard_path(sp, i));
+  return out;
 }
 
 namespace {

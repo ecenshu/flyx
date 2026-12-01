@@ -12,7 +12,7 @@
 //   near tie may part), through short prefill passes (the rounds' kernels)
 //   and long ones; drafting changes nothing.
 // * Drafters in files of their own: the MTP layer from a GGUF of its own, and
-//   a DFlash2 drafter file.
+//   a DFlash2 drafter file; each packed in one .flyx file with its model.
 // * NVFP4 weights whose inputs are NVFP4 in passes of more than 16 rows (the
 //   W4A4 kernels, tiny_w4a4.flyx, a Qwen3.5 128 wide): the
 //   float64 backend's tokens, teacher forced, with the same prefill passes
@@ -21,10 +21,13 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <filesystem>
 #include <fstream>
 #include <stdexcept>
 
 #include "core/exec/generation.h"
+#include "core/modelfile/readers.h"
+#include "core/os/os.h"
 #include "nlohmann/json.hpp"
 #include "ops/dtype/ref.h"
 #include "tests/common/check.h"
@@ -311,6 +314,82 @@ void split_mtp(const std::string& dir, const std::string& backend) {
   check(why.find("no MTP layer") != std::string::npos, "the model without its MTP file has no MTP layer (" + why + ")");
   why = refusal(whole, backend, {.speculative = true, .drafter_files = {mtp}});
   check(why.find("has its MTP layer") != std::string::npos, "a model with its MTP layer takes no drafter file (" + why + ")");
+}
+
+// A GGUF model and its drafter packed in one .flyx file (flyx pack, core/modelfile/flyx_pack.cpp): the drafter bundled
+// drafts with nothing beside the file, and the one file gives the two files' tokens and every round's drafts: the MTP
+// layer of a file of its own beside the quantized tiny Qwen3.5, and a Q8_0 DFlash2 GGUF drafter beside the tiny one.
+void one_file(const std::string& dir, const std::string& backend) {
+  struct Pair {
+    std::string model, drafter, kind;
+  };
+  const Pair pairs[] = {{"tiny_q8_target.gguf", "tiny_q8_mtp.gguf", "mtp"},
+                        {"tiny_gguf.gguf", "tiny_draft_q8.gguf", "dflash2"}};
+  // The packed files in a directory of this run's own (the backends' runs of this test may run at once), removed
+  // once every engine reading them is gone: declared first, destroyed last.
+  struct Scratch {
+    std::filesystem::path path;
+    ~Scratch() {
+      std::error_code ignored;
+      std::filesystem::remove_all(path, ignored);
+    }
+  } scratch{std::filesystem::temp_directory_path() /
+            ("flyx-gguf-one-file-" + backend + "-" + std::to_string(flyx::os::process_id()))};
+  std::filesystem::create_directories(scratch.path);
+  const std::string out = scratch.path.string();
+  std::ifstream f(dir + "/golden.json");
+  const json golden = json::parse(f);
+  for (const Pair& pair : pairs) {
+    ModelFile two_files;
+    std::string err;
+    const std::string packed = out + "/one_file_" + pair.kind + ".flyx";
+    check(two_files.open(dir + "/" + pair.model, &err) &&
+              two_files.add(dir + "/" + pair.drafter, &err, {}, ModelFile::CompanionRole::Drafter) &&
+              modelfile::write_packed(two_files, {}, packed, &err),
+          pair.model + " and " + pair.drafter + " packed in one file: " + err);
+    auto one = engine(packed, backend, {.speculative = true, .drafter = pair.kind});
+    auto two = engine(dir + "/" + pair.model, backend,
+                      {.speculative = true, .drafter = pair.kind, .drafter_files = {dir + "/" + pair.drafter}});
+    for (const auto& item : golden.at("cases")) {
+      const auto p = item.at("prompt").get<std::vector<int32_t>>();
+      std::vector<int32_t> ta, tb;
+      const auto ra = traced(*one, p, 40, &ta), rb = traced(*two, p, 40, &tb);
+      size_t drafted = 0;
+      bool same = ra.size() == rb.size();
+      for (size_t i = 0; same && i < ra.size(); ++i) {
+        drafted += size_t(ra[i].n_drafts);
+        same = std::equal(ra[i].drafts, ra[i].drafts + ra[i].n_drafts, rb[i].drafts, rb[i].drafts + rb[i].n_drafts);
+      }
+      check(same_tokens(ta, tb) && same && drafted > 0,
+            pair.kind + " packed in the model's file: the two files' tokens and every round's drafts (" +
+                std::to_string(drafted) + " drafts)");
+    }
+  }
+  // The drafter the file recommends (its header's "recommended") is the one it drafts with when none is named (the
+  // tiny model's own MTP layer and the bundled DFlash2 drafter both there), and a drafter named is the one named.
+  ModelFile two_files;
+  std::string err;
+  const std::string recommending = out + "/one_file_recommended.flyx";
+  check(two_files.open(dir + "/tiny_gguf.gguf", &err) &&
+            two_files.add(dir + "/tiny_draft_q8.gguf", &err, {}, ModelFile::CompanionRole::Drafter) &&
+            modelfile::write_packed(two_files, {{"recommended", {{"drafter", "dflash2"}}}}, recommending, &err),
+        "a packed file recommending DFlash2: " + err);
+  auto drafts_of = [&](Engine& e, const std::vector<int32_t>& p) {
+    std::vector<int32_t> tokens;
+    std::vector<int32_t> all;
+    for (const auto& r : traced(e, p, 40, &tokens)) all.insert(all.end(), r.drafts, r.drafts + r.n_drafts);
+    all.insert(all.end(), tokens.begin(), tokens.end());
+    return all;
+  };
+  const std::string gguf = dir + "/tiny_gguf.gguf", drafter = dir + "/tiny_draft_q8.gguf";
+  auto recommended = engine(recommending, backend, {.speculative = true, .drafter = ""});
+  auto dflash2 = engine(gguf, backend, {.speculative = true, .drafter = "dflash2", .drafter_files = {drafter}});
+  auto named = engine(recommending, backend, {.speculative = true, .drafter = "mtp"});
+  auto mtp = engine(gguf, backend, {.speculative = true, .drafter = "mtp"});
+  const auto p = golden.at("cases")[0].at("prompt").get<std::vector<int32_t>>();
+  check(drafts_of(*recommended, p) == drafts_of(*dflash2, p),
+        "no drafter named: the file's recommended DFlash2, its drafts and tokens");
+  check(drafts_of(*named, p) == drafts_of(*mtp, p), "a drafter named (mtp): the one named, not the file's");
 }
 
 // Prefill tokens [from, to) of t at the sequence's position, in passes of up to `rows` rows that choose no token.
@@ -1084,6 +1163,44 @@ void packed_lora(const std::string& dir, const std::string& backend) {
 
 }  // namespace
 
+// The 27B's GGUF quantizations other than unsloth's, on the tiny model (make_gguf.py tier_mixes): a gated delta
+// net's two gate projections in another format than its other in-projections (GSQ-RCO's BF16 beside blocks,
+// cdiamond's NVFP4 beside Q5_K, waseigo's BF16 beside NVFP4), NVFP4 and F8_E4M3 matrices whose per-tensor scales
+// (NAME.scale) hold them 64 and 512 times smaller, and PrismML's Hadamard-rotated basis, refused.
+void tier_mixes(const std::string& dir, const std::string& backend) {
+  std::ifstream f(dir + "/golden.json");
+  const json golden = json::parse(f);
+  const auto prompt = golden.at("cases")[0].at("prompt").get<std::vector<int32_t>>();
+  // The model's own tokens (its float32 weights): read without their scales the matrices are far off them.
+  const auto model = tokens_of(*engine(dir + "/tiny_gguf.gguf", "cpu_ref"), prompt, 32);
+  for (const char* name : {"tiny_gates_bf16", "tiny_gates_nvfp4", "tiny_nvfp4_gates_bf16", "tiny_fp8"}) {
+    const std::string path = dir + "/" + name + ".gguf";
+    const std::string act = fp4_inputs_here(path, backend, name);
+    auto ref = engine(path, "cpu_ref", {.activations = act});
+    const int near = forced_agreement(*ref, prompt, model);  // 27 to 29 (unscaled: 0)
+    check(near >= 24, std::string(name) + ": teacher forced, the float32 model's tokens at " + std::to_string(near) +
+                          " of 32 places");
+    // The gates quantized into their stack's format, by both backends alike (cpu_ref as lin_stack): teacher forced as
+    // the quantization cases above, where an 8-bit group's rounding may part near ties.
+    const auto want = tokens_of(*ref, prompt, 32);
+    for (int chunk : {16, 64}) {
+      const int agree =
+          forced_agreement(*engine(path, backend, {.prefill_chunk = chunk, .activations = act}), prompt, want);
+      check(agree >= 30, std::string(name) + ": teacher forced, the float64 backend's tokens at " +
+                             std::to_string(agree) + " of 32 places, prefill in passes of up to " +
+                             std::to_string(chunk) + " rows");
+    }
+  }
+  const std::string why = refusal(dir + "/tiny_hadamard.gguf", backend, {});
+  check(why.find("Hadamard-rotated basis") != std::string::npos, "PrismML's Hadamard-rotated weights refused: " + why);
+  const std::string mtp = refusal(dir + "/tiny_q8_target.gguf", backend,
+                                  {.speculative = true, .drafter_files = {dir + "/tiny_mtp_hadamard.gguf"}});
+  check(mtp.find("companion 1") != std::string::npos && mtp.find("Hadamard-rotated basis") != std::string::npos,
+        "a Hadamard-rotated MTP file beside a plain model refused, the file named: " + mtp);
+  const std::string nan = refusal(dir + "/tiny_fp8_nan_scale.gguf", backend, {});
+  check(nan.find("not a positive finite number") != std::string::npos, "a NaN NAME.scale refused: " + nan);
+}
+
 int main(int argc, char** argv) {
   flyx::test::print_passes = true;
   if (argc != 3 && argc != 4) return 2;
@@ -1095,8 +1212,10 @@ int main(int argc, char** argv) {
     split_shards(dir, backend);
     explicit_head_dim(dir, backend);
     split_mtp(dir, backend);
+    one_file(dir, backend);
     dflash_file(dir, backend);
     dspine_file(dir, backend);
+    tier_mixes(dir, backend);
     if (backend != "cpu_ref") packed(dir, backend);
     if (backend != "cpu_ref") packed_lora(dir, backend);
     if (backend != "cpu_ref") nvfp4_inputs(dir, backend);

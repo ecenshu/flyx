@@ -138,9 +138,14 @@ void handle_chat(Server* s, const httplib::Request& req, httplib::Response& res)
   if (!parse_json_object(req, res, &body)) return;
   Request in;
   in.label = "chat";
+  in.session_key = session_key(req, &body);
+  // A named session is the conversation for the replacement rule too: two clients of one text are two
+  // conversations once each names its own (docs/server.md, Session affinity).
+  if (!in.session_key.empty()) in.conversation_id = "chat:" + in.session_key;
   std::string err;
   bool stream = false, include_usage = false;
-  if (!body.contains("messages") || !messages_from_openai(body["messages"], &in.messages, &err))
+  if (!body.contains("messages") ||
+      !messages_from_openai(body["messages"], &in.messages, &err, document_options(s)))
     return send_openai_error(res, 400, err.empty() ? "messages missing" : err);
   if (body.contains("tools") && !tools_from_openai(body["tools"], &in.tools, &err)) return send_openai_error(res, 400, err);
   if (!rules_from_openai(body, in.tools, &in.rules, &err)) return send_openai_error(res, 400, err);
@@ -242,6 +247,7 @@ void handle_completions(Server* s, const httplib::Request& req, httplib::Respons
   Request in;
   in.label = "completion";
   in.chat = false;
+  in.session_key = session_key(req, &body);
   std::string err;
   bool stream = false, include_usage = false;
   if (!body.contains("prompt") || !body["prompt"].is_string())

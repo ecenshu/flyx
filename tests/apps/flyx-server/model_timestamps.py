@@ -154,9 +154,10 @@ def check_listing(url, file):
     assert loc_row["kind"] == "drafter" and loc_row["drafter_kind"] == "dflash2", loc_row
 
     # Cached Hub repos with an mmproj file: vision-capable arch (qwen35) advertises mmproj; non-vision arch
-    # (inkling2_loop) suppresses mmproj in both /v1/hub/cached and /v1/hub/files.
+    # (qwen3) suppresses it. Inkling-2 supports a projector alongside its drafter.
     for repo_dir, fname, arch in (
         ("models--acme--Mini-Qwen35-GGUF", "Mini-Qwen35-Q4_K_M.gguf", "qwen35"),
+        ("models--acme--Mini-Qwen3-GGUF", "Mini-Qwen3-Q4_K_M.gguf", "qwen3"),
         ("models--acme--Mini-Inkling2-GGUF", "Mini-Inkling2-Q4_K_M.gguf", "inkling2_loop"),
     ):
         rdir = root / "hub" / repo_dir
@@ -169,14 +170,18 @@ def check_listing(url, file):
     with urlopen(url + "/v1/hub/cached", timeout=5) as response:
         by_key4 = {(m["source"], m["file"]): m for m in json.load(response)["models"]}
     assert by_key4[("hub", "Mini-Qwen35-Q4_K_M.gguf")]["mmproj"] == "in-repo", by_key4[("hub", "Mini-Qwen35-Q4_K_M.gguf")]
-    assert by_key4[("hub", "Mini-Inkling2-Q4_K_M.gguf")]["mmproj"] is None, by_key4[("hub", "Mini-Inkling2-Q4_K_M.gguf")]
+    assert by_key4[("hub", "Mini-Inkling2-Q4_K_M.gguf")]["mmproj"] == "in-repo", by_key4[("hub", "Mini-Inkling2-Q4_K_M.gguf")]
     with urlopen(url + "/v1/hub/files?repo=acme/Mini-Qwen35-GGUF", timeout=5) as response:
         q_repo = json.load(response)
     assert q_repo["mmproj"] is not None and any(c["kind"] == "mmproj" for c in q_repo["companions"]), q_repo
     with urlopen(url + "/v1/hub/files?repo=acme/Mini-Inkling2-GGUF", timeout=5) as response:
         i_repo = json.load(response)
-    assert i_repo["mmproj"] is None and not any(c["kind"] == "mmproj" for c in i_repo["companions"]), i_repo
+    assert i_repo["mmproj"] is not None and any(c["kind"] == "mmproj" for c in i_repo["companions"]), i_repo
 
+    assert by_key4[("hub", "Mini-Qwen3-Q4_K_M.gguf")]["mmproj"] is None
+    with urlopen(url + "/v1/hub/files?repo=acme/Mini-Qwen3-GGUF", timeout=5) as response:
+        nonvision = json.load(response)
+    assert nonvision["mmproj"] is None and not any(c["kind"] == "mmproj" for c in nonvision["companions"])
 
     # These are complete GGUF headers; filenames deliberately disagree with their contents.  The models are of an
     # architecture this build reads a projector beside (qwen35).
@@ -226,6 +231,40 @@ def check_listing(url, file):
     assert details["mmproj"]["path"] == "mtp-vision.gguf" and details["mtp"] is None, details
 
 
+def check_flyx_tiers(url, root, packed, drafter):
+    """A cached repository of .flyx tiers (flyx pack's) lists each one: in the cache by its file name, which loads it
+    whatever the snapshot leaves out; in /v1/hub/files by its quantization, or its file name where another tier
+    carries the same one. A drafter's .flyx among them is listed as a drafter, and is no tier."""
+    repo, commit = "acme/Mini-flyx", "c" * 40
+    rdir = root / "hub" / "models--acme--Mini-flyx"
+    (rdir / "refs").mkdir(parents=True)
+    (rdir / "refs" / "main").write_text(commit, encoding="ascii")
+    snap = rdir / "snapshots" / commit
+    snap.mkdir(parents=True)
+    tiers = ["Mini-UD-IQ4_XS.flyx", "Mini-Q4_K_M.flyx", "Other-Q4_K_M.flyx"]
+    for name in tiers:
+        shutil.copyfile(packed, snap / name)
+    shutil.copyfile(drafter, snap / "Mini-DFlash2-Q8_0.flyx")
+    with urlopen(url + "/v1/hub/cached", timeout=5) as response:
+        listed = {m["file"]: m for m in json.load(response)["models"] if m.get("repo") == repo}
+    assert {f: m["name"] for f, m in listed.items() if m["kind"] == "flyx"} == {f: repo + ":" + f for f in tiers}, listed
+    assert all(Path(m["path"]).parent == snap for m in listed.values()), listed
+    assert listed["Mini-UD-IQ4_XS.flyx"]["quant"] == "UD-IQ4_XS", listed
+    assert listed["Mini-DFlash2-Q8_0.flyx"]["kind"] == "drafter" and listed["Mini-DFlash2-Q8_0.flyx"]["drafter_kind"], listed
+    with urlopen(url + "/v1/hub/files?repo=" + repo, timeout=5) as response:
+        details = json.load(response)
+    assert details["ggufs"] == [] and not details["drafter_repo"] and {f["file"]: f["name"] for f in details["flyx"]} == {
+        "Mini-UD-IQ4_XS.flyx": repo + ":UD-IQ4_XS", "Mini-Q4_K_M.flyx": repo + ":Mini-Q4_K_M.flyx",
+        "Other-Q4_K_M.flyx": repo + ":Other-Q4_K_M.flyx"}, details
+    assert all(f["cached"] and Path(f["disk"]).parent == snap for f in details["flyx"]), details
+    # One tier of the duplicated quantization downloaded: still by its file, not by a quantization the Hub's other
+    # tier carries too.
+    (snap / "Other-Q4_K_M.flyx").unlink()
+    with urlopen(url + "/v1/hub/cached", timeout=5) as response:
+        listed = [m["name"] for m in json.load(response)["models"] if m.get("repo") == repo and m["kind"] == "flyx"]
+    assert sorted(listed) == [repo + ":Mini-Q4_K_M.flyx", repo + ":Mini-UD-IQ4_XS.flyx"], listed
+
+
 if __name__ == "__main__":
     exe, asset, drafter, with_drafter = (Path(arg).resolve() for arg in sys.argv[1:])
     with tempfile.TemporaryDirectory(prefix="flyx-model-times-") as tmp:
@@ -237,6 +276,7 @@ if __name__ == "__main__":
         def checks(url):
             check_listing(url, root / "weights.gguf")
             check_drafter_alone(url, root, drafter, with_drafter)
+            check_flyx_tiers(url, root, with_drafter, drafter)
             check_failed_switch(url, root)  # last: it leaves the server with no model
 
         serve(exe, root, env, [str(model)], checks)

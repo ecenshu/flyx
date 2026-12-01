@@ -15,6 +15,7 @@
 
 #include <climits>
 #include <cstdint>
+#include <functional>
 #include <string>
 
 #include "backends/cuda/kernels/block_layout.h"
@@ -150,10 +151,12 @@ struct KernelOptions {
   int strata_chunk = kStrataSelChunk;  // the selection's pairs a chunk (tests: small, for many chunks)
   int strata_hot = 2048;      // pairs a KV head strata attention keeps on the device of those it re-reads from host
                               // memory (a power of two; 0: none)
-  int strata_from = -1;       // FLYX_KV_AUTO: rounds read the copy from this position on (-1: kStrataHostExact
-                              // past the device's part of the K/V)
+  int strata_from = -1;       // FLYX_KV_AUTO: the user's switch (backend option strata_from), above every layout's
+                              // (-1: none given)
   int strata_grid = 0;        // the low-bit copy's grid (KvRef::grid)
   bool strata_mma = true;     // the copy's scan on tensor cores (false: the float32 kernel, for measurement)
+  bool strata_cta2 = true;    // ... a 2-bit copy's of rows over two warps' columns or more on the CTA-packed kernel
+                              // (head dims 128 and 256; false: a warp each), as 3 and 4 bits are.  Same bits
   bool stage_ahead = true;    // K/V in tiers: a cache's positions in host memory copied to its staging beside the
                               // layers before its attention, two stagings taking turns (flyx_seq::stage_begin)
   int stage_blocks = 4;       // ... by this many blocks (kv_stage): fewer leave the bus idle, more take SMs from the
@@ -728,11 +731,11 @@ struct PageGatherCtx {
   const uint8_t* v_page = nullptr;
   const float* ks_page = nullptr;
   const float* vs_page = nullptr;
-  // Shared per-session mapped pinned staging (host and device views of the same allocation).
+  // Requests and bounce buffers have host and device views of the same mapped pinned allocation.
   PageGatherReq* req_host = nullptr;
   PageGatherReq* req_dev = nullptr;
   int32_t* miss_count_host = nullptr;
-  int32_t* miss_count_dev = nullptr;
+  int32_t* miss_count_dev = nullptr; // device counter copied to miss_count_host before the gather callback
   int32_t* miss_map = nullptr;       // device buffer [FLYX_MAX_ROWS][nkv][sel_stride]: bounce index or -1
   uint8_t* bounce_kv_host = nullptr;
   uint8_t* bounce_kv_dev = nullptr;
@@ -1168,12 +1171,46 @@ struct RelStrata {
   const float* sink = nullptr;  // [rows, ld_sink] per-query virtual sink logit
   int ld_sink = 0;
 };
+// A low-bit copy read a chunk of the scan's key splits at a time from device buffers (a copy in host memory: the
+// session's copy ring, runtime/tiers.cpp): chunk c is splits [split[c], split[c + 1]) of the scan's
+// strata_scan_splits(slots, ...), its codes and grids `view[c]` addressed by absolute position: positions from lo[c]
+// (a multiple of 32; INT_MAX: none) to its splits' last key are there.  before(c) runs on the attention's stream
+// before the chunk's scan is launched (the chunk's copy there), after(c) after it (its buffer free for another), and
+// for the last chunk after the pairs refined: they read the codes and grids of positions from lo[n - 1] on in its view
+// (a copy whole in one chunk: every pair's), the others' from `kv` (the home).  The scan's splits, their keys and
+// their order are the copy whole's, and a pair's codes are the same wherever they are read, so are its bits (rule 4).
+constexpr int kStrataMaxChunks = 64;
+struct StrataChunks {
+  struct View {
+    uint32_t *kq = nullptr, *vq = nullptr;
+    __half2 *kqs = nullptr, *vqs = nullptr;
+  };
+  int n = 0;
+  int split[kStrataMaxChunks + 1] = {};
+  int lo[kStrataMaxChunks] = {};
+  View view[kStrataMaxChunks] = {};
+  std::function<void(int)> before, after;
+};
+// The splits the scan of a round's strata attention takes of `slots`: the tensor-core scan all of them, the float32 one
+// (KernelOptions::strata_mma false: measurement) kAttnCoresSplits at most.
+inline int strata_scan_splits(int slots, bool mma) {
+  return mma || slots < kAttnCoresSplits ? slots : kAttnCoresSplits;
+}
 void attention_strata(const float* q, KvRef kv, const StrataScratch& scratch, int nh, int nkv, int hd, int rows,
                       float scale, const DevParams* P, const float* gate, int ld_gate, float* out, int ld_out,
                       float* partial, int slots, const Launch& L, int from = 0, cudaEvent_t second_ready = nullptr,
-                      const DevParams* P_hot = nullptr, RelStrata rel = {});
+                      const DevParams* P_hot = nullptr, RelStrata rel = {}, const StrataChunks* chunks = nullptr);
 bool strata_supported(int nh, int nkv, int hd, int bits);
 int strata_words(int hd, int bits);  // 32-bit words of codes a position and head (StrataLayout)
+
+// Synthetic inputs for the eager probe. dst starts at element first in its plane, so a separately
+// allocated host suffix can reproduce the exact device history at the same positions.
+enum class ProbeValues { f16, e4m3, scale, codes, grid, f32 };
+void strata_probe_fill(void* dst, size_t count, ProbeValues type, uint32_t seed, size_t first, cudaStream_t st,
+                       int bits = 2);
+// The probe's timing gate: `st` waits until the host writes nonzero to *open (mapped host memory), 2 s at most, so
+// the work queued behind it runs back to back once the host has queued all of it.
+void strata_probe_gate(const int* open, cudaStream_t st);
 
 // out = silu(a) * b, a and b are column blocks of the same rows.
 void swiglu(const float* gu, int ld, int I, float* out, int ld_out, int rows, cudaStream_t st);
@@ -1400,8 +1437,8 @@ void dspine_scores(const float* g, const float* sv, const float* bias, const flo
 constexpr int kDSpineMaxRank = (48 * 1024 / int(sizeof(float)) - FLYX_DSPINE_MAX_TOPK) / 8 * 8;
 void dspine_walk(const DevParams* P, const int* cand, const int* pick, int k, int width, const int* oracle,
                  int* drafts, cudaStream_t st);
-// Copy rows of x into feats at column block `slot` (taps).
-void tap_copy(const float* x, int H, float* feats, int ld_feats, int slot, int rows, cudaStream_t st);
+// Copy rows of x into feats at column block `slot` (taps); streams > 1 averages `streams` HC streams of x [rows, streams, H].
+void tap_copy(const float* x, int H, float* feats, int ld_feats, int slot, int rows, cudaStream_t st, int streams = 1);
 void tap_copy(const bf16* x, int H, float* feats, int ld_feats, int slot, int rows, cudaStream_t st);
 // Draft context K/V: kv rows [rows, layers * 2 * nkv * hd] = per layer [k | v]; k -> rmsnorm -> rope -> dK[layer][slot].
 // ring > 0: slot = pos % ring (sliding-window DFlash2 context ring; rotary still uses logical pos).
@@ -1529,9 +1566,11 @@ constexpr int kHring = 64;  // target hidden kept for the last kHring positions 
 // MTP input rows: cat[r] = [rmsnorm(E[tokens[r]]) * (offset + we) | rmsnorm(h_r) * (offset + wh)] with
 // h_0 = h0 if given, else hring[base - 1]; h_r = hn[r - 1] for r > 0 (base from P, PosSel).
 // emb (E null): the rows' embeddings already looked up, [rows, H] (embed_blocks).
+// streams > 1: HC mode writing rows * streams output rows of [norm_emb(e_r) | norm_hidden_c(h_{r,c})] starting at row_offset.
 void mtp_gather(const DevParams* P, int pos_sel, bool skip_if_noop, const float* h0, const float* hring,
                 const float* hn, int ldh, const int* tokens, const bf16* E, const float* emb, const float* we,
-                const float* wh, float offset, float eps, int H, int rows, float* cat, cudaStream_t st);
+                const float* wh, float offset, float eps, int H, int rows, float* cat, cudaStream_t st,
+                int streams = 1, int row_offset = 0);
 // hring[(base + r) % kHring] = hn[r] for the last kHring of `rows` rows.
 void hring_put(const DevParams* P, int pos_sel, bool skip_if_noop, const float* hn, int ldh, int rows, float* hring,
                int H, cudaStream_t st);
@@ -1751,10 +1790,10 @@ void vision_pos_embed_add(float* x, const float* pos, int pos_rows, int H, int r
 // Add bilinearly interpolated 2D position embedding from [pos_h, pos_w, H] using per-row coords and grid dims.
 void vision_pos_embed_bilinear_add(float* x, const float* pos, int pos_h, int pos_w, int H, const int32_t* coords_h,
                                    const int32_t* coords_w, const int32_t* row_gh, const int32_t* row_gw, int rows,
-                                   cudaStream_t st);
+                                   cudaStream_t st, bool half_pixel = false);
 // 2D axial Vision RoPE in-place on Q and K heads inside qkv [rows, ld] at offsets q_off, k_off.
 void vision_rope_2d(float* qkv, int ld, int q_off, int k_off, int nh, int hd, double theta, const int32_t* coords_h,
-                    const int32_t* coords_w, int rows, cudaStream_t st);
+                    const int32_t* coords_w, int rows, cudaStream_t st, bool pairwise_wh = false);
 // Bidirectional block-diagonal vision attention (arbitrary hd <= 256, float32 online softmax) over cu_seqlens segments.
 void vision_attention(const float* qkv, int ld, int q_off, int k_off, int v_off, int nh, int hd,
                       const int32_t* cu_seqlens, int n_segs, int rows, float scale, float* out, int ld_out,

@@ -3,6 +3,7 @@
 // 1. Grammar rollback near max_ctx must not launch a speculative round past flyx_room(at, max_ctx).
 // 2. Failed Session::prepare() (rewind error) must reset device and host session state cleanly.
 // 3. Session::tokenize() must not match an empty history_text_ against every subsequent prompt.
+// 4. A backend error taking a round tail's end checkpoint fails a prefill-only request.
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
@@ -528,6 +529,313 @@ void test_thinking_budget(const char* model, const flyx_backend_api* cpu) {
                            " tokens against " + std::to_string(after.size()) + ")");
 }
 
+void test_capacity_parity(const char* model) {
+  EngineOptions options;
+  options.backend = "cpu_ref";
+  options.speculative = true;
+  options.drafter = "none";  // allow lookup speculation without a capacity-dependent learned drafter
+  options.max_ctx = 16384;
+  options.kv_ram = 0;
+  options.kv_method = "exact";
+  options.max_new_tokens = 48;
+  Engine e;
+  std::string err;
+  if (!e.load(model, options, &err)) return check(false, err);
+  GenerateRequest rq;
+  rq.ignore_eos = true;
+  rq.prompt.assign(820, 7);
+  for (float temperature : {0.f, 0.85f}) {
+    rq.sampling = SamplingParams{temperature, 0.9f, 16, 731};
+    auto collect = [&](Session& s) {
+      std::vector<int32_t> ids;
+      GenerateResult result;
+      const int rc = generate(s, rq, [&](std::string_view, const int32_t* t, int n) {
+        if (n) ids.insert(ids.end(), t, t + n);
+        return true;
+      }, &result, &err);
+      check(rc == 0 && ids.size() == 48, "engine reply default honored through the last output row: " + err);
+      return ids;
+    };
+    Session standalone(&e), bounded(&e);
+    const auto plan = e.plan_for_capacity(request_capacity(e, rq));
+    if (!standalone.init(&err) || !bounded.init(plan, &err)) return check(false, err);
+    check(standalone.capacity() == options.max_ctx && bounded.capacity() == 5120 && plan.size.host == 0 &&
+              collect(standalone) == collect(bounded), "full and bounded cpu_ref generate identical token IDs");
+  }
+  rq.max_new_tokens = 6144 - int(rq.prompt.size());
+  check(request_capacity(e, rq) == 7168, "exact half-step retains one aligned headroom allowance");
+  ++rq.max_new_tokens;
+  check(request_capacity(e, rq) == 9216, "one logical position over the half-step advances to the next tier");
+  rq.max_new_tokens = INT32_MAX;
+  check(request_capacity(e, rq) == options.max_ctx, "wide prompt plus limit arithmetic saturates at model context");
+  rq.prefill_only = true;
+  check(request_capacity(e, rq) == options.max_ctx, "prewarm reserves the requested follow-up envelope");
+  rq.max_new_tokens = 0;
+  rq.prompt.resize(4090);
+  check(request_capacity(e, rq) == 7168, "prewarm crosses the tier boundary with the engine reply default");
+}
+
+int g_replay_miss_calls = 0;
+int hook_replay_head_miss(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g) {
+  if (!g) return g_cpu->replay_head(p, s, nullptr);
+  ++g_replay_miss_calls;
+  return 1;  // ABI 58: pre-head vector unavailable; caller must fall back to prefill
+}
+const char* hook_stale_last_error() { return "stale unrelated error"; }
+
+// A prefill-only prompt whose last pass is a round's rows (passes of 32): its restore point is the pass's start, and
+// the checkpoint at its end serves only the same prompt again (Session::round_tail).  A backend error taking that
+// checkpoint fails the request, as one taking any other prompt-end checkpoint does.
+int g_ck_calls = 0, g_fail_ck_at = -1;
+int hook_counted_checkpoint(flyx_seq* s, int32_t c) {
+  if (++g_ck_calls == g_fail_ck_at) return -1;
+  return g_cpu->checkpoint(s, c);
+}
+
+void test_round_tail_checkpoint_error(const char* model, const flyx_backend_api* cpu) {
+  g_cpu = cpu;
+  auto delegated = *cpu;
+  delegated.checkpoint = hook_counted_checkpoint;
+  flyx_test_delegate(&delegated);
+  EngineOptions eo;
+  eo.backend = "test-host-kv";
+  eo.max_ctx = 128;
+  eo.prefill_chunk = 32;
+  eo.speculative = false;
+  Engine engine;
+  std::string err;
+  if (!engine.load(model, eo, &err)) {
+    check(false, "load engine for the round tail's checkpoint error: " + err);
+    return;
+  }
+  const auto seed = engine.tokenizer().encode("The quick brown fox jumps over the lazy dog.");
+  GenerateRequest rq;
+  for (int i = 0; i < 40; ++i) rq.prompt.push_back(seed[size_t(i) % seed.size()]);
+  rq.prefill_only = true;
+  for (const bool fail : {false, true}) {
+    Session s(&engine);
+    if (!s.init(&err)) {
+      check(false, "session init: " + err);
+      return;
+    }
+    g_ck_calls = 0;
+    g_fail_ck_at = fail ? 2 : -1;
+    GenerateResult res;
+    std::string gerr;
+    const int rc = generate(s, rq, [](std::string_view, const int32_t*, int) { return true; }, &res, &gerr);
+    if (!fail)
+      check(rc == 0 && g_ck_calls == 2,
+            "a prefill-only prompt ending in a round's pass checkpoints the pass's start and its end (" +
+                std::to_string(g_ck_calls) + " checkpoints)");
+    else
+      check(rc != 0 && gerr.find("could not checkpoint") != std::string::npos && s.state_pos() == 0,
+            "a backend error checkpointing the end of a round tail fails the prefill-only request (" + gerr + ")");
+  }
+  g_fail_ck_at = -1;
+}
+
+// Session::first_long_pass against every split: for each chunk of 17 to 160 rows and up to 700 rows, it gives a first
+// pass exactly where some passes of 17 rows to a chunk each hold the rows, one that leaves rows such passes still
+// hold, and the longest such pass.
+void test_first_long_pass() {
+  const int least = FLYX_MAX_ROWS + 1, most_rows = 700;
+  int wrong = 0;
+  std::string first_wrong;
+  for (int chunk = least; chunk <= 160; ++chunk) {
+    std::vector<char> fits(size_t(most_rows) + 1, 0);  // fits[r]: r rows go in such passes (0 rows: none needed)
+    fits[0] = 1;
+    for (int r = least; r <= most_rows; ++r)
+      for (int p = least; p <= std::min(chunk, r) && !fits[size_t(r)]; ++p) fits[size_t(r)] = fits[size_t(r - p)];
+    for (int r = 0; r <= most_rows; ++r) {
+      int longest = 0;
+      for (int p = least; p <= std::min(chunk, r); ++p)
+        if (fits[size_t(r - p)]) longest = p;
+      if (Session::first_long_pass(r, chunk) != (r > 0 && fits[size_t(r)] ? longest : 0) && wrong++ == 0)
+        first_wrong = std::to_string(r) + " rows in passes of " + std::to_string(chunk) + ": " +
+                      std::to_string(Session::first_long_pass(r, chunk)) + ", not " + std::to_string(longest);
+    }
+  }
+  check(wrong == 0 && Session::first_long_pass(33, 32) == 0 && Session::first_long_pass(65, 32) == 31 &&
+            Session::first_long_pass(34, 32) == 17 && Session::first_long_pass(140, 128) == 123 &&
+            Session::first_long_pass(16, 128) == 0 && Session::first_long_pass(40, 16) == 0,
+        "the first of passes longer than a round's rows, up to a chunk, is the longest that leaves rows such passes "
+        "hold, and there is one exactly where such passes hold the rows (" + std::to_string(wrong) + " wrong" +
+            (first_wrong.empty() ? "" : ", first " + first_wrong) + ")");
+}
+
+void test_replay_head_miss_falls_back(const char* model, const flyx_backend_api* cpu) {
+  g_cpu = cpu;
+  g_replay_miss_calls = 0;
+  auto delegated = *cpu;
+  delegated.replay_head = hook_replay_head_miss;
+  delegated.last_error = hook_stale_last_error;
+  flyx_test_delegate(&delegated);
+
+  EngineOptions eo;
+  eo.backend = "test-host-kv";
+  eo.max_ctx = 128;
+  eo.speculative = false;
+  Engine engine;
+  std::string err;
+  if (!engine.load(model, eo, &err)) {
+    check(false, "load engine for replay_head miss fallback: " + err);
+    return;
+  }
+  Session s(&engine), fresh(&engine);
+  if (!s.init(&err) || !fresh.init(&err)) {
+    check(false, "session init: " + err);
+    return;
+  }
+  const auto p = engine.tokenizer().encode("The quick brown fox jumps over the lazy dog.");
+  auto run = [&](Session& sess, const SamplingParams& sp, GenerateResult* out_res, std::vector<int>* passes) {
+    GenerateRequest rq;
+    rq.prompt = p;
+    rq.max_new_tokens = 8;
+    rq.ignore_eos = true;
+    rq.sampling = sp;
+    if (passes) {
+      passes->clear();
+      rq.on_prefill = [passes](int done, int) { passes->push_back(done); };
+    }
+    std::vector<int32_t> toks;
+    std::string gerr;
+    const int rc = generate(sess, rq,
+                            [&](std::string_view, const int32_t* t, int nt) {
+                              toks.insert(toks.end(), t, t + nt);
+                              return true;
+                            },
+                            out_res, &gerr);
+    check(rc == 0, "replay_head miss fallback generate: " + gerr);
+    return toks;
+  };
+  GenerateResult r1, r2, rf;
+  std::vector<int> passes;
+  run(s, SamplingParams{}, &r1, nullptr);
+  const SamplingParams sp{0.9f, 0.9f, 16, 4242};
+  const auto got = run(s, sp, &r2, &passes);
+  const auto want = run(fresh, sp, &rf, nullptr);
+  check(g_replay_miss_calls == 1 && r2.usage.reused_tokens < int(p.size()) && !passes.empty() &&
+            passes.front() == r2.usage.reused_tokens && passes.back() == int(p.size()) && got == want,
+        "replay_head returning 1 falls back cleanly to normal prefill and matches fresh (calls=" +
+            std::to_string(g_replay_miss_calls) + ", reused=" + std::to_string(r2.usage.reused_tokens) + "/" +
+            std::to_string(p.size()) + ")");
+}
+
+int g_unaligned_ck_calls = 0;
+int g_unaligned_pos = 0;
+int hook_unaligned_prefill(flyx_plan* p, flyx_seq* s, const int32_t* t, int32_t n, const flyx_gen_params* g) {
+  const int rc = g_cpu->prefill(p, s, t, n, g);
+  if (rc == 0) g_unaligned_pos += n;
+  return rc;
+}
+int hook_unaligned_rewind(flyx_seq* s, int32_t pos, int32_t anchor) {
+  const int rc = g_cpu->rewind(s, pos, anchor);
+  if (rc == 1) g_unaligned_pos = pos;
+  else if (rc == 0) g_unaligned_pos = 0;
+  return rc;
+}
+int hook_unaligned_restore(flyx_seq* s, int32_t c, int32_t anchor) {
+  const int rc = g_cpu->restore(s, c, anchor);
+  if (rc >= 0) g_unaligned_pos = rc;
+  return rc;
+}
+int hook_unaligned_checkpoint(flyx_seq* s, int32_t c) {
+  ++g_unaligned_ck_calls;
+  if (g_unaligned_pos % 16 != 0) return -1;  // aligned-only backend refuses unaligned checkpoint
+  return g_cpu->checkpoint(s, c);
+}
+
+void test_unaligned_prompt_end_replay(const char* model, const flyx_backend_api* cpu) {
+  g_cpu = cpu;
+  g_unaligned_ck_calls = 0;
+  g_unaligned_pos = 0;
+  auto delegated = *cpu;
+  delegated.prefill_align = [](flyx_bmodel*) -> int32_t { return 16; };
+  delegated.prefill = hook_unaligned_prefill;
+  delegated.rewind = hook_unaligned_rewind;
+  delegated.restore = hook_unaligned_restore;
+  delegated.checkpoint = hook_unaligned_checkpoint;
+  flyx_test_delegate(&delegated);
+
+  EngineOptions eo;
+  eo.backend = "test-host-kv";
+  eo.max_ctx = 128;
+  eo.prefill_chunk = 16;
+  eo.speculative = false;
+  Engine engine;
+  std::string err;
+  if (!engine.load(model, eo, &err)) {
+    check(false, "load engine for unaligned prompt-end replay: " + err);
+    return;
+  }
+  check(engine.prefill_align() == 16, "delegated prefill_align is 16");
+  const int align = engine.prefill_align();
+  const int n_u = 2 * align + 5;               // 37: non-aligned
+  const int aligned_ck = n_u / align * align;  // 32
+  std::vector<int32_t> pu;
+  const auto seed = engine.tokenizer().encode("The quick brown fox jumps over the lazy dog.");
+  for (int i = 0; i < n_u; ++i) pu.push_back(seed[size_t(i) % seed.size()]);
+
+  auto run = [&](Session& sess, int max_new, const SamplingParams& sp, std::vector<int32_t> cks,
+                 GenerateResult* out_res, std::vector<int>* passes) {
+    GenerateRequest rq;
+    rq.prompt = pu;
+    rq.max_new_tokens = max_new;
+    rq.ignore_eos = true;
+    rq.sampling = sp;
+    rq.checkpoints = std::move(cks);
+    if (passes) {
+      passes->clear();
+      rq.on_prefill = [passes](int done, int) { passes->push_back(done); };
+    }
+    std::vector<int32_t> toks;
+    std::string gerr;
+    const int rc = generate(sess, rq,
+                            [&](std::string_view, const int32_t* t, int nt) {
+                              toks.insert(toks.end(), t, t + nt);
+                              return true;
+                            },
+                            out_res, &gerr);
+    check(rc == 0, "unaligned prompt-end replay generate: " + gerr);
+    return toks;
+  };
+  const SamplingParams greedy{};
+  const SamplingParams sampled{0.9f, 0.9f, 16, 2026};
+  Session sf1(&engine), sf2(&engine), s(&engine);
+  if (!sf1.init(&err) || !sf2.init(&err) || !s.init(&err)) {
+    check(false, "session init: " + err);
+    return;
+  }
+  GenerateResult rf1, rf2, r1, r2, r3, r4;
+  g_unaligned_pos = 0;
+  const auto want_g = run(sf1, 8, greedy, {}, &rf1, nullptr);
+  g_unaligned_pos = 0;
+  const auto want_s = run(sf2, 8, sampled, {}, &rf2, nullptr);
+
+  std::vector<int> passes;
+  g_unaligned_pos = 0;
+  run(s, 2, greedy, {aligned_ck}, &r1, nullptr);  // 1 round: inside FLYX_ROUND_SLOTS - 1 (= 2) rollback window
+  g_unaligned_ck_calls = 0;
+  const auto got_rw_g = run(s, 2, greedy, {}, &r2, &passes);
+  check(r2.usage.reused_tokens == n_u && passes == std::vector<int>{n_u} && g_unaligned_ck_calls == 0 &&
+            r2.reuse.find("rolled back to prompt end") != std::string::npos &&
+            got_rw_g == std::vector<int32_t>(want_g.begin(), want_g.begin() + 2),
+        "unaligned n=" + std::to_string(n_u) + " in-window greedy replay skips unaligned checkpoint (" + r2.reuse +
+            ", ck_calls=" + std::to_string(g_unaligned_ck_calls) + ")");
+  g_unaligned_ck_calls = 0;
+  const auto got_rw_s = run(s, 8, sampled, {}, &r3, &passes);
+  check(r3.usage.reused_tokens == n_u && passes == std::vector<int>{n_u} && g_unaligned_ck_calls == 0 &&
+            r3.reuse.find("rolled back to prompt end") != std::string::npos && got_rw_s == want_s,
+        "unaligned n=" + std::to_string(n_u) + " in-window sampled replay (" + r3.reuse + ")");
+
+  // Advance past rollback window: no prompt-end checkpoint exists at 37, so retry safely falls back to 32.
+  run(s, 40, greedy, {aligned_ck}, &r1, nullptr);
+  const auto got_past = run(s, 8, greedy, {}, &r4, &passes);
+  check(r4.usage.reused_tokens == aligned_ck && got_past == want_g,
+        "unaligned n=" + std::to_string(n_u) + " past-window safely falls back to aligned checkpoint " +
+            std::to_string(aligned_ck) + " (reused=" + std::to_string(r4.usage.reused_tokens) + ", " + r4.reuse + ")");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -552,5 +860,10 @@ int main(int argc, char** argv) {
   test_round_costs_learned(argv[1], cpu);
   test_default_max_new_tokens(argv[1], cpu);
   test_thinking_budget(argv[1], cpu);
+  test_capacity_parity(argv[1]);
+  test_replay_head_miss_falls_back(argv[1], cpu);
+  test_unaligned_prompt_end_replay(argv[1], cpu);
+  test_round_tail_checkpoint_error(argv[1], cpu);
+  test_first_long_pass();
   return flyx::test::finish("generation_test");
 }

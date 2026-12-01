@@ -5,6 +5,7 @@
 
 #include <cstdint>
 #include <string>
+#include <vector>
 
 #include "core/resources/ledger.h"
 #include "flyx/backend_abi.h"
@@ -25,6 +26,17 @@ struct GpuHeld {
 // the GPU or the host memory K/V may take.
 enum class CtxLimit { kNone, kGpu, kHost };
 
+// One immutable layout and its complete sequence bill, including future checkpoints and round graphs.
+struct SessionPlan {
+  flyx_seq_layout layout{};
+  flyx_seq_size size{};
+};
+
+// Project the loaded placement onto a shorter capacity; the device boundary, copy policy, precision and
+// logical AUTO switch are fixed by the load. Fall back to the verified full layout if the projection differs.
+SessionPlan plan_for_capacity(const flyx_backend_api* api, flyx_bmodel* bm, const SessionPlan& full, int capacity,
+                              uint64_t device_room, uint64_t host_room);
+
 struct Budget {
   Lease weights, workspace;
   uint64_t session_bytes = 0;  // one session's device memory at the engine's context
@@ -35,7 +47,7 @@ struct Budget {
   CtxLimit ctx_limit = CtxLimit::kNone;
   uint64_t ctx_need_more = 0;  // extra bytes on ctx_limit's side needed to reach the wanted context (0: unknown/none)
   // Where a session's K/V caches go, the host memory that takes, and how much may be taken.
-  flyx_seq_layout layout{0, INT32_MAX, FLYX_KV_READ_ALL, 0, 0};
+  flyx_seq_layout layout{0, INT32_MAX, FLYX_KV_READ_ALL, 0, 0, FLYX_STRATA_INHERIT};
   uint64_t session_host_bytes = 0, host_budget = 0;
   // Of session_host_bytes: what is mapped for the device only, in no process memory figure (flyx_seq_size.host_mapped).
   uint64_t session_host_mapped = 0;
@@ -43,6 +55,14 @@ struct Budget {
   // FLYX_KV_AUTO placed with every position exact: its copy did not fit beside the K/V (why: copy_note).
   bool auto_exact = false;
   std::string copy_note;
+  int declined_pair_host_rows = 0;  // exact host rows before AUTO's switch in a feasible but declined pair
+  int declined_pair_copies = 0;     // low-bit copies more in host memory in a feasible but declined pair
+  // FLYX_KV_AUTO: where layout.strata_from, the load's switch, came from (freeze_auto_switch); "" before it.
+  std::string switch_note;
+  // What the backend's preparation of its advice said (prepare_strata_advice; switch_measured: it was asked and
+  // answered): where the switch came from (measured, a record of an earlier load's, the rule's) and its time.
+  bool switch_measured = false;
+  flyx_strata_report switch_report{};
   // True when account() returned false due to insufficient device memory (not a non-OOM backend error).
   bool oom = false;
 };
@@ -63,12 +83,16 @@ struct KvTiers {
   int method = FLYX_KV_READ_ALL, method_arg = 0;  // how rounds read the K/V (flyx_seq_layout)
   bool gpu_paged = false;  // Windows pages the GPU's memory unseen (os::gpu_memory_paged, WSL2): reserve 832 MiB
   bool allow_auto_exact = true;  // a locked AUTO switch must survive placement and retries
+  // The switch every layout placed from these tiers takes (flyx_seq_layout::strata_from): 0 the open's, as before
+  // the load freezes one; then a literal position (freeze_auto_switch), the same in every placement tried.
+  int strata_from = FLYX_STRATA_INHERIT;
 };
 
 // The host memory kv_ram's auto leaves to the system and other programs, of a machine with `total_ram` bytes: a
 // sixteenth of it, at least 2 GiB (32 GB: 2 GiB; 64 GB: 4; 128 GB: 8).  The K/V's host memory is page-locked, so
 // nothing else can have it back while the model is served.
 uint64_t host_keep(uint64_t total_ram);
+uint64_t host_budget(const KvTiers& tiers);
 
 // Device VRAM held back for the CUDA context, fragmentation, and desktop stability: max(384 MiB, total / 40), at least
 // 832 MiB where Windows pages the GPU's memory out of the backend's sight (WSL2).
@@ -113,9 +137,57 @@ std::string oom_fix_advice(bool has_others, bool has_drafter);
 // Why the context is no longer (b.ctx_limit) and what would give more, for the load's log; "" when nothing cut it.
 std::string ctx_limit_note(const Budget& b);
 
-// Try to fit two sessions at the context and attention precision account() selected for one.
-// The model and workspace are already charged to the ledger. Keep the original layout if both cannot fit.
+// The 32-bit words of a position's low-bit codes of one KV head (K's, and as many of V's), `bits` bits a value, as the
+// CUDA backend packs them (StrataLayout, kernels.cuh): K's pairs in groups of 16 / bits a word, a remainder shared
+// across lanes, V's alike; 0 for bits outside 2 to 4.  3 bits pad: 26 words at head dim 256, 16 at 128, 4 at 32
+// (strata_copy_bytes_cuda holds the two to each other).
+int copy_words(int head_dim, int bits);
+
+// The bytes one position of one layer's low-bit copy (FLYX_KV_STRATA, FLYX_KV_AUTO; `bits` bits) takes, from the
+// target's full-attention K/V caches the copies are made of (not a drafter's, not a sliding window's): K's and V's
+// codes of each KV head (copy_words a head each), and their binary16 (lo, step) pairs.  The CUDA backend's copies of
+// 2, 3 and 4 bits hold exactly this.  0: no such cache.
+uint64_t copy_position_bytes(const flyx_model_desc& model, int bits);
+
+// A low-bit copy in host memory crosses the bus whole every round past the switch; a copy the backend keeps only for
+// speed (flyx_memory_info::speed: the head's) saves a part of a round.  Whether `speed` bytes more room would keep
+// fewer of budget.layout's copies in host memory, the layout placed again as account() placed it, and a copy's
+// bytes a round at the full context (`copy_round`) are kCopyRoundFloor or more: more than the head's copies save.
+// False where the layout hosts no copy, or the GPU's part or the copies' are the user's (tiers.gpu, tiers.copy_gpu).
+constexpr uint64_t kCopyRoundFloor = 128ull << 20;
+bool speed_frees_copies(const flyx_backend_api* api, flyx_bmodel* bm, const KvTiers& tiers, const Budget& budget,
+                        uint64_t speed, uint64_t copy_round);
+
+// FLYX_KV_AUTO's switch for the load: one position, frozen in budget->layout.strata_from (and tiers->strata_from, for
+// the placements tried after it) before any session or second session, so that every session of the load, plain,
+// drafted, short or restored, reads the same rows exactly.  account() placed the session with the switch the open
+// set (the engine's compatibility estimate): that placement is kept where the user set the GPU's part (tiers.gpu) or
+// no K/V may go to host memory, and where it is wholly exact on the GPU unless the backend measures.  Else the
+// session's placement with the copy (any switch before the context) is asked of the backend: with `measure` (the
+// load's rounds) and a backend that measures, prepare_strata_advice first, once (budget->switch_report says what it
+// did); then FLYX_STRATA_ADVISE, which recommends a switch for it.  That switch is placed as a fixed position, and the
+// backend asked again for the placement it gave: the same answer is the switch.  Another answer is placed once more;
+// a second miss, or a placement that does not fit the budget, keeps account()'s.  A session wholly exact on the GPU
+// takes the copy only where the recommended switch is before its end, the copies cost none of its positions on the
+// GPU, and, with `ledger` and a `session_limit` that seats a second session (0: the engine decides, 2: asked for),
+// the pair fit_second_session would seat does no worse than the exact session's (seated if that one is, as many of
+// its positions on the GPU, no more of its bytes in host memory).  A placement other than the one the backend
+// prepared its advice for is frozen with the backend told to forget the measurements (budget->switch_report then
+// says the switch is not theirs).  Only placements are tried: no lease moves.
+void freeze_auto_switch(const flyx_backend_api* api, flyx_bmodel* bm, KvTiers* tiers, Budget* budget,
+                        const flyx_strata_request* measure = nullptr, const ResourceLedger* ledger = nullptr,
+                        int session_limit = 1);
+
+// Try to fit two sessions at the context, attention precision and switch account() and freeze_auto_switch selected
+// for one.  The model and workspace are already charged to the ledger.  With preserve_placement (sessions the
+// engine decides, not --sessions), keep the single-session layout if the pair would read more positions before AUTO's
+// switch past its GPU part, over the bus (declined_pair_host_rows), or keep more layers' low-bit copies in host
+// memory (declined_pair_copies): each crosses the bus every round, and a second full-context session only pays under
+// two long conversations at once.
+// A switch measured for the one session's placement (budget->switch_report) is kept only for a pair placed as it
+// is; a pair placed otherwise takes the backend's switch for that placement without the measurements (the backend
+// told to forget them), placed again at it, and the report says so.
 void fit_second_session(const flyx_backend_api* api, flyx_bmodel* bm, const KvTiers& tiers,
-                        const ResourceLedger& ledger, Budget* budget);
+                        const ResourceLedger& ledger, Budget* budget, bool preserve_placement = false);
 
 }  // namespace flyx::plan

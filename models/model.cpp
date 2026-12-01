@@ -3,9 +3,11 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <stdexcept>
 
 #include "core/interfaces/options.h"
+#include "models/gguf.h"
 #include "models/inkling2/inkling2.h"
 #include "models/llama/llama.h"
 #include "models/qwen35/qwen35.h"
@@ -225,9 +227,9 @@ bool choose_drafters(const ModelOptions& o, const DrafterSources& has, std::vect
       break;
     }
   }
-  // EAGLE-4 keeps its h per position in the one ring a sequence has, where an MTP layer keeps the target's hidden: a
-  // model drafts with one of them, EAGLE-4 when both are there (auto, all).
-  if (block && has.block == Drafter::kEagle4) mtp = false;
+  // EAGLE-4 and llama.cpp's DSpark GGUF keep per-position state in the one ring a sequence has, where an MTP layer
+  // keeps the target's hidden: a model drafts with one of them, the companion when both are there (auto, all).
+  if ((block && has.block == Drafter::kEagle4) || dspark_gguf) mtp = false;
   // DV's canvas follows its own rounds only, and the controller weighs its warm-up against plain decoding's and
   // lookup's rounds alone: no drafter beside it.
   if (dv && (mtp || block || dspark_gguf)) return *err = "DV drafts alone: not beside another drafter", false;
@@ -318,11 +320,27 @@ int Tables::weight(const std::string& name, std::vector<int64_t> shape, const st
     const bool ok_scale2 = w.scale2 && w.scale2->dtype == FLYX_DT_F32 && w.scale2->nbytes >= sizeof(float);
     if (!ok_scale || !ok_scale2)
       throw std::runtime_error(name + ": NVFP4 without valid scales");
-  } else if (!ggml_scale_name.empty()) {
-    if (const flyx_tensor_view* s2 = file_->tensor(ggml_scale_name)) {
+  } else {
+    // A GGUF's NVFP4 and F8_E4M3 matrices carry their scale as NAME.scale (llama.cpp's, float32: [1], ModelOpt's
+    // weight_scale_2, about 1e-4; [E] for an expert stack, one an expert); the other GGML types have none unless the
+    // model names one.
+    std::string scale_name = ggml_scale_name;
+    constexpr std::string_view kWeight = ".weight";
+    if (scale_name.empty() && (t->dtype == FLYX_DT_GGML_NVFP4 || t->dtype == FLYX_DT_F8E4M3) &&
+        (t->ndim == 2 || t->ndim == 3) && name.ends_with(kWeight))
+      scale_name = name.substr(0, name.size() - kWeight.size()) + ".scale";
+    if (const flyx_tensor_view* s2 = scale_name.empty() ? nullptr : file_->tensor(scale_name)) {
       const bool ok_s2 = s2->dtype == FLYX_DT_F32 && s2->ndim == 1 &&
                          (s2->shape[0] == 1 || (t->ndim == 3 && s2->shape[0] == t->shape[0]));
-      if (!ok_s2) throw std::runtime_error(ggml_scale_name + ": invalid GGML scale tensor");
+      if (!ok_s2) throw std::runtime_error(scale_name + ": invalid GGML scale tensor");
+      // A scale multiplies every value it covers: finite, and a per-tensor NAME.scale positive (a model's own
+      // per-expert scales may zero an expert). A matrix without one is read as stored.
+      for (int64_t i = 0; i < s2->shape[0]; ++i) {
+        float g;
+        std::memcpy(&g, static_cast<const uint8_t*>(s2->data) + size_t(i) * sizeof(float), sizeof(float));
+        if (!std::isfinite(g) || (ggml_scale_name.empty() && !(g > 0)))
+          throw std::runtime_error(scale_name + ": scale " + std::to_string(g) + " is not a positive finite number");
+      }
       w.scale2 = s2;
     }
   }
@@ -492,10 +510,10 @@ struct ArchEntry {
 
 constexpr ArchEntry kArchitectures[] = {
     {"qwen35", qwen35::open, true, true, nullptr},
-    {"qwen4exp", qwen4exp::open, true, false, nullptr, qwen4exp::kPleTable},
+    {"qwen4exp", qwen4exp::open, true, true, nullptr, qwen4exp::kPleTable},
     {"qwen3", llama::open, true, false, "lora"},  // Llama's layer with q/k norms; their own adapters (a V-LoRA)
     {"llama", llama::open, false, false, "lora"},
-    {"inkling2_loop", inkling2::open, true, false, nullptr},
+    {"inkling2_loop", inkling2::open, true, true, nullptr},
 };
 
 }  // namespace
@@ -522,6 +540,8 @@ std::unique_ptr<Model> open(const ModelFile& file, const ModelOptions& o, std::s
     if (entry.reads) reads.emplace_back(entry.reads);
     if (!reads_required(file, reads, err)) return nullptr;
     try {
+      if (std::string why = GgufMeta::rotated_basis(file.header()); !why.empty())
+        return *err = "bad model file: " + why, nullptr;
       return entry.open(file, o, err);
     } catch (const std::exception& e) {
       *err = std::string("bad model file: ") + e.what();

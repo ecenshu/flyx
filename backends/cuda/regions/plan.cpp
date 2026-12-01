@@ -3,6 +3,7 @@
 // implementation of each node (the generic one or a fused override that fits);
 // lower() resolves a program into a plan, forward() executes its nodes on a sequence (a prefill pass or a round).
 #include "backends/cuda/regions/layers.h"
+#include "ops/vision/ref.h"
 
 #include <algorithm>
 #include <climits>
@@ -77,7 +78,9 @@ bool supported(const flyx_bmodel* m, const Block& blk, std::string* why) {
   } else if (const auto* t = std::get_if<MtpBlock>(&blk)) {
     if (t->norm_emb.offset != t->norm_hidden.offset || t->norm_emb.eps != t->norm_hidden.eps)
       return no("the MTP gather takes one offset and eps for its two norms");
-    if (m->states.ring_width != block<AttnBlock>(m, t->attn).hidden) return no("the MTP ring keeps one hidden vector per position");
+    const int ring_w = t->has_hc ? block<HcBlock>(m, t->hc_attn).streams * block<AttnBlock>(m, t->attn).hidden
+                                 : block<AttnBlock>(m, t->attn).hidden;
+    if (m->states.ring_width != ring_w) return no("the MTP ring keeps one hidden vector per position");
   } else if (const auto* d = std::get_if<DFlashBlock>(&blk)) {
     if (!attention_head_dim(d->hd) || d->sel_topk > kWalkMax || d->block < 2 || d->block > FLYX_MAX_ROWS ||
         (d->conv() && (d->conv_group < 1 || d->hidden % d->conv_group)) || d->nkv < 1 || d->nh % d->nkv)
@@ -114,7 +117,7 @@ bool supported(const flyx_bmodel* m, const Block& blk, std::string* why) {
   } else if (const auto* va = std::get_if<VitAttnBlock>(&blk)) {
     if (va->nh < 1 || va->hd < 1 || va->hd > 256 || va->hidden % 8 || (va->nh * va->hd) % 8)
       return no("vit_attn dimensions outside what the CUDA kernels support (head_dim <= 256, widths multiple of 8)");
-    if (va->rope_mode == FLYX_VROPE_AXIAL_2D && va->hd % 4 != 0)
+    if ((va->rope_mode == FLYX_VROPE_AXIAL_2D || va->rope_mode == FLYX_VROPE_PAIRWISE_WH) && va->hd % 4 != 0)
       return no("vit_attn 2D axial RoPE requires head_dim divisible by 4");
   } else if (const auto* vf = std::get_if<VitMlpBlock>(&blk)) {
     if (vf->hidden % 8 || vf->inter % 8)
@@ -209,9 +212,13 @@ const Block* block_of(const flyx_bmodel* m, const flyx_node& n, std::string* err
              std::holds_alternative<MoeBlock>(*b) || std::holds_alternative<HcBlock>(*b) || std::holds_alternative<PleBlock>(*b);
       break;
     case FLYX_NODE_TAP: {
-      if (const auto* d = std::get_if<DFlashBlock>(b)) fits = n.arg0 >= 0 && n.arg0 < d->n_taps;
-      else if (const auto* ds = std::get_if<DSparkBlock>(b)) fits = n.arg0 >= 0 && n.arg0 < ds->n_taps;
-      else if (const auto* e = std::get_if<Eagle4Block>(b)) fits = n.arg0 >= 0 && n.arg0 < e->n_taps && !n.arg1;
+      const bool ok_flag = n.arg1 == 0 || n.arg1 == FLYX_TAP_NORMED ||
+                           (n.arg1 == FLYX_TAP_HC_MEAN && m->need.hc_streams > 0);
+      if (const auto* d = std::get_if<DFlashBlock>(b)) fits = ok_flag && n.arg0 >= 0 && n.arg0 < d->n_taps;
+      else if (const auto* ds = std::get_if<DSparkBlock>(b)) fits = ok_flag && n.arg0 >= 0 && n.arg0 < ds->n_taps;
+      else if (const auto* e = std::get_if<Eagle4Block>(b))
+        fits = (n.arg1 == 0 || (n.arg1 == FLYX_TAP_HC_MEAN && m->need.hc_streams > 0)) && n.arg0 >= 0 &&
+               n.arg0 < e->n_taps;
       break;
     }
     case FLYX_NODE_DRAFT:
@@ -243,8 +250,9 @@ bool fused_mtp_draft(const flyx_bmodel* m, const Block& blk) {
   const auto* t = std::get_if<MtpBlock>(&blk);
   if (!t) return false;
   const auto& a = block<AttnBlock>(m, t->attn);
-  const auto& f = block<MlpBlock>(m, t->mlp);
-  return a.hidden % 64 == 0 && f.hidden % 64 == 0 && f.inter % 64 == 0;
+  if (const auto* f = std::get_if<MlpBlock>(&m->blocks[size_t(t->mlp)]))
+    return a.hidden % 64 == 0 && f->hidden % 64 == 0 && f->inter % 64 == 0;
+  return std::holds_alternative<MoeBlock>(m->blocks[size_t(t->mlp)]) && a.hidden % 64 == 0;
 }
 bool fused_mtp_context(const flyx_bmodel* m, const Block& blk) {
   const auto* t = std::get_if<MtpBlock>(&blk);
@@ -341,6 +349,13 @@ void forward_nodes(const Pass& ps, size_t begin, size_t end, int copy_prefix) {
   // A prefill's windows of keys past the stagings take the two parities in turn, a small pass past them none (0074).
   std::vector<flyx_seq::StageItem> staged;
   int parity = 0;
+  // A copy in host memory: its chunks (copy_plan, made for the round's prefix by copy_for), each to a buffer of the
+  // copy ring in turn, by DMA up to the prefix (stage_dma) or by the stage kernel.  A wide round reads the copy 16 rows
+  // at a time: a whole copy (one chunk: flyx_bmodel::wide_round) staged so once for all of them, else each 16 rows
+  // copying its chunks itself (flyx_seq::copy_chunks).
+  const int dma_end = s->m->opt.stage_dma ? copy_prefix : 0;
+  int copy_items = 0;
+  if (s->copy_ring > 0) s->copy_plan.dma_end = dma_end;
   auto stage_kv = [&](int kv_idx) {
     const KvBuf& kb = s->kv[size_t(kv_idx)];
     if (kb.vk && ps.reads_cache(kb)) {
@@ -355,8 +370,9 @@ void forward_nodes(const Pass& ps, size_t begin, size_t end, int copy_prefix) {
         staged.push_back({kv_idx, false});
       }
     }
-    if (kb.kq_stage && ps.reads_copy_only(kb))
-      staged.push_back({kv_idx, true, copy_prefix, s->copy_scan_end < copy_prefix ? s->copy_scan_end : 0});
+    if (kb.copy_hosted && ps.reads_copy_only(kb) && (ps.rows <= FLYX_MAX_ROWS || s->copy_plan.n == 1))
+      for (int c = 0; c < s->copy_plan.n; ++c)
+        staged.push_back({kv_idx, true, dma_end, 0, -1, c, copy_items++ % s->copy_ring});
   };
   for (size_t i = begin; i < end; ++i) {
     if (ps.p->nodes[i].kind != FLYX_NODE_RUN || !ps.p->block[i]) continue;
@@ -475,8 +491,15 @@ void run_node(const Pass& ps, const flyx_node& n, const Block* b) {
         moe_layer(ps, *me);
       } else if (!n.arg0) {
         head(ps, std::get<HeadBlock>(*b), false);
-      } else if (ps.sample_last) {
-        head(ps, std::get<HeadBlock>(*b), true);
+      } else {
+        const auto& hb = std::get<HeadBlock>(*b);
+        if (ps.sample_last) {
+          head(ps, hb, true);
+          CK(cudaMemcpyAsync(s->head_h, rv.b.h, size_t(hb.hidden) * sizeof(float), cudaMemcpyDeviceToDevice, st));
+        } else {
+          head_norm(hb, rv, ps.rows - 1, 1, s->head_h, residual16(ps));
+        }
+        s->head_captured = true;
       }
       break;
     case FLYX_NODE_TAP: {
@@ -491,15 +514,24 @@ void run_node(const Pass& ps, const flyx_node& n, const Block* b) {
         head_idx = ds.head;
         feats_off = ds.feats_offset;
       }
-      if (n.arg1 == FLYX_TAP_NORMED) {
+      if (n.arg1 == FLYX_TAP_HC_MEAN) {
+        tap_copy(rv.b.hc_wide, s->m->hidden, rv.b.feats + feats_off, rv.ld_feats, n.arg0, ps.rows, st,
+                 s->m->need.hc_streams);
+      } else if (n.arg1 == FLYX_TAP_NORMED) {
         const auto& hb = block<HeadBlock>(s->m, head_idx);
-        if (residual16(ps))
-          rmsnorm(x16_of(rv), s->m->hidden, hb.norm.w, hb.norm.offset, hb.norm.eps, rv.b.h, s->m->hidden, ps.rows,
-                  s->m->hidden, st);
-        else
-          rmsnorm(rv.b.x, s->m->hidden, hb.norm.w, hb.norm.offset, hb.norm.eps, rv.b.h, s->m->hidden, ps.rows,
-                  s->m->hidden, st);
-        tap_copy(rv.b.h, s->m->hidden, rv.b.feats + feats_off, rv.ld_feats, n.arg0, ps.rows, st);
+        if (hb.norm.w) {
+          if (residual16(ps))
+            rmsnorm(x16_of(rv), s->m->hidden, hb.norm.w, hb.norm.offset, hb.norm.eps, rv.b.h, s->m->hidden, ps.rows,
+                    s->m->hidden, st);
+          else
+            rmsnorm(rv.b.x, s->m->hidden, hb.norm.w, hb.norm.offset, hb.norm.eps, rv.b.h, s->m->hidden, ps.rows,
+                    s->m->hidden, st);
+          tap_copy(rv.b.h, s->m->hidden, rv.b.feats + feats_off, rv.ld_feats, n.arg0, ps.rows, st);
+        } else if (residual16(ps)) {
+          tap_copy(x16_of(rv), s->m->hidden, rv.b.feats + feats_off, rv.ld_feats, n.arg0, ps.rows, st);
+        } else {
+          tap_copy(rv.b.x, s->m->hidden, rv.b.feats + feats_off, rv.ld_feats, n.arg0, ps.rows, st);
+        }
       } else if (residual16(ps)) {
         tap_copy(x16_of(rv), s->m->hidden, rv.b.feats + feats_off, rv.ld_feats, n.arg0, ps.rows, st);
       } else {
@@ -606,6 +638,7 @@ int lower(flyx_bmodel* m, const flyx_program* prog, flyx_plan** out) {
     p->phase = prog->phase;
     p->width = 0;
     p->max_rows = prog->max_rows;
+    bool has_class = false;
     p->nodes.assign(prog->nodes, prog->nodes + prog->n_nodes);
     for (const auto& n : p->nodes) {
       std::string err;
@@ -615,6 +648,12 @@ int lower(flyx_bmodel* m, const flyx_program* prog, flyx_plan** out) {
                       (std::holds_alternative<VisionStemBlock>(*b) || std::holds_alternative<VitAttnBlock>(*b) ||
                        std::holds_alternative<VitMlpBlock>(*b) || std::holds_alternative<VisionMergeBlock>(*b));
       if (!ok) return fail("lower: vision plan contains non-vision node");
+      if (const auto* stem = std::get_if<VisionStemBlock>(b)) {
+        has_class = stem->cls_token.present();
+        if (!ops::vision_pos_supported(stem->pos_mode, has_class)) return fail("lower: unsupported stem position mode");
+      }
+      if (const auto* attn = std::get_if<VitAttnBlock>(b); attn && !ops::vision_rope_supported(attn->rope_mode, has_class))
+        return fail("lower: unsupported attention rotary mode");
       p->block.push_back(b);
       p->impl.push_back(&kGeneric);
     }
@@ -747,6 +786,9 @@ int lower(flyx_bmodel* m, const flyx_program* prog, flyx_plan** out) {
   // Its graphs' size, in every session's room (graph_room): a round plan's, but for a tree of given drafts, which the
   // engine lowers and never runs (tests and tree_bench do: a session keeps those in the room the others leave).
   if (p->phase == FLYX_PHASE_ROUND && !(p->tree && !p->drafted_tree)) plan_lowered(m, p.get());
+  if (p->phase == FLYX_PHASE_ROUND) m->round_rows = std::max(m->round_rows, std::min(p->max_rows, FLYX_MAX_ROWS));
+  // (a wide tree reads no strata copy: validate_round)
+  if (wide && !p->tree) m->wide_round = true;
   *out = p.release();
   return 0;
 }

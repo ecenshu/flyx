@@ -1,6 +1,6 @@
 # Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 cmake_minimum_required(VERSION 3.24)
-project(flyx VERSION 0.2.2 LANGUAGES C CXX)
+project(flyx VERSION 0.2.3 LANGUAGES C CXX)
 
 option(FLYX_CUDA "Build the CUDA backend (needs CUDA 13)" ON)
 option(FLYX_TESTS "Build tests" ON)
@@ -170,6 +170,7 @@ add_library(flyx_core STATIC
   core/modelfile/modelfile.cpp
   core/modelfile/sampling.cpp
   core/modelfile/flyx_format.cpp
+  core/modelfile/flyx_pack.cpp
   core/modelfile/gguf_format.cpp
   core/modelfile/drafter_dir.cpp
   core/modelfile/peft_dir.cpp
@@ -177,6 +178,13 @@ add_library(flyx_core STATIC
   core/grammar/grammar.cpp
   core/render/chat.cpp
   core/render/chat_json.cpp
+  core/document/document.cpp
+  core/document/inflate.cpp
+  core/document/ooxml.cpp
+  core/document/pdf.cpp
+  core/document/pdf_glyphs.cpp
+  core/document/xml.cpp
+  core/document/zip.cpp
   core/vision/image.cpp
   core/plan/plans.cpp
   core/plan/budget.cpp
@@ -211,7 +219,7 @@ add_library(flyx_models OBJECT models/model.cpp models/dv.cpp
             models/drafters/eagle4.cpp
             models/drafters/registry.cpp models/llama/llama.cpp models/qwen35/qwen35.cpp models/inkling2/inkling2.cpp
             models/qwen4exp/qwen4exp.cpp
-            models/vision/preprocess.cpp
+            models/vision/preprocess.cpp models/vision/qwen3vl.cpp
             models/formats/formats.cpp models/formats/pytext.cpp models/formats/calls.cpp
             models/formats/tags.cpp models/formats/grammar.cpp models/formats/qwen35.cpp models/formats/inkling2.cpp)
 target_include_directories(flyx_models PRIVATE ${CMAKE_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/include
@@ -254,7 +262,7 @@ add_custom_command(OUTPUT ${FLYX_DASHBOARD_CPP}
                            ${CMAKE_SOURCE_DIR}/cmake/embed_files.cmake
                    COMMENT "Building the dashboard in" VERBATIM)
 set(FLYX_CLI_SOURCES
-    apps/flyx-cli/main.cpp apps/flyx-cli/monitor.cpp
+    apps/flyx-cli/main.cpp apps/flyx-cli/monitor.cpp apps/flyx-cli/pack.cpp
     apps/flyx-server/main.cpp apps/flyx-server/http_util.cpp apps/flyx-server/openai_chat.cpp
     apps/flyx-server/openai_responses.cpp apps/flyx-server/anthropic_messages.cpp
     apps/flyx-server/telemetry.cpp apps/flyx-server/model_host.cpp apps/flyx-server/manage.cpp

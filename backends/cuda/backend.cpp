@@ -435,6 +435,7 @@ const std::vector<OptionSpec>& option_specs() {
        }},
       kernel_bool_choice_opt("strata_grid", &KernelOptions::strata_grid, "normal", "range"),
       kernel_bool_choice_opt("strata_scan", &KernelOptions::strata_mma, "mma", "cores"),
+      kernel_flag_opt("strata_cta2", &KernelOptions::strata_cta2),
       kernel_flag_opt("stage_ahead", &KernelOptions::stage_ahead),
       flag_opt("stage_dma", &BackendOptions::stage_dma),
       flag_opt("strata_compact", &BackendOptions::strata_compact),
@@ -450,6 +451,22 @@ const std::vector<OptionSpec>& option_specs() {
        [](const BackendOptions& o, const BackendOptions& def) -> std::string {
          return o.strata_copy_slots != def.strata_copy_slots
                     ? "strata_copy_slots=" + std::to_string(o.strata_copy_slots)
+                    : "";
+       }},
+      {"strata_copy_chunks",
+       [](const std::string& key, const std::string& val, BackendOptions* o, std::string* err) {
+         if (!parse_whole_val(key, val, &o->strata_copy_chunks, err)) return false;
+         const int n = o->strata_copy_chunks;
+         if (n < 0 || n > kStrataMaxChunks || (n & (n - 1))) {
+           *err = key + " takes 0 (where the ring keeps copies on the GPU) or a power of two from 1 to " +
+                  std::to_string(kStrataMaxChunks);
+           return false;
+         }
+         return true;
+       },
+       [](const BackendOptions& o, const BackendOptions& def) -> std::string {
+         return o.strata_copy_chunks != def.strata_copy_chunks
+                    ? "strata_copy_chunks=" + std::to_string(o.strata_copy_chunks)
                     : "";
        }},
       kernel_whole_opt("stage_blocks", &KernelOptions::stage_blocks, 1),
@@ -504,6 +521,16 @@ const std::vector<OptionSpec>& option_specs() {
          return o.pageable_kv == PageableKvMode::on ? "pageable_kv=on"
                 : o.pageable_kv == PageableKvMode::off ? "pageable_kv=off"
                                                        : "pageable_kv=auto";
+       }},
+      {"strata_profile",
+       [](const std::string& key, const std::string& val, BackendOptions* o, std::string* err) {
+         if (!check_choice(key, val, {"auto", "off", "nocache"}, err)) return false;
+         return strata_profile::parse_mode(val, &o->strata_profile);
+       },
+       [](const BackendOptions& o, const BackendOptions& def) -> std::string {
+         return o.strata_profile == def.strata_profile
+                    ? ""
+                    : std::string("strata_profile=") + strata_profile::mode_name(o.strata_profile);
        }},
       {"pinned_host_mb",
        [](const std::string& key, const std::string& val, BackendOptions* o, std::string* err) {
@@ -670,7 +697,7 @@ int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_
     cudaGetDeviceProperties(&prop, 0);
     std::string err;
     if (opts) {
-      if (opts->lock_auto_from) m->opt.kernels.strata_from = opts->auto_from;
+      if (opts->lock_auto_from) m->auto_from = std::max(0, opts->auto_from);
       m->opt.vision = opts->vision_device;
       m->opt.vision_quant = opts->vision_quant;
       if (opts->draft_weights == FLYX_DRAFT_WEIGHTS_NVFP4)
@@ -911,7 +938,7 @@ const flyx_backend_api kApi = {
     prefill, launch, read_result, rewind, checkpoint, restore, set_oracle, last_error, memory, seq_bytes,
     prefill_align, device_stats, ready, set_reply, snapshot_bytes, snapshot_save, snapshot_load, launch_batch,
     pinned_alloc, pinned_free, read_logits, seq_new_in, seq_size, trim, graph_stats, prefill_snapshot,
-    encode_vision, prefill_ex, estimate_load, draft_weights_active,
+    encode_vision, prefill_ex, estimate_load, draft_weights_active, replay_head, prepare_strata_advice,
 };
 
 }  // namespace flyx::cuda

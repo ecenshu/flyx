@@ -169,12 +169,15 @@ void gdn_out_project(const RowView& v, const GdnBlock& g, int R, bool fused, boo
   }
 }
 
-void head_logits(const HeadBlock& h, const RowView& v, int r0, int n, bool cert, const CertScratch& cs,
-                 const KernelOptions& ko, bool x16) {
+void head_norm(const HeadBlock& h, const RowView& v, int r0, int n, float* dst, bool x16) {
+  const int H = h.hidden;
+  if (!h.norm.w) CK(cudaMemcpyAsync(dst, v.b.x + size_t(r0) * H, size_t(n) * H * sizeof(float), cudaMemcpyDeviceToDevice, v.L.st));
+  else if (x16) rmsnorm(x16_of(v) + size_t(r0) * H, H, h.norm.w, h.norm.offset, h.norm.eps, dst, H, n, H, v.L.st);
+  else rmsnorm(v.b.x + size_t(r0) * H, H, h.norm.w, h.norm.offset, h.norm.eps, dst, H, n, H, v.L.st);
+}
+
+void head_gemm(const HeadBlock& h, const RowView& v, int n, bool cert, const CertScratch& cs, const KernelOptions& ko) {
   const int H = h.hidden, V = h.vocab;
-  if (!h.norm.w) CK(cudaMemcpyAsync(v.b.h, v.b.x + size_t(r0) * H, size_t(n) * H * sizeof(float), cudaMemcpyDeviceToDevice, v.L.st));
-  else if (x16) rmsnorm(x16_of(v) + size_t(r0) * H, H, h.norm.w, h.norm.offset, h.norm.eps, v.b.h, H, n, H, v.L.st);
-  else rmsnorm(v.b.x + size_t(r0) * H, H, h.norm.w, h.norm.offset, h.norm.eps, v.b.h, H, n, H, v.L.st);
   if (h.w8 && n <= 16 && ko.head_fp8) {  // option head_fp8: the copy's scores
     gemm_fp8_skinny(v.b.h, H, h.w8, h.rs8, V, H, v.logits, V, n, false, v.L);
   } else if (h.cert && n <= 16 && cert && !ko.row_gemms) {  // option head_cert
@@ -187,6 +190,12 @@ void head_logits(const HeadBlock& h, const RowView& v, int r0, int n, bool cert,
   } else {
     gemm(v.b.h, H, h.w, V, H, v.logits, V, n, false, v.L);
   }
+}
+
+void head_logits(const HeadBlock& h, const RowView& v, int r0, int n, bool cert, const CertScratch& cs,
+                 const KernelOptions& ko, bool x16) {
+  head_norm(h, v, r0, n, v.b.h, x16);
+  head_gemm(h, v, n, cert, cs, ko);
 }
 
 // A block drafter's rows (tok) embedded from the target's table, then its norm where it has one: out (tmp: scratch).
@@ -370,13 +379,61 @@ void mtp_draft(flyx_seq* s, const MtpBlock& b, int width, const Launch& L, bool 
   const auto& E = block<EmbedBlock>(m, b.embed);
   const auto& head = block<HeadBlock>(m, b.head);
   const auto& a = block<AttnBlock>(m, b.attn);
-  const auto& f = block<MlpBlock>(m, b.mlp);
   const KvBuf& kv = s->kv[size_t(a.kv)];
   const RowBufs& own = s->own;
   const int H = a.hidden, nh = a.nh, hd = a.hd;
   const bool split_o = fused && !a.w_out.q8_inputs() && (nh * hd) % 64 == 0;
+  const int K = std::min(ops::kMtpCands, head.vocab);
   cudaStream_t st = L.st;
   if (start == 0) build_rows(s->P, nullptr, 0, s->mtok, 1, st);  // mtok[0] = anchor
+  if (b.has_hc) {
+    const auto& hc_attn = block<HcBlock>(m, b.hc_attn);
+    const auto& hc_ffn = block<HcBlock>(m, b.hc_ffn);
+    const auto& hc_head = block<HcBlock>(m, b.hc_head);
+    const int C = hc_attn.streams, W = C * H;
+    Pass mp{};
+    mp.s = s;
+    mp.rows = 1;
+    mp.round = true;
+    mp.v = rows_of(s);
+    mp.v.L = L;
+    for (int i = start; i < width; ++i) {
+      if (E.blk.data) embed_blocks(s->mtok + i, E.blk, H, own.h, 1, st);
+      mtp_gather(s->P, kPosPosition, false, i == 0 ? nullptr : s->mg, s->ring, nullptr, 0, s->mtok + i, E.table, own.h,
+                 b.norm_emb.w, b.norm_hidden.w, b.norm_emb.offset, b.norm_emb.eps, H, 1, own.mcat, st, C, 0);
+      gemm(own.mcat, 2 * H, b.fc, H, 2 * H, own.hc_wide, H, C, false, L);
+      hc_layer(mp, hc_attn);
+      gemm(own.x, H, a.w_in, a.n_in(), H, own.proj, s->ld_proj, 1, false, L);
+      mtp_draft_attention(s, a, kv, i - 1, own.proj, s->ld_proj, own.qbuf, split_o ? nullptr : own.act, own.part, L);
+      if (split_o) gemm_presplit(a.w_out, H, nh * hd, own.x, H, 1, false, L);
+      else gemm(own.act, nh * hd, a.w_out, H, nh * hd, own.x, H, 1, false, L);
+      hc_rows(FLYX_HC_SCATTER, own.x, own.hc_wide, nullptr, own.hc_inject, nullptr, 1, C, H, st);
+      hc_layer(mp, hc_ffn);
+      if (const auto* f_moe = std::get_if<MoeBlock>(&m->blocks[size_t(b.mlp)])) {
+        moe_layer(mp, *f_moe, fused);
+      } else {
+        const auto& f = block<MlpBlock>(m, b.mlp);
+        gemm(own.x, H, f.w_gu, 2 * f.inter, H, own.proj, s->ld_proj, 1, false, L);
+        swiglu(own.proj, s->ld_proj, f.inter, own.act, s->ld_act, 1, st);
+        gemm(own.act, s->ld_act, f.w_down, H, f.inter, own.x, H, 1, false, L);
+      }
+      hc_rows(FLYX_HC_SCATTER, own.x, own.hc_wide, nullptr, own.hc_inject, nullptr, 1, C, H, st);
+      // Update s->mg unconditionally: adaptive rounds invoke mtp_draft in segments and the next segment reads s->mg.
+      CK(cudaMemcpyAsync(s->mg, own.hc_wide, size_t(W) * sizeof(float), cudaMemcpyDeviceToDevice, st));
+      hc_layer(mp, hc_head);
+      const float* head_in = own.x;
+      if (b.norm.w) {
+        rmsnorm(own.x, H, b.norm.w, b.norm.offset, b.norm.eps, own.h, H, 1, H, st);
+        head_in = own.h;
+      }
+      draft_head_pick(head, head_in, 1, K, s->mcand, s->mval, s, L, s->draft_prob + i, s->draft_margin + i);
+      mtp_choose(s->P, s->G, s->reply.count, s->mcand, s->mval, K, head.vocab, i, s->mtok, st);
+      mtp_oracle(s->P, s->oracle, i, s->mtok, st);
+    }
+    copy_ints(s->mtok + 1 + start, s->drafts + start, width - start, st);
+    return;
+  }
+  const auto& f = block<MlpBlock>(m, b.mlp);
   for (int i = start; i < width; ++i) {
     if (E.blk.data) embed_blocks(s->mtok + i, E.blk, H, own.h, 1, st);  // own.h is free until the layer's norm
     mtp_gather(s->P, kPosPosition, false, i == 0 ? nullptr : s->mg, s->ring, nullptr, 0, s->mtok + i, E.table, own.h,
@@ -390,7 +447,6 @@ void mtp_draft(flyx_seq* s, const MtpBlock& b, int width, const Launch& L, bool 
     rmsnorm(own.mx, H, b.norm.w, b.norm.offset, b.norm.eps, s->mg, H, 1, H, st);
     // the head's best kMtpCands (at most its vocabulary), then the draft: the best, or sampling the one coupled to the
     // target's noise
-    const int K = std::min(ops::kMtpCands, head.vocab);
     draft_head_pick(head, s->mg, 1, K, s->mcand, s->mval, s, L, s->draft_prob + i, s->draft_margin + i);
     mtp_choose(s->P, s->G, s->reply.count, s->mcand, s->mval, K, head.vocab, i, s->mtok, st);
     mtp_oracle(s->P, s->oracle, i, s->mtok, st);
@@ -563,6 +619,48 @@ void mtp_context(const Pass& ps, const MtpBlock& b, bool fused) {
   const int sel = ps.round ? kPosStart : kPosPosition;
   cudaStream_t st = rv.L.st;
   const Launch& L = rv.L;
+  if (b.has_hc) {
+    const auto& hc_attn = block<HcBlock>(m, b.hc_attn);
+    const int C = hc_attn.streams, W = C * H;
+    if (E.blk.data) {
+      embed_blocks(rv.b.tokens, E.blk, H, rv.b.h, R, st);
+      if (ps.n_embeds > 0) embed_scatter(rv.b.h, nullptr, H, ps.embeds, ps.embed_rows, ps.n_embeds, st);
+    } else if (ps.n_embeds > 0) {
+      embed(rv.b.tokens, E.table, H, rv.b.h, R, st);
+      embed_scatter(rv.b.h, nullptr, H, ps.embeds, ps.embed_rows, ps.n_embeds, st);
+    }
+    const bf16* mtp_table = (E.blk.data || ps.n_embeds > 0) ? nullptr : E.table;
+    const int cap = ps.round ? m->wide_rows : m->prefill_rows;
+    const int chunk = std::max(1, cap / C);
+    for (int r0 = 0; r0 < R; r0 += chunk) {
+      const int cnt = std::min(chunk, R - r0);
+      mtp_gather(s->P, sel, ps.round, nullptr, s->ring, rv.b.hc_wide, W, rv.b.tokens, mtp_table, rv.b.h, b.norm_emb.w,
+                 b.norm_hidden.w, b.norm_emb.offset, b.norm_emb.eps, H, cnt, rv.b.mcat, st, C, r0);
+      gemm(rv.b.mcat, 2 * H, b.fc, H, 2 * H, rv.b.hc_norm + size_t(r0) * W, H, cnt * C, false, L);
+    }
+    if (!ps.round && s->pass_snap > 0 && s->ring_snap) {
+      const int snap_row = s->pass_snap - s->position;
+      const float* src = snap_row == 0 ? s->ring + size_t((s->pass_snap - 1) % kHring) * size_t(W)
+                                       : rv.b.hc_wide + size_t(snap_row - 1) * size_t(W);
+      CK(cudaMemcpyAsync(s->ring_snap, src, size_t(W) * sizeof(float), cudaMemcpyDeviceToDevice, st));
+    }
+    hring_put(s->P, sel, ps.round, rv.b.hc_wide, W, R, s->ring, W, st);
+    // Ordering invariant: mtp_context runs after all target HC blocks, tap nodes (feats), and hring_put have finished
+    // reading the target's rv.b.hc_wide, so rv.b.hc_wide is dead scratch here; mix output goes to rv.b.mx so rv.b.x
+    // stays intact for any following head node in prefill.
+    for (int c = 0; c < C; ++c)
+      rmsnorm(rv.b.hc_norm + c * H, W, hc_attn.norm.w + c * H, hc_attn.norm.offset, hc_attn.norm.eps,
+              rv.b.hc_wide + c * H, W, R, H, st);
+    gemm(rv.b.hc_wide, W, hc_attn.down, hc_attn.rank, W, rv.b.act, hc_attn.rank, R, false, L);
+    hc_down_silu(rv.b.act, int64_t(R) * hc_attn.rank, C, st);
+    gemm(rv.b.act, hc_attn.rank, hc_attn.up, W, hc_attn.rank, rv.b.proj, W, R, false, L);
+    hc_rows(FLYX_HC_COLLAPSE, rv.b.mx, nullptr, rv.b.hc_wide, nullptr, rv.b.proj, R, C, H, st);
+    gemm(rv.b.mx, H, a.w_in, a.n_in(), H, rv.b.proj, rv.ld_proj, R, false, L);
+    attn_prep(rv.b.proj, rv.ld_proj, 0, a.q_width(), a.q_width() + nkv * hd, a.q_norm.w, a.k_norm.w, a.q_norm.offset,
+              a.q_norm.eps, a.theta, a.rot, nh, nkv, hd, R, s->P, sel, ps.round, rv.b.qbuf, kv.ref(), st, -1, nullptr,
+              0, CanvasKeys{}, a.mrope(ps.mtp_pos_3d));
+    return;
+  }
   if (residual16(ps)) rmsnorm(x16_of(rv), H, head.norm.w, head.norm.offset, head.norm.eps, rv.b.mhn, H, R, H, st);
   else rmsnorm(rv.b.x, H, head.norm.w, head.norm.offset, head.norm.eps, rv.b.mhn, H, R, H, st);
   if (E.blk.data) {
@@ -778,6 +876,15 @@ void lora_up_any(const RowView& rv, const Adapters& l, const LoraUp& up, float* 
   if (round_adapters(R, L)) lora_up(rv.b.lora, ldu, l.rank, l.scale, up, y, ldy, R, L);
   else lora_up_rows(rv.b.lora, ldu, l.rank, l.scale, up, y, ldy, R, L);
 }
+// A wide round's 16 rows at a time over a copy in host memory of one chunk (flyx_seq::copy_chunks for all of the
+// round's rows): the first 16 wait for it and copy the positions written since, the last give its buffer back, the
+// others read it as it is.  The same chunk, splits and keys every time: the bits of one copied for each.
+StrataChunks wide_strip(const StrataChunks& all, bool first, bool last) {
+  StrataChunks c = all;
+  if (!first) c.before = [](int) {};
+  if (!last) c.after = [](int) {};
+  return c;
+}
 }  // namespace
 
 void lora_begin(const RowView& rv, const bf16* a, int n, const float* x, int ldx, int K, int R, int ldu,
@@ -874,7 +981,7 @@ void attn_layer(const Pass& ps, const AttnBlock& a, bool fused) {
   const bool stage_strata =
       !ps.round && !tree && rv.b.act && kb.kq && kb.kq_host && kb.kq == kb.kq_host && kb.ring == 0 &&
       R >= 16 && (R & 15) == 0 && (s->position & 15) == 0;
-  const bool stage_grids = kb.copy_slot >= 0;  // copy_slot < 0 keeps kqs/vqs directly on device
+  const bool stage_grids = kb.copy_hosted;  // a copy on the device keeps kqs/vqs there
   const size_t q_words = size_t(R) * size_t(nkv) * size_t(kb.words);
   const size_t grid_cnt = size_t(R) * size_t(nkv);
   const size_t need_bytes =
@@ -949,26 +1056,33 @@ void attn_layer(const Pass& ps, const AttnBlock& a, bool fused) {
   // A round reads the low-bit copy, a few positions the cache; about the switch, its rows replace
   // exact attention's at the switch and past it.
   if (ps.reads_copy(kb)) {
-    const bool only = ps.reads_copy_only(kb);
-    const cudaEvent_t full = only ? s->copy_before(kb, R, st, true) : nullptr;
+    s->check_strata_rows(R);
+    // A copy in host memory, in a round that reads only the copy: its chunks through the copy ring.
+    const bool chunked = ps.reads_copy_only(kb) && kb.copy_hosted;
+    StrataChunks chunks;
     const float scale = 1.f / std::sqrt(float(hd));
     const int from = ps.strata == kStrataBoth ? s->strata_from : 0;
     if (R <= FLYX_MAX_ROWS) {
-      attention_strata(rv.b.qbuf, kb.copy_read(only), s->strata, nh, nkv, hd, R, scale, s->P,
+      if (chunked) s->copy_chunks(kb, s->P, R, st, &chunks);
+      attention_strata(rv.b.qbuf, kb.ref(), s->strata, nh, nkv, hd, R, scale, s->P,
                        a.gate ? rv.b.proj + nh * hd : nullptr, rv.ld_proj, split ? nullptr : rv.b.act, nh * hd,
-                       rv.b.part, kRoundSplits, L, from, full);
+                       rv.b.part, kRoundSplits, L, from, nullptr, nullptr, {}, chunked ? &chunks : nullptr);
     } else {  // a wide round (generic: float32 out): 16 rows at a time, each as a round's rows at its own position
       const size_t q_row = size_t(nh) * hd;
+      const bool once = chunked && s->copy_plan.n == 1;
+      if (once) s->copy_chunks(kb, s->P, R, st, &chunks);
       for (int a0 = 0; a0 < R; a0 += FLYX_MAX_ROWS) {
         const int k = std::min(FLYX_MAX_ROWS, R - a0);
         shift_params(s->P, s->P_shift, a0, st);
-        attention_strata(rv.b.qbuf + a0 * q_row, kb.copy_read(only), s->strata, nh, nkv, hd, k, scale, s->P_shift,
+        StrataChunks strip;
+        if (once) strip = wide_strip(chunks, a0 == 0, a0 + k >= R);
+        else if (chunked) s->copy_chunks(kb, s->P_shift, k, st, &strip);
+        attention_strata(rv.b.qbuf + a0 * q_row, kb.ref(), s->strata, nh, nkv, hd, k, scale, s->P_shift,
                          a.gate ? rv.b.proj + size_t(a0) * rv.ld_proj + nh * hd : nullptr, rv.ld_proj,
-                         rv.b.act + a0 * q_row, nh * hd, rv.b.part, kRoundSplits, L, from, a0 == 0 ? full : nullptr,
-                         s->P);
+                         rv.b.act + a0 * q_row, nh * hd, rv.b.part, kRoundSplits, L, from, nullptr, s->P, {},
+                         chunked ? &strip : nullptr);
       }
     }
-    if (only) s->stage_after(kb, st);
   }
   if (a.lora) lora_begin(rv, a.lora.a_out, a.lora.rank, rv.b.act, nh * hd, nh * hd, R, ldu, L);
   if (x16) {
@@ -1478,7 +1592,7 @@ void rel_attn_layer(const Pass& ps, const RelAttnBlock& a, bool fused) {
   const bool stage_strata =
       !ps.round && rv.b.act && kb.kq && kb.kq_host && kb.kq == kb.kq_host && kb.ring == 0 && R >= 16 && (R & 15) == 0 &&
       (s->position & 15) == 0;
-  const bool stage_grids = kb.copy_slot >= 0;
+  const bool stage_grids = kb.copy_hosted;
   const size_t q_words = size_t(R) * size_t(nkv) * size_t(kb.words);
   const size_t grid_cnt = size_t(R) * size_t(nkv);
   const size_t need_bytes =
@@ -1536,29 +1650,36 @@ void rel_attn_layer(const Pass& ps, const RelAttnBlock& a, bool fused) {
     }
   }
   if (ps.reads_copy(kb)) {
-    const bool only = ps.reads_copy_only(kb);
-    const cudaEvent_t full = only ? s->copy_before(kb, R, st, true) : nullptr;
+    s->check_strata_rows(R);
+    // A copy in host memory, in a round that reads only the copy: its chunks through the copy ring.
+    const bool chunked = ps.reads_copy_only(kb) && kb.copy_hosted;
+    StrataChunks chunks;
     const float scale = 1.f / std::sqrt(float(hd));
     const int from = ps.strata == kStrataBoth ? s->strata_from : 0;
     if (R <= FLYX_MAX_ROWS) {
       rel_bias_table(rv.b.rel_q, a.rel_bias, nh, dr, a.rel_extent, R, rv.b.rel_btab, st);
       const RelStrata rel{rv.b.rel_btab, a.rel_extent, rv.b.sink, nh};
-      attention_strata(rv.b.qbuf, kb.copy_read(only), s->strata, nh, nkv, hd, R, scale, s->P, rv.b.proj + q_dim,
-                       rv.ld_proj, split ? nullptr : rv.b.act, q_dim, rv.b.part, kRoundSplits, L, from, full, nullptr,
-                       rel);
+      if (chunked) s->copy_chunks(kb, s->P, R, st, &chunks);
+      attention_strata(rv.b.qbuf, kb.ref(), s->strata, nh, nkv, hd, R, scale, s->P, rv.b.proj + q_dim, rv.ld_proj,
+                       split ? nullptr : rv.b.act, q_dim, rv.b.part, kRoundSplits, L, from, nullptr, nullptr, rel,
+                       chunked ? &chunks : nullptr);
     } else {
       const size_t q_row = size_t(q_dim), rq_row = size_t(nh) * dr;
+      const bool once = chunked && s->copy_plan.n == 1;
+      if (once) s->copy_chunks(kb, s->P, R, st, &chunks);
       for (int a0 = 0; a0 < R; a0 += FLYX_MAX_ROWS) {
         const int k = std::min(FLYX_MAX_ROWS, R - a0);
         shift_params(s->P, s->P_shift, a0, st);
         rel_bias_table(rv.b.rel_q + a0 * rq_row, a.rel_bias, nh, dr, a.rel_extent, k, rv.b.rel_btab, st);
         const RelStrata rel{rv.b.rel_btab, a.rel_extent, rv.b.sink + size_t(a0) * nh, nh};
-        attention_strata(rv.b.qbuf + a0 * q_row, kb.copy_read(only), s->strata, nh, nkv, hd, k, scale, s->P_shift,
+        StrataChunks strip;
+        if (once) strip = wide_strip(chunks, a0 == 0, a0 + k >= R);
+        else if (chunked) s->copy_chunks(kb, s->P_shift, k, st, &strip);
+        attention_strata(rv.b.qbuf + a0 * q_row, kb.ref(), s->strata, nh, nkv, hd, k, scale, s->P_shift,
                          rv.b.proj + size_t(a0) * rv.ld_proj + q_dim, rv.ld_proj, rv.b.act + a0 * q_row, q_dim,
-                         rv.b.part, kRoundSplits, L, from, a0 == 0 ? full : nullptr, s->P, rel);
+                         rv.b.part, kRoundSplits, L, from, nullptr, s->P, rel, chunked ? &strip : nullptr);
       }
     }
-    if (only) s->stage_after(kb, st);
   }
 
   if (split || q8_out) gemm_presplit(a.w_o, H, q_dim, rv.b.post_raw, H, R, false, L);
@@ -2161,6 +2282,10 @@ void compact_path(const Pass& ps) {
   // What the drafters' context reads: the rows' tokens, final hidden states and taps.
   compact_rows(rv.b.tokens, 1, 1, s->P, s->tree, st);
   compact_rows(rv.b.x, size_t(m->hidden), m->hidden, s->P, s->tree, st);
+  if (rv.b.hc_wide) {
+    const int W = m->need.hc_streams * m->hidden;
+    compact_rows(rv.b.hc_wide, size_t(W), W, s->P, s->tree, st);
+  }
   if (rv.b.feats) compact_rows(rv.b.feats, size_t(rv.ld_feats), rv.ld_feats, s->P, s->tree, st);
 }
 

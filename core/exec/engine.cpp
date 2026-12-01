@@ -128,6 +128,52 @@ std::string nvfp4_adjustment(const interfaces::Model& m) {
 
 }  // namespace
 
+bool recommended_drafters(const nlohmann::json& d, std::vector<std::string>* out) {
+  out->clear();
+  interfaces::DrafterMode mode;
+  if (d.is_string()) {
+    if (!interfaces::parse_drafter_mode(d.get_ref<const std::string&>(), &mode)) return false;
+    out->push_back(d.get<std::string>());
+    return true;
+  }
+  if (!d.is_array() || d.empty()) return false;
+  for (const auto& w : d) {
+    const bool named = w.is_string() && interfaces::parse_drafter_mode(w.get_ref<const std::string&>(), &mode) &&
+                       mode != interfaces::DrafterMode::kAuto && mode != interfaces::DrafterMode::kAll &&
+                       mode != interfaces::DrafterMode::kNone;
+    if (!named || std::find(out->begin(), out->end(), w.get<std::string>()) != out->end()) {
+      out->clear();
+      return false;
+    }
+    out->push_back(w.get<std::string>());
+  }
+  return true;
+}
+
+// The settings measured best for a model file (its header's "recommended": flyx pack --recommended), under every other
+// word: its drafter when neither the caller nor the environment named one (nor a drafter file to draft with).  Only
+// the drafter: backend options stay the caller's and the environment's, so a downloaded file changes no rounding.
+// "drafter" is a drafter word or a list of them, fastest first: the load drafts with the first, and the others are
+// tried in turn when it gets a shorter context than asked (*later; Engine::load keeps the longest).
+bool apply_recommended(const nlohmann::json& h, EngineOptions* o, std::vector<std::string>* later) {
+  const auto rec = h.is_object() ? h.find("recommended") : h.end();
+  if (!h.is_object() || rec == h.end() || !rec->is_object()) return false;
+  const auto drafter = rec->find("drafter");
+  std::vector<std::string> words;
+  if (!o->speculative || !o->drafter.empty() || !o->drafter_files.empty() || drafter == rec->end() ||
+      !recommended_drafters(*drafter, &words))
+    return false;
+  o->drafter = words[0];
+  std::string applied = " drafter " + words[0];
+  for (size_t i = 1; i < words.size(); ++i) {
+    applied += (i == 1 ? " (then " : ", ") + words[i];
+    if (later) later->push_back(words[i]);
+  }
+  log::info("flyx: the model file's recommended settings:%s%s", applied.c_str(),
+            words.size() > 1 ? " for a longer context)" : "");
+  return true;
+}
+
 Engine::~Engine() {
   if (api_) {
     plans_.free(api_);
@@ -333,6 +379,7 @@ bool Engine::build_and_calibrate_plans(double* t_plans, double* t_rounds, std::s
     if (d != refused) drafter_ += (drafter_.empty() ? "" : "+") + std::string(model_->drafter_name(d));
   if (drafter_.empty()) drafter_ = "none";
   round_ms_.assign(plans_.widths.size(), 1.0);
+  round_timed_.assign(plans_.widths.size(), false);
   round_ms_per_token_.assign(plans_.widths.size(), 0.0);
   round_tokens_.resize(plans_.widths.size());
   round_ms_at_ = round_ms_again_at_ = 0;
@@ -371,7 +418,8 @@ bool Engine::build_and_calibrate_plans(double* t_plans, double* t_rounds, std::s
     bool restarting = false;
     for (size_t i = 0; i < plans_.widths.size(); ++i)
       restarting = restarting || (plans_.drafters[i] >= 0 && plans_.widths[i] == 0);
-    std::vector<spec::TimedGroup> groups = {{&plans_.rounds, &labels, "round", &round_ms_, restarting ? 2 : 1}};
+    std::vector<spec::TimedGroup> groups = {
+        {&plans_.rounds, &labels, "round", &round_ms_, restarting ? 2 : 1, &round_timed_}};
     if (!plans_.given.empty()) groups.push_back({&plans_.given, &given_labels, "lookup round", &lookup_ms_});
     spec::time_rounds(api_, bm_, plans_.prefill, prefill_chunk_, prompt, groups, opt_.verbose);
     round_ms_at_ = static_cast<int>(prompt.size());
@@ -384,10 +432,11 @@ bool Engine::build_and_calibrate_plans(double* t_plans, double* t_rounds, std::s
       while (static_cast<int>(context.size()) < longer) context.insert(context.end(), prompt.begin(), prompt.end());
       context.erase(context.begin(), context.end() - longer);
       const std::string what = "round at " + std::to_string(longer) + " tokens";
+      std::vector<bool> timed_again;  // the last time_at's rounds that were timed
       auto time_at = [&](const std::vector<int32_t>& tokens, const std::string& label) {
         std::vector<double> ms;
         spec::time_rounds(api_, bm_, plans_.prefill, prefill_chunk_, tokens,
-                          {{&plans_.rounds, &labels, label.c_str(), &ms, 2}}, opt_.verbose);
+                          {{&plans_.rounds, &labels, label.c_str(), &ms, 2, &timed_again}}, opt_.verbose);
         return ms;
       };
       std::vector<double> at = time_at(context, what);
@@ -400,10 +449,14 @@ bool Engine::build_and_calibrate_plans(double* t_plans, double* t_rounds, std::s
         if (plans_.widths[i] == 0 && plans_.drafters[i] < 0) plain = i;
       bool plausible = plain == plans_.widths.size() || spec::costs_plausible(round_ms_, at, plain);
       for (int again = 0; again < 2 && !plausible; ++again) {
-        const std::vector<double> near = time_at(prompt, "round (again)"), far = time_at(context, what + " (again)");
+        // A timing that failed again is no measurement (time_rounds' 1.0): the round keeps the one it has.
+        const std::vector<double> near = time_at(prompt, "round (again)");
+        const std::vector<bool> near_timed = timed_again;
+        const std::vector<double> far = time_at(context, what + " (again)");
         for (size_t i = 0; i < at.size(); ++i) {
-          round_ms_[i] = std::min(round_ms_[i], near[i]);
-          at[i] = std::min(at[i], far[i]);
+          if (near_timed[i]) round_ms_[i] = round_timed_[i] ? std::min(round_ms_[i], near[i]) : near[i];
+          round_timed_[i] = round_timed_[i] || near_timed[i];
+          if (timed_again[i]) at[i] = std::min(at[i], far[i]);
         }
         plausible = spec::costs_plausible(round_ms_, at, plain);
       }
@@ -533,14 +586,23 @@ bool Engine::plan_memory(plan::KvTiers* tiers, int session_limit, int* asked_ctx
   // NVFP4 at 40960 tokens on an RTX 5060 Ti, with 0.1 GB more free, kept its certified head (0.64 GB) and 6144
   // positions on the GPU and decoded a 35K-token prompt at 41 tok/s, against 82 with the head given back and every
   // position there (the head alone: 127 against 106 tok/s on short prompts).  An explicit --kv-gpu keeps the copies.
+  // So do the low-bit copies of a long context: one in host memory crosses the bus whole every round past the switch
+  // (Inkling-2-Mini at 1M positions: 604 MB a layer, 22 ms on PCIe 4 x16), where those copies save a part of a
+  // millisecond; where their room keeps one more of them on the GPU, they go (plan::speed_frees_copies).
   const int asked = opt_.max_ctx;
   auto speed_in_the_way = [&] {
     flyx_memory_info mi{};
-    return tiers->gpu < 0 && ledger_.budget() > 0 && budget_.whole_bytes > budget_.sessions_room && api_->memory &&
-           api_->memory(bm_, &mi) == 0 && mi.speed > 0 && budget_.whole_bytes - budget_.sessions_room <= mi.speed;
+    if (tiers->gpu >= 0 || ledger_.budget() == 0 || !api_->memory || api_->memory(bm_, &mi) != 0 || mi.speed == 0)
+      return false;
+    if (budget_.whole_bytes > budget_.sessions_room && budget_.whole_bytes - budget_.sessions_room <= mi.speed)
+      return true;
+    const int bits = budget_.layout.method_arg ? budget_.layout.method_arg : 2;
+    const uint64_t copy_round = plan::copy_position_bytes(model_->desc(), bits) * uint64_t(budget_.layout.max_ctx);
+    return plan::speed_frees_copies(api_, bm_, *tiers, budget_, mi.speed, copy_round);
   };
   for (;;) {
     for (;;) {
+      tiers->strata_from = FLYX_STRATA_INHERIT;  // placed with the open's switch; frozen once it is placed
       const bool placed = plan::account(api_, bm_, model_->drafters() > 0, 2 * bf16 > all, &opt_.max_ctx, min_ctx,
                                         *tiers, &ledger_, &budget_, err, opt_.ctx_max);
       if (placed && !speed_in_the_way()) break;
@@ -559,7 +621,17 @@ bool Engine::plan_memory(plan::KvTiers* tiers, int session_limit, int* asked_ctx
       const uint64_t f = current_floor();
       if (f > tiers->min_vram_reserve) device_.reserve_floor = tiers->min_vram_reserve = f;
     }
-    if (session_limit > 1) plan::fit_second_session(api_, bm_, *tiers, ledger_, &budget_);
+    // One switch for the load before any second session (which places at it), short session or public session.
+    std::string strata_dir;
+    const flyx_strata_request measure = strata_request(&strata_dir);
+    const double freeze_t0 = os::now_ms();
+    plan::freeze_auto_switch(api_, bm_, tiers, &budget_, &measure, &ledger_, session_limit);
+    // The load's probe time, every pass and reopen of it; the kernels' first launches (warm_ms) apart, a cost the
+    // backend pays once and not measurement.
+    const double warm = budget_.switch_measured ? std::max(0.0, budget_.switch_report.warm_ms) : 0.0;
+    strata_spent_ms_ += std::max(0.0, os::now_ms() - freeze_t0 - warm);
+    if (session_limit != 1) plan::fit_second_session(api_, bm_, *tiers, ledger_, &budget_, session_limit == 0);
+    tiers->strata_from = budget_.layout.strata_from;  // the pair's, where fit_second_session placed one
     const uint64_t f = current_floor();
     if (f <= tiers->min_vram_reserve) break;
     // Backend's reserve floor grew lazily (e.g., CUDA VMM fell back to paged allocation); replan with the new floor,
@@ -573,20 +645,78 @@ bool Engine::plan_memory(plan::KvTiers* tiers, int session_limit, int* asked_ctx
   return true;
 }
 
+flyx_strata_request Engine::strata_request(std::string* dir) const {
+  flyx_strata_request r{};
+  r.round_at = round_ms_at_;
+  r.plan_id = files_id_;
+  r.spent_ms = strata_spent_ms_;
+  // Plain decoding's round and a drafter's widest chain (the most rows its verify rounds take), as timed at load; none
+  // timed (one plan, no lookup: nothing chooses among them) leaves the backend nothing to price the switch against.
+  size_t plain = plans_.widths.size(), wide = plans_.widths.size();
+  for (size_t i = 0; i < plans_.widths.size(); ++i) {
+    if (plans_.widths[i] == 0 && plans_.drafters[i] < 0) plain = i;
+    else if (plans_.drafters[i] >= 0 && !plans_.drafter_trees[i] && plans_.widths[i] > 0 &&
+             plans_.widths[i] + 1 <= FLYX_MAX_ROWS && (wide == plans_.widths.size() || plans_.widths[i] > plans_.widths[wide]))
+      wide = i;
+  }
+  const auto timed = [&](size_t i) {
+    return costs_chosen_ && i < round_ms_.size() && i < round_timed_.size() && round_timed_[i] ? round_ms_[i] : 0.0;
+  };
+  if (plain < plans_.widths.size()) {
+    r.rows[r.n_widths] = 1;
+    r.round_ms[r.n_widths++] = timed(plain);
+    if (wide < plans_.widths.size()) {
+      r.rows[r.n_widths] = plans_.widths[wide] + 1;
+      r.round_ms[r.n_widths++] = timed(wide);
+    }
+  }
+  *dir = os::strata_profile_dir();
+  r.cache_dir = dir->c_str();
+  return r;
+}
+
 void Engine::log_memory_plan(int asked_ctx) const {
   if (flyx_seq_size size{};
       budget_.layout.method != FLYX_KV_READ_ALL && api_->seq_size(bm_, &budget_.layout, &size) == 0) {
+    // The load's switch, frozen (plan::freeze_auto_switch), and where it came from.
+    const std::string why = budget_.switch_note.empty() ? "" : " (the switch: " + budget_.switch_note + ")";
     if (budget_.layout.method == FLYX_KV_AUTO && size.strata_from < opt_.max_ctx) {
       const int bits = budget_.layout.method_arg ? budget_.layout.method_arg : 2;
       if (size.strata_from > 0)
         log::info("flyx: K/V read exactly up to %d tokens, then through a %d-bit copy, the positions each "
-                  "token attends to most read exactly", size.strata_from, bits);
+                  "token attends to most read exactly%s", size.strata_from, bits, why.c_str());
       else
-        log::info("flyx: K/V read through a %d-bit copy, the positions each token attends to most read exactly", bits);
+        log::info("flyx: K/V read through a %d-bit copy, the positions each token attends to most read exactly%s",
+                  bits, why.c_str());
+    } else if (budget_.layout.method == FLYX_KV_AUTO && !why.empty()) {
+      log::info("flyx: K/V read exactly at every position%s", why.c_str());
     }
-    if (budget_.layout.copy_host > 0 && size.copies > 0)
-      log::info("flyx: the copy of %d of the %d layers in host memory",
-                std::min(budget_.layout.copy_host, size.copies), size.copies);
+    // The backend's preparation of its advice: what it measured or found, and the time the load spent on it.
+    if (const flyx_strata_report& r = budget_.switch_report; budget_.switch_measured) {
+      const char* source = r.source == FLYX_STRATA_MEASURED ? "measured"
+                           : r.source == FLYX_STRATA_CACHED ? "profile cache"
+                           : r.source == FLYX_STRATA_PINNED ? "explicit"
+                                                            : "placement rule";
+      const std::string at = size.strata_from < opt_.max_ctx ? std::to_string(size.strata_from) : "none";
+      // The kernels' first launches apart: a one-time module load is not the probe's time.
+      const double warm = std::clamp(r.warm_ms, 0.0, r.wall_ms);
+      const std::string loaded =
+          warm >= 0.5 ? ", its kernels loaded first in " + std::to_string(int(warm + 0.5)) + " ms" : "";
+      log::info("flyx: AUTO switch %s (%s: %d depths in %.0f ms%s; %s)", at.c_str(), source, r.points,
+                r.wall_ms - warm, loaded.c_str(), r.note);
+    }
+    if (budget_.layout.copy_host > 0 && size.copies > 0) {
+      const int hosted = std::min(budget_.layout.copy_host, size.copies);
+      log::info("flyx: the copy of %d of the %d layers in host memory", hosted, size.copies);
+      // Each crosses the bus whole every round past the switch: its bytes grow with the conversation.
+      const int bits = budget_.layout.method_arg ? budget_.layout.method_arg : 2;
+      if (const uint64_t per = plan::copy_position_bytes(model_->desc(), bits); per > 0) {
+        const uint64_t at_ctx = uint64_t(hosted) * per * uint64_t(opt_.max_ctx);
+        log::info("flyx: a round past the switch copies them to the GPU: %s at %d tokens, %.2f MB for every 1,000 "
+                  "tokens of the conversation", gb(at_ctx).c_str(), opt_.max_ctx,
+                  double(uint64_t(hosted) * per) * 1000.0 / 1e6);
+      }
+    }
   }
   if (const int dev = budget_.layout.device_positions; dev == 0) {
     log::info("flyx: context %d tokens: K/V in host memory, read over the bus every step (%s of host memory "
@@ -597,6 +727,31 @@ void Engine::log_memory_plan(int asked_ctx) const {
               "the bus once a conversation passes %d tokens (%s of host memory a session with its "
               "checkpoints)",
               opt_.max_ctx, dev, dev, gb(budget_.session_host_bytes).c_str());
+  }
+  // Positions read exactly past the GPU's part cross the bus every round, up to the switch (all of them without one).
+  if (const int dev = budget_.layout.device_positions; dev < opt_.max_ctx) {
+    if (flyx_seq_size sz{}; api_->seq_size(bm_, &budget_.layout, &sz) == 0 && sz.host_mapped > 0) {
+      const bool exact = budget_.layout.method == FLYX_KV_READ_ALL;
+      const int end = exact ? opt_.max_ctx : std::min(sz.strata_from, opt_.max_ctx);
+      if (end > dev) {
+        const uint64_t round = sz.host_mapped / uint64_t(opt_.max_ctx - dev) * uint64_t(end - dev);
+        log::info("flyx: a round reads the K/V of positions %d to %d over the bus while it reads them exactly: about "
+                  "%s a round at %d tokens", dev, end, gb(round).c_str(), end);
+        // The bus is some 16 times slower than the GPU's memory (an RTX 5060 Ti's PCIe 5.0 x8: about 26 GB/s against
+        // 448): a sixteenth of the weights over it makes a round twice as long as the weights alone make it.
+        constexpr uint64_t kBusSlower = 16;
+        if (const uint64_t weights = budget_.weights.bytes(); weights > 0 && round >= weights / kBusSlower) {
+          if (exact)
+            log::warn("flyx: that is %.0f%% of the %s of weights a round reads from the GPU: decoding past %d tokens "
+                      "runs much slower (--kv-method auto reads the K/V past the GPU's part through a low-bit copy)",
+                      100.0 * double(round) / double(weights), gb(weights).c_str(), dev);
+          else
+            log::warn("flyx: that is %.0f%% of the %s of weights a round reads from the GPU: decoding from %d to %d "
+                      "tokens runs much slower than past %d (--backend-opt strata_from=N switches at N)",
+                      100.0 * double(round) / double(weights), gb(weights).c_str(), dev, end, end);
+        }
+      }
+    }
   }
   if (opt_.ctx_max && model_->trained_ctx() <= 0)
     log::info("flyx: --ctx max: the model's file names no context of its own; %d tokens at most",
@@ -625,6 +780,7 @@ void Engine::log_memory_plan(int asked_ctx) const {
 
 bool Engine::load(const std::string& path, const EngineOptions& opt, std::string* err, int session_limit) {
   opt_ = opt;
+  strata_spent_ms_ = 0;  // one probe budget for the whole load, its retries and reopens included
   load_adjustments_.clear();
   prefill_cap_ = 0;
   active_draft_weights_.clear();
@@ -641,12 +797,38 @@ bool Engine::load(const std::string& path, const EngineOptions& opt, std::string
   // The load's steps, for its report (verbose): file, tokenizer and chat, backend, model, open, plans, rounds, memory.
   double t[7] = {os::now_ms()};
   if (!file_.open(path, err, opt_.allow_path)) return false;
+  std::vector<std::string> later_drafters;  // the file's other recommended drafters, tried for a longer context
+  const bool recommended = apply_recommended(file_.header(), &opt_, &later_drafters);
+  const std::string first_drafter = opt_.drafter;  // the file's first recommended drafter, when it recommends one
+  std::string listed = first_drafter;  // the list as the file gives it ("dflash2+mtp"), for the load's report
+  for (const std::string& d : later_drafters) listed += "+" + d;
+  const bool a_list = !later_drafters.empty();
   for (const std::string& f : opt_.drafter_files)
     if (!file_.add(f, err, opt_.allow_path, ModelFile::CompanionRole::Drafter)) return false;
   if (!opt_.lora_file.empty() && !file_.add(opt_.lora_file, err, opt_.allow_path, ModelFile::CompanionRole::Lora))
     return false;
   if (opt_.vision && !opt_.mmproj_file.empty())
     if (!file_.add(opt_.mmproj_file, err, opt_.allow_path, ModelFile::CompanionRole::Projector)) return false;
+  {  // The files' identity for the backend's records of measurements: names, sizes and times, no weight read.  Every
+     // file mapped (a split GGUF's shards, a drafter directory's) and the paths given (a directory's config.json).
+    std::vector<std::string> files = file_.mapped_paths();
+    files.push_back(path);
+    files.insert(files.end(), opt_.drafter_files.begin(), opt_.drafter_files.end());
+    if (!opt_.lora_file.empty()) files.push_back(opt_.lora_file);
+    for (size_t i = 0, n = files.size(); i < n; ++i)
+      if (std::error_code ec; std::filesystem::is_directory(os::to_path(files[i]), ec))
+        files.push_back(files[i] + "/config.json");
+    std::string id;
+    for (const std::string& f : files) {
+      std::error_code ec;
+      const auto size = std::filesystem::file_size(os::to_path(f), ec);
+      const auto time = std::filesystem::last_write_time(os::to_path(f), ec);
+      id += f + "|" + std::to_string(ec ? 0 : uint64_t(size)) + "|" +
+            std::to_string(ec ? 0 : int64_t(time.time_since_epoch().count())) + ";";
+    }
+    files_id_ = 1469598103934665603ull;  // FNV-1a
+    for (const char c : id) files_id_ = (files_id_ ^ uint8_t(c)) * 1099511628211ull;
+  }
   const auto* ple = interfaces::ple_table(file_);
   ReadAhead ahead;
   if (!ple) ahead.start(file_);
@@ -714,6 +896,15 @@ bool Engine::load(const std::string& path, const EngineOptions& opt, std::string
   mo.activations = opt_.activations;
   mo.fp4_inputs = device_.fp4_inputs != 0;
   model_ = interfaces::open_model(file_, mo, err);
+  // A recommended drafter the file does not open with (a file packed elsewhere): the next, else none.
+  for (size_t i = 0; !model_ && recommended && i <= later_drafters.size(); ++i) {
+    log::warn("flyx: the model file's recommended drafter %s does not open: %s", mo.drafter.c_str(), err->c_str());
+    mo.drafter = opt_.drafter = i < later_drafters.size() ? later_drafters[i] : "none";
+    model_ = interfaces::open_model(file_, mo, err);
+    if (model_ && i < later_drafters.size())
+      later_drafters.erase(later_drafters.begin(), later_drafters.begin() + i + 1);
+    else if (model_) later_drafters.clear();
+  }
   if (!model_) return false;
   if (const char* note = model_->load_note()) log::info("flyx: %s", note);
   const bool requested_trees = opt_.draft_trees;
@@ -816,8 +1007,11 @@ bool Engine::load(const std::string& path, const EngineOptions& opt, std::string
     if (target.file_drafts_trees() && tiers.method == FLYX_KV_AUTO) tiers.method = FLYX_KV_READ_ALL;
     if (tiers.method == FLYX_KV_AUTO) {
       tiers.allow_auto_exact = false;
-      // With automatic placement use the exact target K/V that fits beside the plain weights and runtime.
-      // The physical split can still move. An explicit GPU cap or strata_from selects its own switch.
+      // The open's switch, every layout's until the load freezes one (plan::freeze_auto_switch): the exact target
+      // K/V that fits beside the plain weights and runtime, as the estimate before ABI 60 counted it (its sliding
+      // windows' K/V a position too).  account() places the session with it; the backend's advice for the placement
+      // it then has is no later.  An explicit GPU cap or strata_from selects its own switch.  Of the target alone,
+      // never a drafter's.
       if (opt_.kv_gpu < 0 && opt_.kv_ram != 0 && api_->estimate_load && device_.mem_total) {
         const auto oo = make_open_options();
         flyx_load_estimate base{};
@@ -826,7 +1020,8 @@ bool Engine::load(const std::string& path, const EngineOptions& opt, std::string
           uint64_t room = device_.mem_free;
           for (uint64_t held : {base.weights_bytes, base.min_runtime_bytes, device_reserve(device_.mem_total)})
             room -= std::min(room, held);
-          auto_from = int(std::min<uint64_t>(INT32_MAX, room / base.target_kv_bytes_per_position));
+          const uint64_t position = base.target_kv_bytes_per_position + base.window_kv_bytes_per_position;
+          auto_from = int(std::min<uint64_t>(INT32_MAX, room / position));
         }
       }
     }
@@ -857,7 +1052,8 @@ bool Engine::load(const std::string& path, const EngineOptions& opt, std::string
   // A drafter the caller named explicitly is never skipped: a load that cannot keep it
   // fails, as one without elastic loading does.  auto and all leave the drafters to the load.
   interfaces::DrafterMode asked_drafter = interfaces::DrafterMode::kAuto;
-  const bool drafter_named = interfaces::parse_drafter_mode(opt_.drafter, &asked_drafter) &&
+  // Not once the file's recommended drafters all failed to load and the load went on without one.
+  bool drafter_named = interfaces::parse_drafter_mode(opt_.drafter, &asked_drafter) &&
                              asked_drafter != interfaces::DrafterMode::kAuto &&
                              asked_drafter != interfaces::DrafterMode::kAll &&
                              asked_drafter != interfaces::DrafterMode::kNone;
@@ -990,6 +1186,72 @@ bool Engine::load(const std::string& path, const EngineOptions& opt, std::string
   }
   t[4] = os::now_ms();
 
+  // The file's recommended drafters (the caller naming none), the longest context first: past the first, each in turn
+  // while the GPU is what cut the context the load got short of the one asked (host memory, or --kv-gpu naming the
+  // GPU's part, would cut any drafter's alike); the load keeps the drafter of the longest, the earlier of equal ones
+  // (the faster: the list's order).  A drafter that cannot load at all is passed over; when none loads, none drafts
+  // (prompt lookup), as for a file recommending none.  flyx bench (no elastic load) takes the first as named.
+  struct Drafted {
+    std::string drafter;
+    int ctx = 0;
+    interfaces::DraftWeightsMode dw = interfaces::DraftWeightsMode::kAuto;
+    std::vector<LoadAdjustment> adjustments;
+    interfaces::VisionDeviceMode vdev = interfaces::VisionDeviceMode::kDisk;
+    std::string vision_device;
+    int ple_placement = 0;
+  };
+  std::vector<Drafted> drafted;  // the loads made so far, one per drafter of the list
+  size_t next_drafter = 0;
+  bool settled = !recommended || !opt_.elastic_load;  // the drafter is the load's: no other is tried
+  auto tear_down = [&] {
+    plans_.free(api_);
+    if (bm_) {
+      api_->close(bm_);
+      bm_ = nullptr;
+    }
+    budget_ = plan::Budget{};
+    ledger_.set_budget(0);
+  };
+  auto draft_with = [&](const std::string& drafter, interfaces::DraftWeightsMode dw,
+                        const std::vector<LoadAdjustment>& adjustments) {
+    interfaces::ModelOptions with = mo;
+    with.drafter = drafter;
+    std::string why;
+    auto next = interfaces::open_model(file_, with, &why);
+    if (!next) return false;
+    model_ = std::move(next);
+    opt_.drafter = drafter;
+    cur_dw = dw;
+    load_adjustments_ = adjustments;
+    return true;
+  };
+  // The next drafter of the list that opens, else back to the longest loaded, else none (true: a load to make).  Each
+  // drafter's load has the AUTO probe's whole budget: a load set aside spends none of the one kept.
+  auto next_or_longest = [&]() -> bool {
+    strata_spent_ms_ = 0;
+    std::vector<LoadAdjustment> kept = load_adjustments_;
+    std::erase_if(kept, [](const LoadAdjustment& a) { return a.kind == "draft_weights"; });
+    while (next_drafter < later_drafters.size())
+      if (draft_with(later_drafters[next_drafter++], req_dw, kept)) return true;
+    settled = true;  // the load to make is the last
+    const Drafted* longest = nullptr;
+    for (const Drafted& d : drafted)
+      if (!longest || d.ctx > longest->ctx) longest = &d;
+    if (!longest) {
+      if (!draft_with("none", req_dw, kept)) return false;
+      drafter_named = false;  // none, chosen by the load: it may shorten prefill passes as for any file
+      upsert_adj("drafter", listed, "none",
+                 "Speculative drafter (" + listed + ") skipped due to tight VRAM; " +
+                     (opt_.lookup && opt_.speculative ? "running with prompt lookup" : "running plain decoding"));
+      return true;
+    }
+    const Drafted back = *longest;
+    vdev = back.vdev;
+    opt_.vision_device = back.vision_device;
+    ple_placement = back.ple_placement;
+    return draft_with(back.drafter, back.dw, back.adjustments);
+  };
+
   int asked_ctx = 0;
   for (;;) {
     opt_.draft_trees = requested_trees || (!opt_.draft_trees_given && opt_.speculative &&
@@ -1028,7 +1290,7 @@ bool Engine::load(const std::string& path, const EngineOptions& opt, std::string
       // The layout's device positions do not move the switch: the open locked it (lock_auto_from) to auto_from, the
       // target-only K/V on the GPU (or --kv-gpu), unless a backend option's strata_from replaces it; either way it is
       // the one a session of any placement this attempt gets reads, as with --drafter none.
-      const flyx_seq_layout all_on_gpu{ctx, ctx, FLYX_KV_AUTO, attempt_tiers.method_arg, 0};
+      const flyx_seq_layout all_on_gpu{ctx, ctx, FLYX_KV_AUTO, attempt_tiers.method_arg, 0, FLYX_STRATA_INHERIT};
       flyx_seq_size size{};
       opt_.draft_trees = api_->seq_size(bm_, &all_on_gpu, &size) == 0 && size.strata_from >= ctx;
       if (opt_.draft_trees) attempt_tiers.method = FLYX_KV_READ_ALL;
@@ -1045,6 +1307,33 @@ bool Engine::load(const std::string& path, const EngineOptions& opt, std::string
     if (ok) {
       ok = plan_memory(&attempt_tiers, session_limit, &asked_ctx, &attempt_err);
       oom = !ok && budget_.oom;
+    }
+    if (ok && !settled) {
+      int longest = 0;
+      for (const Drafted& d : drafted) longest = std::max(longest, d.ctx);
+      const bool longer = opt_.max_ctx > longest;
+      drafted.push_back(
+          {opt_.drafter, opt_.max_ctx, cur_dw, load_adjustments_, vdev, opt_.vision_device, ple_placement});
+      // --kv-gpu caps the GPU's part only where the K/V past it went to host memory (else all of it is there).
+      const bool gpu_cut = opt_.max_ctx < asked_ctx && budget_.ctx_limit == plan::CtxLimit::kGpu &&
+                           (opt_.kv_gpu < 0 || budget_.layout.device_positions >= opt_.max_ctx);
+      const bool last = !gpu_cut || next_drafter == later_drafters.size();
+      if (!(last && longer)) {
+        tear_down();
+        next_or_longest();  // a later drafter, or back to the longest: this one at least
+        continue;
+      }
+      settled = true;
+    }
+    if (ok && a_list && opt_.drafter != first_drafter && opt_.drafter != "none") {
+      std::string others;
+      for (const Drafted& d : drafted)
+        if (d.drafter != opt_.drafter)
+          others += (others.empty() ? "" : ", ") + d.drafter + " " + std::to_string(d.ctx);
+      upsert_adj("drafter", first_drafter, opt_.drafter,
+                 "Drafter " + opt_.drafter + " for the longest context (" + std::to_string(opt_.max_ctx) +
+                     " tokens; " + (others.empty() ? first_drafter + " does not load" : others) +
+                     "): the model file's recommended drafters, in order");
     }
     if (ok) break;
 
@@ -1071,7 +1360,13 @@ bool Engine::load(const std::string& path, const EngineOptions& opt, std::string
     query_vram(&free_vram, &total_vram);
     flyx_load_estimate est{};
     const bool have_est = query_estimate(free_vram, total_vram, &est);
-    if (!step_down(/*comfort_only=*/false, have_est ? &est : nullptr, free_vram, total_vram) && !(opened && smaller_prefill())) {
+    if (!step_down(/*comfort_only=*/false, have_est ? &est : nullptr, free_vram, total_vram) &&
+        !(opened && smaller_prefill())) {
+      if (!settled && next_or_longest()) {
+        log::warn("flyx: tight VRAM during load (%s); retrying with the model file's drafter %s", attempt_err.c_str(),
+                  opt_.drafter.c_str());
+        continue;
+      }
       *err = attempt_err;
       if (kept_for_drafter)
         *err += " Beside --drafter " + opt_.drafter + ", prefill passes stay " + std::to_string(prefill_chunk_) +
@@ -1088,6 +1383,29 @@ bool Engine::load(const std::string& path, const EngineOptions& opt, std::string
   }
 
   if (opt_.verbose && has_vision()) log::info("flyx: vision encoder loaded");
+  full_session_.layout = budget_.layout;
+  if (api_->seq_size(bm_, &full_session_.layout, &full_session_.size) != 0) {
+    *err = api_->last_error();
+    return false;
+  }
+  budget_.session_bytes = full_session_.size.device;
+  budget_.session_host_bytes = full_session_.size.host;
+  budget_.session_host_mapped = full_session_.size.host_mapped;
+  // --kv-ram 0 disables KV offload. All-device layouts can still have mandatory host checkpoint slabs.
+  plan::KvTiers host = tiers;
+  host.ram = opt_.kv_ram == 0 ? -1 : opt_.kv_ram;
+  host.reserved = opt_.host_reserved;
+  host.ram_reserve = opt_.ram_reserve;
+  host_ledger_.set_budget(opt_.kv_ram == 0 ? plan::host_budget(host) : budget_.host_budget);
+  if (full_session_.size.host_mapped > full_session_.size.host ||
+      (ledger_.budget() && full_session_.size.device > budget_.sessions_room)) {
+    *err = "backend session bill exceeds the planned device or mapped-host budget";
+    return false;
+  }
+  if (full_session_.size.host > host_room()) {
+    *err = "not enough host memory for the session's K/V and checkpoints";
+    return false;
+  }
   wanted_ctx_ = asked_ctx;
   log_memory_plan(asked_ctx);
   if (!load_adjustments_.empty()) {
@@ -1114,23 +1432,38 @@ std::string Engine::round_name(size_t i) const {
   return d < 0 ? width : std::string(model_->drafter_name(d)) + (plans_.drafter_trees[i] ? " tree " : " ") + width;
 }
 
-bool Engine::reserve_host_kv() {
-  if (!budget_.session_host_bytes) return true;
-  const uint64_t limit = budget_.host_budget / budget_.session_host_bytes;
-  auto used = host_sessions_.load();
-  while (used < limit) {
-    if (host_sessions_.compare_exchange_weak(used, used + 1)) return true;
+plan::SessionPlan Engine::plan_for_capacity(int capacity) const {
+  // ABI 56 permits draft windows and their rollback policy to depend on the sequence capacity.
+  if (model_->drafters() > 0) return full_session_;
+  return plan::plan_for_capacity(api_, bm_, full_session_, capacity,
+                                 ledger_.budget() ? budget_.sessions_room : UINT64_MAX, host_room());
+}
+
+bool Engine::reserve_session(const plan::SessionPlan& plan, Lease* gpu, Lease* host, std::string* err) {
+  static std::atomic<uint64_t> next_id{1};
+  const auto owner = std::to_string(next_id++);
+  std::lock_guard<std::mutex> lock(session_mu_);
+  // A zero host budget means no host bytes (the device ledger also supports an unknown budget).
+  if (plan.size.host > host_ledger_.available()) {
+    *err = "not enough host memory for another session's K/V and checkpoints (--kv-ram)";
+    return false;
   }
-  return false;
+  Lease device = ledger_.reserve("session", owner, plan.size.device, err);
+  if (!device) {
+    *err = "not enough GPU memory for another session: " + *err;
+    return false;
+  }
+  *host = host_ledger_.reserve("session", owner, plan.size.host, err);
+  if (!*host) return false;
+  *gpu = std::move(device);
+  host_mapped_.fetch_add(plan.size.host_mapped);
+  return true;
 }
 
 int Engine::sessions_that_fit() const {
   uint64_t n = ledger_.budget() && budget_.session_bytes ? ledger_.available() / budget_.session_bytes : 1 << 20;
-  if (budget_.session_host_bytes) {
-    const uint64_t limit = budget_.host_budget / budget_.session_host_bytes;
-    const uint64_t used = host_sessions_.load();
-    n = std::min(n, limit > used ? limit - used : 0);
-  }
+  if (budget_.session_host_bytes)
+    n = std::min(n, host_ledger_.available() / budget_.session_host_bytes);
   return static_cast<int>(std::min<uint64_t>(n, std::numeric_limits<int>::max()));
 }
 
@@ -1189,7 +1522,7 @@ bool Engine::encode_image(const interfaces::ImageInput& img, int max_tokens,
 
   const double t_enc0 = os::now_ms();
   interfaces::RgbImage rgb;
-  if (!vision::decode_image_bytes(img.bytes.data(), img.bytes.size(), &rgb, err)) {
+  if (!vision::decode_image_bytes(img.bytes.data(), img.bytes.size(), &rgb, err, model_->vision()->alpha_background())) {
     if (client_error) *client_error = true;
     return false;
   }

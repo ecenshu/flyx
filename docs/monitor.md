@@ -14,7 +14,7 @@ Read-only JSON snapshot (`Cache-Control: no-store`). Query parameter: `?recent=N
   "sampled_at": 1763500000.12,
   "server": {
     "name": "flyx-server",
-    "version": "0.2.2",
+    "version": "0.2.3",
     "pid": 12345,
     "started_at": 1763499900.0,
     "uptime_s": 100.12,
@@ -34,6 +34,7 @@ Read-only JSON snapshot (`Cache-Control: no-store`). Query parameter: `?recent=N
     "max_width": 7,
     "chat_format": "qwen35",
     "max_sessions": 2,
+    "full_context_sessions": 1,
     "vision": true,
     "vision_device": "disk",
     "vision_quant": "q8",
@@ -73,7 +74,8 @@ Read-only JSON snapshot (`Cache-Control: no-store`). Query parameter: `?recent=N
     "device_reserve": 534773760,
     "runtime": 540585984,
     "host_mapped": 9987850240,
-    "sessions": [{ "id": 1, "tokens": 1152 }]
+    "sessions": [{ "id": 1, "tokens": 1152, "capacity": 262144, "device_bytes": 2610000000, "host_bytes": 10410000000,
+                   "session_key": "3f9a01c2" }]
   },
   "device": {
     "name": "NVIDIA GeForce RTX 5070 Ti",
@@ -87,7 +89,9 @@ Read-only JSON snapshot (`Cache-Control: no-store`). Query parameter: `?recent=N
   "totals": {
     "requests": 10, "errors": 0, "cancelled": 1,
     "prompt_tokens": 5000, "reused_tokens": 4100, "output_tokens": 1200,
-    "tool_calls": 4, "grammar_fixes": 0
+    "tool_calls": 4, "grammar_fixes": 0,
+    "session_keys": { "requests": 6, "own": 5, "adopted": 0, "other": 1 },
+    "documents": { "read": 2, "cache_hits": 5, "cached": 2, "cached_bytes": 183000 }
   },
   "recent": [
     {
@@ -95,7 +99,7 @@ Read-only JSON snapshot (`Cache-Control: no-store`). Query parameter: `?recent=N
       "session": 1, "prompt_tokens": 500, "reused_tokens": 420, "output_tokens": 80,
       "queue_ms": 0.2, "ttft_ms": 42.1, "prefill_ms": 38.0, "decode_ms": 510.0,
       "decode_tok_s": 156.9, "tokens_per_round": 3.4, "drafted": 69, "accepted_drafts": 56,
-      "tool_calls": 1, "grammar_fixes": 0
+      "tool_calls": 1, "grammar_fixes": 0, "session_key": "3f9a01c2", "session_slot": "own"
     }
   ],
   "load": { "state": "ready", "model": "Qwen3.8-27B-UD-IQ3_XXS", "error": null, "fallback": null, "degraded": [], "vision_projector": { "from": "mmproj-BF16.gguf", "size": 912345678 } }
@@ -105,6 +109,10 @@ Read-only JSON snapshot (`Cache-Control: no-store`). Query parameter: `?recent=N
 Field semantics (defined in `apps/flyx-server/telemetry.cpp`):
 - `model.draft_weights`, `model.degraded`, `load.degraded`: Active drafter linear weight precision (`"nvfp4"`, `"q8"`, `"exact"`, or `null` when no neural drafter is active or on `cpu_ref`), and the list of elastic VRAM adjustments (`[{"kind", "from", "to", "detail"}]`) applied during load (empty when the requested settings fit).
 - `model.vision`, `model.vision_device`, `model.vision_quant`, `model.vision_max_tokens`: Whether a vision encoder is loaded (`true`/`false`), where its weights live (`"disk"`, `"host"`, `"gpu"`, `"auto"`), its linear quantization mode (`"q8"`, `"exact"`, `"nvfp4"`), and any per-image token cap (`0` = auto). `load.vision_projector` reports `{"from", "size"}` for a companion `mmproj` file, or `null` when absent or vision is off.
+- `model.max_sessions` is the resident slot ceiling. `model.full_context_sessions` is the number of full-context layouts that fit at load, capped by that ceiling. Shorter requests can occupy additional slots within both byte budgets.
+- Each `memory.sessions` entry reports its resident tokens, its immutable `capacity` in token positions, and the device and host leases in bytes (`device_bytes` and `host_bytes`). Idle sequences keep these leases until reclamation. `session_key` is the first 8 hex digits of the session key of the request the slot last ran (`null`: a request that named no session). The key is a SHA-256 digest of the client's session header, so these digits do not reveal the header's value ([session affinity](server.md#session-affinity)).
+- `totals.session_keys`: requests that named a session, and where each ran: `own` on a slot its key last ran (continued, grown into a larger slot, or reused), `adopted` on another key's idle slot whose whole history it extends, `other` on any other slot (new, keyless, or reclaimed from another key). A `recent[]` entry of such a request carries `session_key` (8 hex digits) and `session_slot` (`own`, `adopted` or `other`).
+- `totals.documents`: PDF and Office documents in requests ([document input](server.md#document-input)): `read` the ones parsed, `cache_hits` those found already parsed (a conversation resending a document), `cached` and `cached_bytes` what the parse cache holds now (at most 32 documents, 64 MiB).
 - `model.context_limit`: Present only when memory cut the context under the one wanted (`--ctx max`: the model's own; no `--ctx`: the default). `by` is `gpu` or `host`; `wanted` the context it would have had; `short` whether what it got is under 32,768 tokens; `left` the bytes that side had (GPU: what the sessions share after the weights and the workspace; host: what K/V may take); `need_more` extra bytes needed on `by`'s side to reach `wanted` (`null` if unknown); `gpu_tokens` the K/V positions placed on the GPU (`0..context`, the rest in host RAM). For `gpu`: `others` is what other programs and the driver hold of the GPU, `runtime` flyx's own CUDA runtime beside the model where the system counts a process's share (Windows), else `null` with that runtime inside `others`; `closable` whether other programs hold enough for closing them to matter. Example: `{"by": "gpu", "wanted": 262144, "short": true, "left": 823806362, "need_more": 5120000000, "gpu_tokens": 8192, "others": 3600134144, "closable": true, "runtime": 540585984}`.
 - `server.enable_thinking`: What a request that sets no thinking mode gets, as inference resolves the server's defaults: `false` under `--no-think` or a `--chat-template-kwargs` with `enable_thinking: false` or `reasoning_effort: "none"`, `true` where they turn it on (an `enable_thinking: true`, another `reasoning_effort`), `null` where they say nothing of either (the chat template's own default). The dashboard's Chat shows it until the viewer picks a mode, and sends `enable_thinking` only then.
 - `server.cors`: Which pages a browser lets call the inference API from another origin (`--cors`): `loopback` this machine's own pages, `any` every page, `origins` the ones named.
@@ -167,7 +175,7 @@ What the pages do:
 | Page | Shows |
 |---|---|
 | Overview | Live phase; throughput (decode tokens out on the left axis, prompt tokens computed on the right, with the decode and prefill speeds of now, the running request or the last one); speculative decoding (tokens a round on the left axis, the share of drafts accepted on the right, with both of now or the last request); recent requests with each one's cache hit (prompt tokens reused), "View all" with the count since start; engine facts; device: load and power as bars, temperature, clocks, PCIe; host: VRAM and RAM as bars of flyx's part and the rest in use, CPU. With no model loaded, a button to the model library. A context memory cut short (`model.context_limit.short`) is flagged in the engine facts with its cause, and elastic VRAM adjustments (`model.degraded`) surface a global warning banner with Manage VRAM and View details actions. |
-| Model | Two views behind tabs. **Current model**: state, facts (including active drafter precision), Reload/Unload actions and load progress of what is served, and its load settings across sub-tabs (General: context, K/V, API model id; Speculative decoding, with status dot reflecting whether a drafter is actually loaded, active drafter details inside the tab, and `draft_weights` auto/nvfp4/q8/exact under Advanced; Vision encoder: projector file, active projector details, storage, precision, max tokens/image; plus the equivalent command line; a change is applied by reloading). When tight VRAM triggered elastic load adjustments (`degraded`), a warning banner lists each adjustment, shows what is active now, and offers inline Manage VRAM and one-click Restore full settings. Where memory cut the context under the model's own, a line says which memory did (the GPU's part left for sessions and what other programs hold of it, or the host memory K/V may take) and what would give more; as a warning when the context is short. With nothing loaded: only *load the last model again* and *explore the model library*. **Model library**: *Hugging Face* (multi-architecture browsing with filter pills and pagination via `GET /v1/hub/search`, configurable Hub mirror via `GET`/`POST /v1/hub/config`, a repository's quantizations, companion drafters and `mmproj` projectors with up to one drafter + one projector selectable together from `GET /v1/hub/files`; standalone model repositories of an unsupported architecture are not loadable) and *On this machine* (folders with distinct icons for models, drafters, and `mmproj` projectors in each: the Hugging Face cache, `--models-dir`, and folders added through the system's folder dialog, `POST /v1/hub/dir`). Each file's tag compares its size alone with the GPU memory a model may take as the server's planner counts it (`memory.ledger_budget` with a model loaded, else the device's free memory less `memory.device_reserve`): *file fits* or *file too big*, `?` where the server does not say; its context, drafter and projector are not in it, and the engine sizes them as it loads. The model served shows *fits* from the engine's own bill. Switching to a different model does not silently carry the previous model's custom companions or API model id; companion files can be applied directly or paired with a model load in one step. |
+| Model | Two views behind tabs. **Current model**: state, facts (including active drafter precision), Reload/Unload actions and load progress of what is served, and its load settings across sub-tabs (General: context, K/V, API model id; Speculative decoding, with status dot reflecting whether a drafter is actually loaded, active drafter details inside the tab, and `draft_weights` auto/nvfp4/q8/exact under Advanced; Vision encoder: projector file, active projector details, storage, precision, max tokens/image; plus the equivalent command line; a change is applied by reloading). When tight VRAM triggered elastic load adjustments (`degraded`), a warning banner lists each adjustment, shows what is active now, and offers inline Manage VRAM and one-click Restore full settings. Where memory cut the context under the model's own, a line says which memory did (the GPU's part left for sessions and what other programs hold of it, or the host memory K/V may take) and what would give more; as a warning when the context is short. With nothing loaded: only *load the last model again* and *explore the model library*. **Model library**: *Hugging Face* (multi-architecture browsing with filter pills and pagination via `GET /v1/hub/search`, configurable Hub mirror via `GET`/`POST /v1/hub/config`, a repository's quantizations (its GGUFs, or the `.flyx` tiers `flyx pack` wrote, tagged `.flyx`), companion drafters and `mmproj` projectors with up to one drafter + one projector selectable together from `GET /v1/hub/files`; standalone model repositories of an unsupported architecture are not loadable) and *On this machine* (folders with distinct icons for models, drafters, and `mmproj` projectors in each: the Hugging Face cache, `--models-dir`, and folders added through the system's folder dialog, `POST /v1/hub/dir`). Each file's tag compares its size alone with the GPU memory a model may take as the server's planner counts it (`memory.ledger_budget` with a model loaded, else the device's free memory less `memory.device_reserve`): *file fits* or *file too big*, `?` where the server does not say; its context, drafter and projector are not in it, and the engine sizes them as it loads. The model served shows *fits* from the engine's own bill. Switching to a different model does not silently carry the previous model's custom companions or API model id; companion files can be applied directly or paired with a model load in one step. |
 | Requests, Logs | The request log with a conversation reader; the server's log lines. |
 | Chat | A streamed conversation with the served model (with image upload, paste, and drag-and-drop when a vision encoder is loaded). The Thinking box starts at the server's default (`server.enable_thinking`), and a request names `enable_thinking` only once the viewer has picked a mode. Conversations are kept in the browser (`localStorage`, at most 100 and about 3 MB; the history button lists, reopens and deletes them); the server stores none. |
 | Server settings | Choose whether to serve on the local network after restart, optionally allow LAN dashboard/management without an API key on trusted networks, and copy the active API address for a client. |

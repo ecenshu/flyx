@@ -29,6 +29,9 @@ struct RequestRecord {
   int tool_calls = 0, grammar_fixes = 0;
   bool superseded = false;        // a newer request for the conversation cancelled this one
   std::string response_id;
+  // A request that named its session (Request::session_key): the key's first 8 hex digits, and which slot it ran in.
+  std::string session_key;
+  enum class Keyed { kNone, kOwn, kAdopted, kOther } keyed = Keyed::kNone;  // PrefixCache::Choice::Keyed's
 };
 
 // One automatic VRAM-saving adjustment made during Engine::load() when the requested configuration
@@ -48,7 +51,7 @@ struct ModelInfo {
   std::string vision_device, vision_quant;
   int vision_max_tokens = 0;
   int width = 0;                  // widest round
-  int max_ctx = 0, max_sessions = 0;
+  int max_ctx = 0, max_sessions = 0, full_context_sessions = 0;
   uint64_t ledger_budget = 0;     // device bytes the engine may use (0 = unknown)
   uint64_t device_reserve = 0;    // effective device VRAM reserve held back outside the ledger
   double load_s = 0;
@@ -93,7 +96,9 @@ struct TelemetrySnapshot {
   uint64_t ledger_used = 0;       // device bytes leased (weights, workspace, sessions)
   uint64_t host_mapped = 0;       // host bytes the sessions' K/V hold mapped for the device only (Engine)
   struct Slot {
-    int id = 0, tokens = 0;
+    int id = 0, tokens = 0, capacity = 0;
+    uint64_t device_bytes = 0, host_bytes = 0;
+    std::string session_key;  // the first 8 hex digits of the key of the request it last ran ("": none)
   };
   std::vector<Slot> sessions;     // most recently used first
   // History.
@@ -106,6 +111,9 @@ struct TelemetrySnapshot {
   struct Totals {
     int64_t requests = 0, errors = 0, cancelled = 0, prompt_tokens = 0, reused_tokens = 0, output_tokens = 0,
             tool_calls = 0, grammar_fixes = 0;
+    // Requests that named a session and ran: on a slot their key last ran, on another key's slot whose whole
+    // history they continue, on any other slot (a new one, one of no key, or one reclaimed from another key).
+    int64_t keyed = 0, keyed_own = 0, keyed_adopted = 0, keyed_other = 0;
   } totals;
   double started_at = 0;          // unix seconds the server started
   double loaded_at = 0;           // unix seconds the served model finished loading (0: none served)

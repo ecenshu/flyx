@@ -2,6 +2,7 @@
 // Weights onto the device, and the NVFP4 and Q8_0 copies drafting reads.
 #include "backends/cuda/loader/loader.h"
 
+#include <algorithm>
 #include <condition_variable>
 #include <exception>
 
@@ -194,10 +195,23 @@ void release_sign_head(flyx_bmodel* m, SignHead* sh, int N, int K) {
 // bounds apart can round or saturate to one capped score, where the choice is the lower token id, a column the screen
 // may have cut.  Such a head chooses from the whole head (no copy for it); with no head to certify, no session takes
 // head_certify's scratch.
+namespace {
+// A full MTP companion may carry its own lm_head block beside the target's; only target heads run head_logits()
+// (head_fp8/head_cert/head_w12), while drafters read draft_head_pick().
+bool is_drafter_only_head(const flyx_bmodel* m, size_t idx) {
+  if (m->mtp_block < 0 || block<MtpBlock>(m, m->mtp_block).head != int(idx)) return false;
+  for (size_t j = 0; j < m->blocks.size(); ++j)
+    if (j != idx && std::holds_alternative<HeadBlock>(m->blocks[j])) return true;
+  return false;
+}
+}  // namespace
+
 void make_head_fp8(flyx_bmodel* m) {
   auto& ko = m->opt.kernels;
   if (!ko.head_fp8 && !ko.head_cert) return;
-  for (Block& b : m->blocks)  // the head blocks (m->head_block is only the one drafts read)
+  for (size_t bi = 0; bi < m->blocks.size(); ++bi) {
+    if (is_drafter_only_head(m, bi)) continue;
+    Block& b = m->blocks[bi];
     if (auto* h = std::get_if<HeadBlock>(&b); h && h->w && h->hidden % 32 == 0 && !h->w8) {
       if (!ko.head_fp8 && h->softcap > 0.f) {
         if (m->verbose)
@@ -225,6 +239,7 @@ void make_head_fp8(flyx_bmodel* m) {
                        double(h->vocab) * h->hidden / 1e6, h->vocab, h->hidden);
       }
     }
+  }
   if (ko.head_cert && !ko.head_fp8) {
     bool any = false;
     for (const Block& b : m->blocks)
@@ -242,7 +257,9 @@ void make_head_fp8(flyx_bmodel* m) {
 // for it (device_malloc).
 void make_head_w12(flyx_bmodel* m) {
   if (!m->opt.kernels.head_w12) return;
-  for (Block& b : m->blocks)
+  for (size_t bi = 0; bi < m->blocks.size(); ++bi) {
+    if (is_drafter_only_head(m, bi)) continue;
+    Block& b = m->blocks[bi];
     if (auto* h = std::get_if<HeadBlock>(&b); h && h->w && h->hidden % 64 == 0 && h->hidden < 65536 && !h->w12.hi) {
       const int N = h->vocab, K = h->hidden;
       W12 w;
@@ -277,6 +294,7 @@ void make_head_w12(flyx_bmodel* m) {
         std::fprintf(stderr, "flyx-cuda: head in W12: %.2f GB (bf16 %.2f GB), %d escapes\n",
                      (w12_plane_bytes(N, K) + size_t(N) * 5 + size_t(esc) * 4) / 1e9, size_t(N) * K * 2 / 1e9, esc);
     }
+  }
   CK(cudaDeviceSynchronize());
 }
 
@@ -416,40 +434,54 @@ void make_draft_weights(flyx_bmodel* m) {
       (m->mtp_block < 0 && m->dflash_block < 0 && m->dspark_block < 0))
     return;
 
-  auto& h = block<HeadBlock>(m, m->head_block);
-  const bool want_sign =
-      !m->opt.full_draft_head && h.hidden % 128 == 0 && h.vocab >= kDraftPickFloats && (h.wb.data || h.hidden <= 4096);
-  if (want_sign && (h.wb.data || h.w)) {
-    make_sign_head_for(m, h.wb.data ? nullptr : h.w, h.wb.data ? &h.wb : nullptr, h.vocab, h.hidden, &h.coarse,
-                       "draft head");
-  } else if (!h.wb.data && h.w && h.hidden % 32 == 0) {
-    const size_t VH = size_t(h.vocab) * size_t(h.hidden);
-    try {
-      h.draft.q = m->alloc<uint8_t>(VH / 2);
-      h.draft.s = m->alloc<uint8_t>(VH / 16);
-      h.draft.rs = m->alloc<float>(h.vocab);
-    } catch (const OutOfDeviceMemory& e) {
-      if (h.draft.q) m->release(h.draft.q, VH / 2);
-      if (h.draft.s) m->release(h.draft.s, VH / 16);
-      if (h.draft.rs) m->release(h.draft.rs, size_t(h.vocab) * sizeof(float));
-      h.draft = Lin{};
-      if (m->verbose)
-        std::fprintf(stderr, "flyx-cuda: no room for NVFP4 draft head (%s); reading bf16 head\n", e.what());
-      return;
+  std::vector<int> head_ids;
+  auto add_head = [&](int hid) {
+    if (hid >= 0 && std::find(head_ids.begin(), head_ids.end(), hid) == head_ids.end()) head_ids.push_back(hid);
+  };
+  if (m->mtp_block >= 0) add_head(block<MtpBlock>(m, m->mtp_block).head);
+  if (m->dflash_block >= 0) add_head(block<DFlashBlock>(m, m->dflash_block).head);
+  if (m->dspark_block >= 0) add_head(block<DSparkBlock>(m, m->dspark_block).head);
+
+  for (int hid : head_ids) {
+    auto& h = block<HeadBlock>(m, hid);
+    const bool want_sign =
+        !m->opt.full_draft_head && h.hidden % 128 == 0 && h.vocab >= kDraftPickFloats && (h.wb.data || h.hidden <= 4096);
+    if (want_sign && (h.wb.data || h.w)) {
+      make_sign_head_for(m, h.wb.data ? nullptr : h.w, h.wb.data ? &h.wb : nullptr, h.vocab, h.hidden, &h.coarse,
+                         "draft head");
+    } else if (!h.wb.data && h.w && h.hidden % 32 == 0) {
+      const size_t VH = size_t(h.vocab) * size_t(h.hidden);
+      try {
+        h.draft.q = m->alloc<uint8_t>(VH / 2);
+        h.draft.s = m->alloc<uint8_t>(VH / 16);
+        h.draft.rs = m->alloc<float>(h.vocab);
+      } catch (const OutOfDeviceMemory& e) {
+        if (h.draft.q) m->release(h.draft.q, VH / 2);
+        if (h.draft.s) m->release(h.draft.s, VH / 16);
+        if (h.draft.rs) m->release(h.draft.rs, size_t(h.vocab) * sizeof(float));
+        h.draft = Lin{};
+        if (m->verbose)
+          std::fprintf(stderr, "flyx-cuda: no room for NVFP4 draft head (%s); reading bf16 head\n", e.what());
+        continue;
+      }
+      quantize_nvfp4(h.w, h.vocab, h.hidden, h.draft.q, h.draft.s, h.draft.rs, 0);
     }
-    quantize_nvfp4(h.w, h.vocab, h.hidden, h.draft.q, h.draft.s, h.draft.rs, 0);
   }
   // DSpark's drafts add its Markov head's logits to the target head's: the candidates are picked from both heads'
   // 1-bit copies together (draft_head_pick_additive_step), so the Markov head gets a copy when the target head has
   // one.  Without it DSpark reads both heads whole, and a copy of the target head no other drafter reads goes back.
   if (m->dspark_block >= 0) {
     auto& d = block<DSparkBlock>(m, m->dspark_block);
+    auto& h = block<HeadBlock>(m, d.head);
     const BlockMat* packed = d.markov_w2.packed() && d.markov_w2.blk.size() == 1 ? &d.markov_w2.blk[0] : nullptr;
-    const bool same_rows = (d.vocab_out > 0 ? d.vocab_out : h.vocab) == h.vocab && d.head == m->head_block;
+    const bool same_rows = (d.vocab_out > 0 ? d.vocab_out : h.vocab) == h.vocab;
     const bool made = h.coarse.bits && same_rows &&
                       make_sign_head_for(m, d.markov_w2.w, packed, h.vocab, d.markov_rank, &d.markov_coarse,
                                          "DSpark Markov head");
-    if (!made && m->mtp_block < 0 && m->dflash_block < 0) release_sign_head(m, &h.coarse, h.vocab, h.hidden);
+    const bool other_uses_h =
+        (m->mtp_block >= 0 && block<MtpBlock>(m, m->mtp_block).head == d.head) ||
+        (m->dflash_block >= 0 && block<DFlashBlock>(m, m->dflash_block).head == d.head);
+    if (!made && !other_uses_h) release_sign_head(m, &h.coarse, h.vocab, h.hidden);
   }
 }
 
@@ -511,6 +543,10 @@ void WeightLoader::parallel_rows(size_t n, const std::function<void(size_t, size
 }
 
 void WeightLoader::finish() {
+  if (!mixed_.empty() && m_->verbose)
+    std::fprintf(stderr, "flyx-cuda: %zu stacks of several weight formats held in their largest members' (the first, "
+                 "%s)\n", mixed_.size(), mixed_.begin()->second.c_str());
+  mixed_.clear();
   pool_.reset();  // join workers while the last async staging copies finish on staging_->st
   if (staging_) {
     CK(cudaStreamSynchronize(staging_->st));
@@ -533,7 +569,14 @@ size_t WeightLoader::numel(const flyx_tensor_view* v) {
 
 bool WeightLoader::numbers(const flyx_tensor_view* v) {
   return v->dtype == FLYX_DT_BF16 || v->dtype == FLYX_DT_F16 || v->dtype == FLYX_DT_F32 ||
-         v->dtype == FLYX_DT_F64 || flyx_block_values(v->dtype) != 0;
+         v->dtype == FLYX_DT_F64 || v->dtype == FLYX_DT_F8E4M3 || flyx_block_values(v->dtype) != 0;
+}
+
+double WeightLoader::scale_of(int w) const {
+  const flyx_weight& fw = weights_[w];
+  const auto* s2 = fw.scale2;
+  if (!s2 || fw.t->dtype == FLYX_DT_NVFP4 || fw.t->ndim != 2 || numel(s2) != 1) return 1;
+  return flyx::ops::load(s2, 0);
 }
 
 void WeightLoader::upload_staged(void* dst, const void* src, size_t bytes) {
@@ -568,7 +611,8 @@ void WeightLoader::put_bf16(bf16* dst, int w, const RowOrder& order, bool host) 
   const size_t n = numel(v);
   if (n == 0) return;
   const size_t bytes = n * sizeof(uint16_t);
-  if (v->dtype == FLYX_DT_BF16 && !order) {
+  const double g = scale_of(w);
+  if (v->dtype == FLYX_DT_BF16 && !order && g == 1) {
     if (host) {
       const auto* in = static_cast<const uint8_t*>(v->data);
       auto* out = reinterpret_cast<uint8_t*>(dst);
@@ -587,7 +631,7 @@ void WeightLoader::put_bf16(bf16* dst, int w, const RowOrder& order, bool host) 
   if (!numbers(v)) throw std::runtime_error(std::string(v->name) + ": a bf16 matrix from this dtype");
   const size_t rows = size_t(v->shape[0]), K = n / rows;
   auto convert_rows = [&](size_t r0, size_t count, uint16_t* out) {
-    if (v->dtype == FLYX_DT_BF16) {
+    if (v->dtype == FLYX_DT_BF16 && g == 1) {
       const auto* in = static_cast<const uint16_t*>(v->data);
       for (size_t i = 0; i < count; ++i) {
         const size_t src_r = order ? order(r0 + i) : (r0 + i);
@@ -598,7 +642,7 @@ void WeightLoader::put_bf16(bf16* dst, int w, const RowOrder& order, bool host) 
     for (size_t i = 0; i < count; ++i) {
       const size_t from = (order ? order(r0 + i) : (r0 + i)) * K;
       for (size_t k = 0; k < K; ++k)
-        out[i * K + k] = float_to_bf16(static_cast<float>(flyx::ops::load(v, from + k)));
+        out[i * K + k] = float_to_bf16(static_cast<float>(flyx::ops::load(v, from + k) * g));
     }
   };
   if (host) {
@@ -679,6 +723,7 @@ bool WeightLoader::can_stack(const std::vector<int>& ws) const {
 }
 
 Lin WeightLoader::lin_stack(const std::vector<int>& ws, int* rows_out, const std::vector<RowOrder>& orders) {
+  if (ws.empty()) throw std::runtime_error("a stacked linear without weights");
   bool any_order = false;
   for (const auto& o : orders)
     if (o) any_order = true;
@@ -693,20 +738,64 @@ Lin WeightLoader::lin_stack(const std::vector<int>& ws, int* rows_out, const std
     }
   }
   Lin L;
-  bool all_packable = true;
-  for (int w : ws) all_packable = all_packable && packable(w) && t(w)->shape[1] == t(ws[0])->shape[1];
-  if (all_packable) {
+  auto is_fp4 = [&](int w) { return t(w)->dtype == FLYX_DT_NVFP4 || t(w)->dtype == FLYX_DT_GGML_NVFP4; };
+  // The form the kernels take a member in.  A stack of several (llama.cpp's quantizers keep a gated delta net's two
+  // small gate projections apart: BF16 or NVFP4 beside Q5_K, BF16 beside NVFP4) takes the form of most of its
+  // weights, the others quantized into it as they are uploaded: Q8_0 blocks beside GGML blocks, NVFP4 planes beside
+  // NVFP4 ones (a bf16 copy of the whole would hold the large ones at 2 bytes a weight).
+  enum Form { kBlocks, kFp4, kDense };
+  const int64_t K0 = t(ws[0])->shape[1];
+  auto form = [&](int w) { return packable(w) && t(w)->shape[1] == K0 ? kBlocks : is_fp4(w) ? kFp4 : kDense; };
+  size_t weights_of[3] = {};
+  for (int w : ws) weights_of[form(w)] += numel(t(w));
+  const Form major = weights_of[kBlocks] >= std::max(weights_of[kFp4], weights_of[kDense]) ? kBlocks
+                     : weights_of[kFp4] >= weights_of[kDense]                               ? kFp4
+                                                                                            : kDense;
+  const bool mixed = weights_of[major] != [&] {
+    size_t all = 0;
+    for (size_t n : weights_of) all += n;
+    return all;
+  }();
+  for (int w : ws)  // what is quantized into the stack's form: matrices of its width whose values this reads, their
+    if (mixed && major != kDense && form(w) != major) {  // rows within the staging slots (before any allocation)
+      if (t(w)->ndim != 2 || t(w)->shape[1] != K0 || !numbers(t(w)))
+        throw std::runtime_error(std::string(t(w)->name) + ": a stack member of another width or format");
+      quant_row_bytes(size_t(K0), t(w)->name);
+    }
+  if (mixed)
+    mixed_.emplace(ws, std::string(t(ws[0])->name) +
+                           (major == kBlocks ? ": the others quantized to Q8_0"
+                            : major == kFp4  ? ": the others quantized to NVFP4"
+                                             : ": all of it decoded to bf16"));
+  if (major == kBlocks) {
     int rows = 0;
+    int first = -1;  // the first member kept as stored: how the stack's inputs round
     for (int w : ws)
-      if (weights_[w].activations != weights_[ws[0]].activations)
-        throw std::runtime_error(std::string(t(w)->name) + ": a stack of tensors that round their inputs apart");
+      if (form(w) == kBlocks) {
+        if (first < 0) first = w;
+        if (weights_[w].activations != weights_[first].activations)
+          throw std::runtime_error(std::string(t(w)->name) + ": a stack of tensors that round their inputs apart");
+      }
+    const bool q8 = weights_[first].activations == FLYX_ACT_Q8;
     for (size_t i = 0; i < ws.size();) {
+      const bool kept = form(ws[i]) == kBlocks;
       size_t end = i + 1;
-      while (end < ws.size() && t(ws[end])->dtype == t(ws[i])->dtype) ++end;
+      while (end < ws.size() && (kept ? t(ws[end])->dtype == t(ws[i])->dtype : form(ws[end]) != kBlocks)) ++end;
       std::vector<int> run(ws.begin() + i, ws.begin() + end);
       std::vector<RowOrder> run_orders;
       for (size_t j = i; j < end; ++j) run_orders.push_back(j < orders.size() ? orders[j] : RowOrder{});
-      L.blk.push_back(run.size() == 1 ? pack(run[0], run_orders[0]) : pack_run(run, run_orders));
+      if (kept) {
+        L.blk.push_back(run.size() == 1 ? pack(run[0], run_orders[0]) : pack_run(run, run_orders));
+      } else {
+        if (K0 % 32) throw std::runtime_error(std::string(t(run[0])->name) + ": not whole Q8_0 blocks to stack");
+        size_t n = 0;
+        for (int w : run) n += size_t(t(w)->shape[0]);
+        blocks_init();
+        auto* payload = m_->alloc<uint8_t>(n * size_t(K0));
+        auto* scales = m_->alloc<uint16_t>(n * size_t(K0) / 32);
+        quantize_rows(run, run_orders, DraftQuant::kQ8, payload, scales, nullptr, nullptr, nullptr);
+        L.blk.push_back(BlockMat{payload, scales, FLYX_DT_GGML_Q8_0, int(n), q8});
+      }
       rows += L.blk.back().rows;
       i = end;
     }
@@ -715,10 +804,7 @@ Lin WeightLoader::lin_stack(const std::vector<int>& ws, int* rows_out, const std
     return L;
   }
   // NVFP4, ModelOpt's or GGML's (repacked: ggml_nvfp4_planes).
-  auto is_fp4 = [&](int w) { return t(w)->dtype == FLYX_DT_NVFP4 || t(w)->dtype == FLYX_DT_GGML_NVFP4; };
-  const bool fp4 = is_fp4(ws[0]);
-  for (int w : ws)
-    if (is_fp4(w) != fp4) throw std::runtime_error(std::string(t(w)->name) + ": mixed weight formats in one stack");
+  const bool fp4 = major == kFp4;
   if (!fp4) {
     L.w = (!any_order && ws.size() == 1) ? mat(ws[0]) : stack(ws, rows_out, orders);
     if (rows_out && !any_order && ws.size() == 1) *rows_out = int(t(ws[0])->shape[0]);
@@ -726,10 +812,12 @@ Lin WeightLoader::lin_stack(const std::vector<int>& ws, int* rows_out, const std
     return L;
   }
   size_t rows = 0;
-  const size_t K = size_t(t(ws[0])->shape[1]);
+  const size_t K = size_t(K0);
   for (int w : ws) {
     if (size_t(t(w)->shape[1]) != K || K % 32)
       throw std::runtime_error(std::string(t(w)->name) + ": NVFP4 K must match and be a multiple of 32");
+    if (!is_fp4(w) && K % 64)
+      throw std::runtime_error(std::string(t(w)->name) + ": NVFP4 planes to stack need K a multiple of 64");
     rows += size_t(t(w)->shape[0]);
   }
   L.q = m_->alloc<uint8_t>(rows * K / 2);
@@ -740,6 +828,11 @@ Lin WeightLoader::lin_stack(const std::vector<int>& ws, int* rows_out, const std
     const int w = ws[i];
     const size_t nr = size_t(t(w)->shape[0]);
     const RowOrder none, &order = i < orders.size() ? orders[i] : none;
+    if (!is_fp4(w)) {  // another format among NVFP4 ones: quantized to NVFP4 planes of its own rows' scales
+      quantize_rows({w}, {order}, DraftQuant::kNvfp4, nullptr, nullptr, L.q + r0 * K / 2, L.s + r0 * K / 16, L.rs + r0);
+      r0 += nr;
+      continue;
+    }
     if (t(w)->dtype == FLYX_DT_GGML_NVFP4) {  // repacked on the host: in the row order the kernels want
       if (K % 64) throw std::runtime_error(std::string(t(w)->name) + ": GGML NVFP4 K must be a multiple of 64");
       std::vector<uint8_t> q(nr * K / 2), sc(nr * K / 16);
@@ -747,9 +840,7 @@ Lin WeightLoader::lin_stack(const std::vector<int>& ws, int* rows_out, const std
                              [&](size_t n, const auto& fn) { parallel_rows(n, fn); });
       upload_staged(L.q + r0 * K / 2, q.data(), q.size());
       upload_staged(L.s + r0 * K / 16, sc.data(), sc.size());
-      float g_scale = 1.f;
-      if (weights_[w].scale2) g_scale = static_cast<float>(flyx::ops::load(weights_[w].scale2, 0));
-      std::vector<float> one(nr, g_scale);
+      std::vector<float> one(nr, static_cast<float>(scale_of(w)));
       CK(cudaMemcpy(L.rs + r0, one.data(), nr * 4, cudaMemcpyHostToDevice));
       r0 += nr;
       continue;
@@ -1071,12 +1162,9 @@ Lin WeightLoader::lin_stack_quant(const std::vector<int>& ws, DraftQuant q, int*
     return lin_stack(ws, rows_out, orders);
   }
 
-  // Already NVFP4: upload planes directly.
+  // NVFP4 among them: upload its planes directly (lin_stack: the others beside them in their form).
   auto is_fp4 = [&](int w) { return t(w)->dtype == FLYX_DT_NVFP4 || t(w)->dtype == FLYX_DT_GGML_NVFP4; };
-  const bool fp4 = is_fp4(ws[0]);
-  for (int w : ws)
-    if (is_fp4(w) != fp4) throw std::runtime_error(std::string(t(w)->name) + ": mixed weight formats in one stack");
-  if (fp4) return lin_stack(ws, rows_out, orders);
+  if (std::any_of(ws.begin(), ws.end(), is_fp4)) return lin_stack(ws, rows_out, orders);
 
   const size_t K = size_t(t(ws[0])->shape[1]);
   size_t rows = 0;
@@ -1087,7 +1175,7 @@ Lin WeightLoader::lin_stack_quant(const std::vector<int>& ws, DraftQuant q, int*
       throw std::runtime_error(std::string(v->name) + ": stacked linear width mismatch");
     rows += size_t(v->shape[0]);
   }
-  const size_t row_bytes = quant_row_bytes(K, t(ws[0])->name);
+  quant_row_bytes(K, t(ws[0])->name);  // a row wider than the staging slots: refused before anything is allocated
   if ((q == DraftQuant::kNvfp4 && K % 64 != 0) || (q == DraftQuant::kQ8 && K % 32 != 0))
     return lin_stack(ws, rows_out, orders);
 
@@ -1108,6 +1196,15 @@ Lin WeightLoader::lin_stack_quant(const std::vector<int>& ws, DraftQuant q, int*
     L.blk = {BlockMat{q8_payload, q8_scales, FLYX_DT_GGML_Q8_0, int(rows), true}};
   }
 
+  quantize_rows(ws, orders, q, q8_payload, q8_scales, L.q, L.s, L.rs);
+  if (rows_out) *rows_out = int(rows);
+  return L;
+}
+
+void WeightLoader::quantize_rows(const std::vector<int>& ws, const std::vector<RowOrder>& orders, DraftQuant q,
+                                 uint8_t* q8_payload, uint16_t* q8_scales, uint8_t* fq, uint8_t* fs, float* frs) {
+  const size_t K = size_t(t(ws[0])->shape[1]);
+  const size_t row_bytes = quant_row_bytes(K, t(ws[0])->name);
   if (!staging_) staging_ = std::make_unique<LoadStaging>();
   LoadStaging& S = *staging_;
   S.ensure_quant_staging(row_bytes);
@@ -1120,13 +1217,14 @@ Lin WeightLoader::lin_stack_quant(const std::vector<int>& ws, DraftQuant q, int*
     const auto* v = t(ws[i]);
     const size_t nr_all = size_t(v->shape[0]);
     const RowOrder none, &order = i < orders.size() ? orders[i] : none;
+    const double g = scale_of(ws[i]);
     for (size_t r0 = 0; r0 < nr_all; r0 += chunk) {
       const size_t nr = std::min(chunk, nr_all - r0);
       const int b = S.next;
       S.next ^= 1;
       CK(cudaEventSynchronize(S.slots[b].done));
       auto* hp = reinterpret_cast<uint16_t*>(S.slots[b].buf);
-      if (v->dtype == FLYX_DT_BF16 && !order) {
+      if (v->dtype == FLYX_DT_BF16 && !order && g == 1) {
         const auto* in = static_cast<const uint8_t*>(v->data) + r0 * row_bytes;
         const size_t nbytes = nr * row_bytes;
         const size_t stripes = (nbytes + kStripe - 1) / kStripe;
@@ -1137,7 +1235,7 @@ Lin WeightLoader::lin_stack_quant(const std::vector<int>& ws, DraftQuant q, int*
         });
       } else {
         parallel_rows(nr, [&](size_t a, size_t e) {
-          if (v->dtype == FLYX_DT_BF16) {
+          if (v->dtype == FLYX_DT_BF16 && g == 1) {
             const auto* in = static_cast<const uint16_t*>(v->data);
             for (size_t r = a; r < e; ++r) {
               const size_t src_r = order ? order(r0 + r) : (r0 + r);
@@ -1147,15 +1245,15 @@ Lin WeightLoader::lin_stack_quant(const std::vector<int>& ws, DraftQuant q, int*
             for (size_t r = a; r < e; ++r) {
               const size_t from = (order ? order(r0 + r) : (r0 + r)) * K;
               for (size_t k = 0; k < K; ++k)
-                hp[r * K + k] = float_to_bf16(static_cast<float>(flyx::ops::load(v, from + k)));
+                hp[r * K + k] = float_to_bf16(static_cast<float>(flyx::ops::load(v, from + k) * g));
             }
           }
         });
       }
       CK(cudaMemcpyAsync(S.d_quant[b], hp, nr * row_bytes, cudaMemcpyHostToDevice, S.st));
       if (q == DraftQuant::kNvfp4) {
-        quantize_nvfp4(S.d_quant[b], int(nr), int(K), L.q + (r_out + r0) * K / 2, L.s + (r_out + r0) * K / 16,
-                       L.rs + (r_out + r0), S.st);
+        quantize_nvfp4(S.d_quant[b], int(nr), int(K), fq + (r_out + r0) * K / 2, fs + (r_out + r0) * K / 16,
+                       frs + (r_out + r0), S.st);
       } else {
         quantize_q8_0(S.d_quant[b], int(nr), int(K), q8_payload + (r_out + r0) * K,
                       q8_scales + (r_out + r0) * (K / 32), S.st);
@@ -1164,19 +1262,18 @@ Lin WeightLoader::lin_stack_quant(const std::vector<int>& ws, DraftQuant q, int*
     }
     r_out += nr_all;
   }
-  if (rows_out) *rows_out = int(rows);
-  return L;
 }
 
 std::vector<float> WeightLoader::host_f32(int w) const {
   const auto* v = t(w);
   if (!numbers(v)) throw std::runtime_error(std::string(v->name) + ": unsupported dtype");
   std::vector<float> out(numel(v));
-  if (v->dtype == FLYX_DT_F32) {  // as they are
+  const double g = scale_of(w);
+  if (v->dtype == FLYX_DT_F32 && g == 1) {  // as they are
     std::memcpy(out.data(), v->data, out.size() * sizeof(float));
     return out;
   }
-  for (size_t i = 0; i < out.size(); ++i) out[i] = static_cast<float>(flyx::ops::load(v, i));
+  for (size_t i = 0; i < out.size(); ++i) out[i] = static_cast<float>(flyx::ops::load(v, i) * g);
   return out;
 }
 
@@ -1391,7 +1488,7 @@ VisionLin WeightLoader::vision_lin_stack(const std::vector<int>& ws, int* rows_o
         if (K % 64) throw std::runtime_error(std::string(t(w)->name) + ": GGML NVFP4 K must be a multiple of 64");
         ggml_nvfp4_planes_with(t(w), {}, q_dst + r0 * K / 2, s_dst + r0 * K / 16,
                                [&](size_t n, const auto& fn) { parallel_rows(n, fn); });
-        std::fill_n(rs_dst + r0, nr, 1.f);
+        std::fill_n(rs_dst + r0, nr, static_cast<float>(scale_of(w)));
       } else {
         const auto* sc = weights_[w].scale;
         const auto* s2 = weights_[w].scale2;
@@ -1413,19 +1510,20 @@ VisionLin WeightLoader::vision_lin_stack(const std::vector<int>& ws, int* rows_o
     return vl;
   }
 
-  // Helper to read row `r` of a floating-point tensor into float32 (fast path for BF16).
-  auto read_row_f32 = [](const flyx_tensor_view* v, size_t r, size_t cols, float* dst) {
-    if (v->dtype == FLYX_DT_BF16) {
+  // Row `r` of v as float32, times g (its weight's scale_of; fast paths for BF16 and F32 without one). The row
+  // workers call it: v and g are resolved on the calling thread, since t() records the weight as asked.
+  auto read_row_f32 = [](const flyx_tensor_view* v, double g, size_t r, size_t cols, float* dst) {
+    if (v->dtype == FLYX_DT_BF16 && g == 1) {
       const auto* in = static_cast<const uint16_t*>(v->data) + r * cols;
       for (size_t k = 0; k < cols; ++k) {
         const uint32_t u = uint32_t(in[k]) << 16;
         std::memcpy(dst + k, &u, 4);
       }
-    } else if (v->dtype == FLYX_DT_F32) {
+    } else if (v->dtype == FLYX_DT_F32 && g == 1) {
       const auto* in = static_cast<const float*>(v->data) + r * cols;
       std::memcpy(dst, in, cols * sizeof(float));
     } else {
-      for (size_t k = 0; k < cols; ++k) dst[k] = static_cast<float>(flyx::ops::load(v, r * cols + k));
+      for (size_t k = 0; k < cols; ++k) dst[k] = static_cast<float>(flyx::ops::load(v, r * cols + k) * g);
     }
   };
 
@@ -1456,10 +1554,11 @@ VisionLin WeightLoader::vision_lin_stack(const std::vector<int>& ws, int* rows_o
       const auto* v = t(w);
       if (!numbers(v)) throw std::runtime_error(std::string(v->name) + ": unsupported vision weight dtype");
       const size_t nr = size_t(v->shape[0]);
+      const double g = scale_of(w);
       parallel_rows(nr, [&](size_t a, size_t e) {
         std::vector<float> row(K);
         for (size_t r = a; r < e; ++r) {
-          read_row_f32(v, r, K, row.data());
+          read_row_f32(v, g, r, K, row.data());
           flyx::ops::quantize_row_q8_0(row.data(), int(K), int(K_pad), pay_host + (r0 + r) * K_pad,
                                        sc_host + (r0 + r) * blocks_per_row);
         }
@@ -1512,10 +1611,11 @@ VisionLin WeightLoader::vision_lin_stack(const std::vector<int>& ws, int* rows_o
       const auto* v = t(w);
       if (!numbers(v)) throw std::runtime_error(std::string(v->name) + ": unsupported vision weight dtype");
       const size_t nr = size_t(v->shape[0]);
+      const double g = scale_of(w);
       parallel_rows(nr, [&](size_t a, size_t e) {
         std::vector<float> row(K);
         for (size_t r = a; r < e; ++r) {
-          read_row_f32(v, r, K, row.data());
+          read_row_f32(v, g, r, K, row.data());
           flyx::ops::quantize_row_nvfp4(row.data(), int(K), int(K_pad), q_host + (r0 + r) * (K_pad / 2),
                                         s_host + (r0 + r) * (K_pad / 16), rs_host + (r0 + r));
         }

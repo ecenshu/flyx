@@ -29,7 +29,12 @@ std::array<uint8_t, 32> sha256_bytes(const void* data, size_t n);
 bool decode_base64(std::string_view in, std::vector<uint8_t>* out, std::string* err);
 
 // Decode compressed image bytes (PNG/JPEG/BMP/GIF/TGA) into RGB888.
-bool decode_image_bytes(const uint8_t* data, size_t n, interfaces::RgbImage* out, std::string* err);
+bool decode_image_bytes(const uint8_t* data, size_t n, interfaces::RgbImage* out, std::string* err,
+                        interfaces::AlphaBackground bg = {});
+
+// The width and height of compressed image bytes from their header alone (no pixel decoded); false (and *err) where
+// the bytes are not an image stb_image reads.
+bool image_size(const uint8_t* data, size_t n, int* width, int* height, std::string* err);
 
 // Wrap raw compressed image bytes into an ImageInput with SHA-256 content identity.
 bool make_image_from_bytes(std::vector<uint8_t> bytes, std::string mime, std::string detail,

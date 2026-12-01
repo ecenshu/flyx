@@ -810,6 +810,7 @@ void test_inkling2_rel_attn() {
       {"swa ring f16 hd128 R=9", 8, 2, 128, 16, 16, 16, 64, 90, 9, false},
       {"global fp8 hd128 R=1", 24, 8, 128, 16, 64, 0, 0, 129, 1, true},
       {"swa ring f16 hd128 R=37", 12, 4, 128, 16, 32, 32, 96, 110, 37, false},
+      {"swa ring fp8 hd64 R=101", 4, 2, 64, 8, 48, 48, 160, 176, 101, true},
       {"global f16 hd128 R=37", 8, 2, 128, 16, 128, 0, 0, 50, 37, false},
       {"global fp8 hd128 R=37", 12, 4, 128, 16, 128, 0, 0, 50, 37, true},
       {"swa fp8 hd64 R=5", 8, 4, 64, 8, 16, 16, 64, 70, 5, true},
@@ -1044,13 +1045,25 @@ void test_inkling2_rel_attn() {
       cudaFree(d_op);
     }
 
-    // When rows > FLYX_MAX_ROWS, also verify exact float32 kAttnSplit path (GQA + per-head) and R=1 bit-identity.
     if (is_flash) {
+      // Class K: both sides of the cut use FlashAttention. Feed the same prepared Q/K/V to isolate its reduction.
+      float* d_os = dev<float>(size_t(c.rows) * q_dim);
+      constexpr int cut = FLYX_MAX_ROWS + 1;
+      if (c.rows >= 2 * cut) {
+        for (int start : {0, cut}) {
+          const int count = start == 0 ? cut : c.rows - cut;
+          rel_attention(d_qout + start * q_dim, d_rout + start * c.nh * c.d_rel, kv, d_rb, d_sink + start * c.nh,
+                        c.nh, d_gate + start * q_dim, q_dim, c.nh, c.nkv, c.hd, c.d_rel, c.rel_extent, c.window, count,
+                        P, d_os + start * q_dim, q_dim, d_part, splits, TL, start);
+        }
+        expect_bits(std::string("rel_attn flash cut vs whole ") + c.name, down(d_os, got_o.size()), got_o);
+      }
+
+      // Also verify the float32 split path (GQA + per-head) and R=1 bit-identity.
       KernelOptions kopt{};
       kopt.attention = kAttnSplit;
       Launch Ls = TL;
       Ls.opt = &kopt;
-      float* d_os = dev<float>(size_t(c.rows) * q_dim);
       rel_attention(d_qout, d_rout, kv, d_rb, d_sink, c.nh, d_gate, q_dim, c.nh, c.nkv, c.hd, c.d_rel, c.rel_extent,
                     c.window, c.rows, P, d_os, q_dim, d_part, splits, Ls);
       Vec got_os = down(d_os, size_t(c.rows) * q_dim);
@@ -1301,6 +1314,7 @@ void test_inkling2_rel_strata() {
   const Case cases[] = {
       {128, 12, 4, 16, 64, 260, 8, 2, true},   // Inkling-2 shape (hd=128, G=3), 2-bit FP8 + hot cache
       {128, 12, 4, 16, 64, 260, 8, 2, false},  // Inkling-2 shape (hd=128, G=3), 2-bit binary16
+      {128, 12, 4, 16, 64, 701, 16, 2, true},  // Inkling-2 shape, 16 rows (prompt lookup's widest round), 2-bit FP8
       {128, 12, 4, 16, 64, 260, 6, 3, true},   // Inkling-2 shape (hd=128, G=3), 3-bit packed CTA FP8
       {128, 12, 4, 16, 64, 190, 5, 4, false},  // Inkling-2 shape (hd=128, G=3), 4-bit binary16
       {64, 6, 2, 8, 32, 140, 5, 2, true},      // hd=64, G=3, 2-bit FP8
@@ -1518,6 +1532,55 @@ void test_inkling2_rel_strata() {
         cudaFree(hkv.hot);
         cudaFree(hkv.hot_scale);
       }
+    }
+
+    // 5. A copy in host memory read in chunks of the scan's splits (the copy ring, StrataChunks), its pairs' codes
+    //    refined from the home in page-locked host memory: the copy whole's bits, both scans.
+    {
+      KvRef home = kv;
+      home.kq = host_mapped(dkq, ncode);
+      home.vq = host_mapped(dvq, ncode);
+      home.kqs = host_mapped(dkqs, size_t(cap) * c.nkv);
+      home.vqs = host_mapped(dvqs, size_t(cap) * c.nkv);
+      for (bool mma : {true, false}) {
+        KernelOptions kopt{};
+        kopt.strata_mma = mma;
+        Launch L = TL;
+        L.opt = &kopt;
+        attention_strata(dq_out + size_t(c.ctx) * q_dim, kv, sc, c.nh, c.nkv, c.hd, c.rows, float(scale), P, d_gate,
+                         q_dim, d_out, q_dim, d_part, slots, L, 0, nullptr, nullptr, rel);
+        const Vec whole = down(d_out, size_t(c.rows) * q_dim);
+        const int splits = strata_scan_splits(slots, mma);
+        for (int n : {2, 8, 32}) {
+          if (n > splits) continue;
+          const StrataChunks chunks = chunked_copy(kv, c.nkv, cap, words, c.ctx, c.rows, splits, n, TL.st);
+          attention_strata(dq_out + size_t(c.ctx) * q_dim, home, sc, c.nh, c.nkv, c.hd, c.rows, float(scale), P,
+                           d_gate, q_dim, d_out, q_dim, d_part, slots, L, 0, nullptr, nullptr, rel, &chunks);
+          expect_bits(std::string("rel_strata, a copy in ") + std::to_string(n) + " chunks == whole" +
+                          (mma ? " mma " : " cores ") + tag,
+                      down(d_out, size_t(c.rows) * q_dim), whole);
+        }
+      }
+      for (const void* h : {static_cast<const void*>(home.kq), static_cast<const void*>(home.vq),
+                            static_cast<const void*>(home.kqs), static_cast<const void*>(home.vqs)})
+        CK(cudaFreeHost(const_cast<void*>(h)));
+    }
+
+    // 6. The scan of the rows' columns on the CTA-packed kernel (2 bits: strata_cta2) and a warp each: the same bits,
+    //    at every row count a round has up to the case's (the first rows of its round).
+    for (const int rows : {1, 2, 3, 4, 6, 8, 16}) {
+      if (rows > c.rows) break;
+      Vec out[2];
+      for (bool cta2 : {false, true}) {
+        KernelOptions kopt{};
+        kopt.strata_cta2 = cta2;
+        Launch L = TL;
+        L.opt = &kopt;
+        attention_strata(dq_out + size_t(c.ctx) * q_dim, kv, sc, c.nh, c.nkv, c.hd, rows, float(scale), P, d_gate,
+                         q_dim, d_out, q_dim, d_part, slots, L, 0, nullptr, nullptr, rel);
+        out[cta2] = down(d_out, size_t(rows) * q_dim);
+      }
+      expect_bits("rel_strata CTA-packed == a warp each, " + std::to_string(rows) + " rows " + tag, out[1], out[0]);
     }
 
     cudaFree(P0);

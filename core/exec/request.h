@@ -8,7 +8,7 @@
 //
 //   render_request   the prompt text: the model's chat template, or the raw
 //                    text.  Needs no session and no device; any thread.
-//   prepare_request  for the session that will run it: the tokens (the
+//   prepare_request  against the selected history, before a sequence is required: the tokens (the
 //                    session's history keeps its own), where checkpoints go,
 //                    the grammar the reply must match and the parser that
 //                    splits it into thinking, answer and tool calls.
@@ -49,6 +49,11 @@ struct Request {
   GenerateRequest gen;               // limits, sampling, stops (prepare_request fills in the rest)
   std::string label;                 // for the log, e.g. "openai chat"
   std::string conversation_id;       // opaque client identity for replacement only (empty if unknown)
+  // The session the client names (a digest of its session header, never the header itself; empty: none).  Its own
+  // slots come first for it, and other keys' slots are not continued (core/session/prefix_cache.h).  Placement only,
+  // except on /v1/chat/completions, whose conversation_id is this key: there it is also the conversation identity
+  // the replacement rule reads.
+  std::string session_key;
   std::string response_id;           // optional public response identifier to correlate telemetry with its caller
 };
 

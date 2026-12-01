@@ -7,7 +7,7 @@
 // a queued job can be cancelled; a prompt longer than the context is refused
 // when it starts.  With `dv`, a DV file's rounds in requests at once (dv_main).
 //
-//   scheduler_test MODEL.flyx BACKEND [dv | queue | history | raw-clients | ...]
+//   scheduler_test MODEL.flyx BACKEND [dv | queue | history | raw-clients | session-keys | ...]
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -284,6 +284,215 @@ void check_prewarmed_history(Scheduler& sched) {
         "TTFT includes time before submit, is absent on prewarm, and defaults to submit for a direct caller");
 }
 
+// Requests that name their session (Request::session_key): two sessions with the same system prompt and the same
+// first question stay on slots of their own, where requests without a key share the slot by prefix as before; an
+// unrelated request of a session takes the place of another key's slot rather than its own; a request continuing the
+// whole history of another key's idle slot takes it over; a session that outgrows its request-sized slot moves to a
+// larger one of its own and leaves the other session's slot as it was.
+void check_session_keys(const char* model, EngineOptions eo, SchedulerOptions so) {
+  // A template whose generation prompt is the same for every conversation: a follow-up extends the whole history.
+  eo.chat_template = "{% for m in messages %}{{ m.role }}:{{ m.content }}|{% endfor %}"
+                     "{% if add_generation_prompt %}assistant:{% endif %}";
+  const std::string kS(32, 'a'), kT(32, 'b'), kR(32, 'c');
+  auto chat = [](const std::string& label, const std::string& key, std::vector<ChatMessage> messages, int n) {
+    Request rq;
+    rq.label = label;
+    rq.session_key = key;
+    rq.messages = std::move(messages);
+    rq.gen.max_new_tokens = n;
+    rq.gen.ignore_eos = true;
+    return rq;
+  };
+  auto ran = [](Scheduler& sched, const Request& rq, std::string* reply = nullptr) {
+    auto r = send(sched, rq);
+    r->wait();
+    if (reply) *reply = r->text;
+    const RequestRecord rec = finished_as(sched, rq.label).record;
+    check(r->done, rq.label + " ends " + r->error);
+    return std::make_pair(rec, r->reused);
+  };
+  const std::vector<ChatMessage> opening = {{"system", words("shared agent instructions", 24), std::nullopt, {}, ""},
+                                            {"user", "Start the task.", std::nullopt, {}, ""}};
+  {
+    so.max_sessions = 2;
+    Scheduler sched(model, eo, so);
+    std::string err;
+    if (!sched.ok(&err)) return check(false, err);
+    // Without keys, the same opening continues the slot that holds it (prefix matching as before).
+    std::string reply;
+    const auto [plain1, plain1_reused] = ran(sched, chat("plain 1", "", opening, 6), &reply);
+    const auto [plain2, plain2_reused] = ran(sched, chat("plain 2", "", opening, 6));
+    check(plain1.session && plain2.session == plain1.session && plain2_reused > plain1_reused &&
+              plain1.session_key.empty() && plain1.keyed == RequestRecord::Keyed::kNone,
+          "without session keys, the same opening continues the slot that holds it");
+    // With keys: T's opening, the same as S's, does not take S's slot, and each follow-up continues its own.
+    const auto [s1, rs1] = ran(sched, chat("S 1", kS, opening, 6), &reply);
+    const auto [t1, rt1] = ran(sched, chat("T 1", kT, opening, 6));
+    check(s1.session && t1.session && s1.session != t1.session && s1.session_key == kS.substr(0, 8) &&
+              t1.keyed == RequestRecord::Keyed::kOther,
+          "two sessions with the same system prompt and first question get slots of their own");
+    auto follow = opening;
+    follow.push_back({"assistant", reply, std::nullopt, {}, ""});
+    follow.push_back({"user", "Continue with the next step.", std::nullopt, {}, ""});
+    const auto [s2, rs2] = ran(sched, chat("S 2", kS, follow, 6), &reply);
+    const auto [t2, rt2] = ran(sched, chat("T 2", kT, follow, 6));
+    check(s2.session == s1.session && t2.session == t1.session && s2.keyed == RequestRecord::Keyed::kOwn &&
+              t2.keyed == RequestRecord::Keyed::kOwn && rs2 > rs1 && rt2 > rt1,
+          "each session's identical follow-up continues its own slot (" + std::to_string(rs2) + " and " +
+              std::to_string(rt2) + " tokens reused)");
+    // S's slot is now the least recently used.  S's unrelated request (a title, say) takes the place of T's slot,
+    // not of S's own: S's conversation is the one about to come back.
+    std::vector<ChatMessage> aside = {{"system", "Name the conversation in three words.", std::nullopt, {}, ""},
+                                      {"user", "A request of its own.", std::nullopt, {}, ""}};
+    const auto [title, rti] = ran(sched, chat("S title", kS, aside, 4));
+    check(title.session == t2.session && title.session != s2.session,
+          "a session's unrelated request reclaims another key's idle slot before its own");
+    follow.push_back({"assistant", reply, std::nullopt, {}, ""});
+    follow.push_back({"user", "And the last step.", std::nullopt, {}, ""});
+    const auto [s3, rs3] = ran(sched, chat("S 3", kS, follow, 6), &reply);
+    check(s3.session == s2.session && s3.keyed == RequestRecord::Keyed::kOwn && rs3 > rs2,
+          "and S's next turn continues its live slot (" + std::to_string(rs3) + " tokens reused)");
+    // A conversation resent under a new key continues the whole history of the slot that holds it (a prewarm's: its
+    // history is its prompt, which the resent conversation extends byte for byte).
+    follow.push_back({"assistant", reply, std::nullopt, {}, ""});
+    follow.push_back({"user", "Summarize.", std::nullopt, {}, ""});
+    Request warm = chat("S warm", kS, follow, 4);
+    warm.gen.prefill_only = true;
+    const auto [s4, rs4] = ran(sched, warm);
+    follow.push_back({"assistant", "Done.", std::nullopt, {}, ""});
+    follow.push_back({"user", "And then?", std::nullopt, {}, ""});
+    const auto [r1, rr1] = ran(sched, chat("R 1", kR, follow, 4));
+    check(s4.session == s3.session && r1.session == s3.session && r1.keyed == RequestRecord::Keyed::kAdopted &&
+              rr1 > rs4,
+          "a request extending another key's whole idle history continues that slot (" + std::to_string(rr1) +
+              " tokens reused)");
+    TelemetrySnapshot t;
+    flyx_device_stats device{};
+    bool device_ok = false;
+    sched.telemetry(&t, &device, &device_ok);
+    bool tagged = t.sessions.size() == 2;
+    for (const auto& slot : t.sessions) tagged = tagged && slot.session_key.size() == 8;
+    check(tagged && t.totals.keyed == 8 && t.totals.keyed_own == 4 && t.totals.keyed_adopted == 1 &&
+              t.totals.keyed_other == 3,
+          "telemetry tags each slot with its key's first digits and counts where keyed requests ran");
+  }
+  {
+    // Request-sized slots (PR #98's budgets): S outgrows its slot and moves to a larger one of its own; T's slot
+    // and its live state stay as they were.
+    eo.max_ctx = 16384;
+    eo.ctx_given = true;
+    eo.speculative = false;  // a drafter's attention windows take the full layout
+    so.max_sessions = 3;
+    Scheduler sched(model, eo, so);
+    std::string err;
+    if (!sched.ok(&err)) return check(false, err);
+    std::string reply_s, reply_t;
+    const auto [s1, rs1] = ran(sched, chat("S 1", kS, opening, 6), &reply_s);
+    const auto [t1, rt1] = ran(sched, chat("T 1", kT, opening, 6), &reply_t);
+    TelemetrySnapshot t;
+    flyx_device_stats device{};
+    bool device_ok = false;
+    sched.telemetry(&t, &device, &device_ok);
+    int small = 0;
+    for (const auto& slot : t.sessions) small = slot.id == s1.session ? slot.capacity : small;
+    auto grown = opening;
+    grown.push_back({"assistant", reply_s, std::nullopt, {}, ""});
+    grown.push_back({"user", "", std::nullopt, {}, ""});
+    Request big;
+    int needed = 0;
+    for (int n = 16; n < 65536 && needed <= small + 512; n += n / 2) {
+      grown.back().content = words("a long pasted log line", n);
+      big = chat("S grows", kS, grown, 6);
+      needed = sched.count_tokens(big, &err) + 6;
+    }
+    const auto [s2, rs2] = ran(sched, big);
+    auto again = opening;
+    again.push_back({"assistant", reply_t, std::nullopt, {}, ""});
+    again.push_back({"user", "Continue with the next step.", std::nullopt, {}, ""});
+    const auto [t2, rt2] = ran(sched, chat("T 2", kT, again, 6));
+    sched.telemetry(&t, &device, &device_ok);
+    int capacity = 0;
+    bool old_gone = true;
+    for (const auto& slot : t.sessions) {
+      capacity = slot.id == s2.session ? slot.capacity : capacity;
+      old_gone = old_gone && slot.id != s1.session;
+    }
+    check(small > 0 && needed > small && s2.session != s1.session && old_gone && capacity >= needed &&
+              s2.keyed == RequestRecord::Keyed::kOwn,
+          "a session outgrowing its slot (" + std::to_string(small) + " < " + std::to_string(needed) +
+              " tokens) moves to a larger slot of its own (" + std::to_string(capacity) + ")");
+    check(t2.session == t1.session && t2.keyed == RequestRecord::Keyed::kOwn && rt2 > rt1,
+          "while the other session's slot keeps its live state (" + std::to_string(rt2) + " tokens reused)");
+  }
+}
+
+// At 4096 tokens a full session holds eight 1 MiB layer copies and 4 MiB of exact rows.
+// At the fixed AUTO switch (3072) the exact prefix takes 3 MiB. Moving one copy would free 1024 rows.
+void check_session_budget(const char* model, EngineOptions eo) {
+  std::unique_ptr<os::DynLib> lib;
+  const flyx_backend_api* api = nullptr;
+  flyx_device_info device{};
+  std::string err;
+  if (!open_backend(eo, &lib, &api, &device, &err)) return check(false, err);
+  auto backend = *api;
+  constexpr uint64_t mib = 1u << 20;
+  backend.memory = [](flyx_bmodel*, flyx_memory_info* out) {
+    *out = {0, 0, 24 * mib, 24 * mib, 0};
+    return 0;
+  };
+  backend.seq_size = [](flyx_bmodel*, const flyx_seq_layout* l, flyx_seq_size* out) {
+    constexpr int strata_from = 3072;
+    const bool wholly_exact = l->method == FLYX_KV_READ_ALL || (l->method == FLYX_KV_AUTO && l->max_ctx <= strata_from);
+    const int copies = wholly_exact ? 0 : 8;
+    const int host = std::min(int(l->copy_host), copies);
+    const int dev = std::min(l->max_ctx, l->device_positions);
+    *out = {(copies - host) * mib + uint64_t(dev) * 1024, host * mib + uint64_t(l->max_ctx - dev) * 1024,
+            dev, strata_from, copies};
+    return 0;
+  };
+  flyx_test_delegate(&backend);
+  eo.backend = "test-host-kv";
+  eo.max_ctx = 4096;
+  eo.ctx_given = true;
+  eo.speculative = false;
+  eo.kv_ram = 16 * mib;
+  SchedulerOptions so;
+  so.host_cache_bytes = 0;
+  auto run = [&](int room_mib, int requested, int sessions, int prefix, int declined_rows, const char* why,
+                 int copy_host = 0, int declined_copies = 0) {
+    eo.vram_reserve = (24 - room_mib) * mib;
+    so.max_sessions = requested;
+    Scheduler sched(model, eo, so);
+    if (!sched.ok(&err)) return check(false, err);
+    const auto& b = sched.engine()->budget();
+    check(sched.max_sessions() == (requested ? requested : SchedulerOptions::kDefaultSessions) &&
+              std::min(sched.max_sessions(), sched.engine()->sessions_that_fit()) == sessions &&
+              std::min(b.layout.device_positions, eo.max_ctx) == prefix && b.layout.copy_host == copy_host &&
+              b.declined_pair_host_rows == declined_rows && b.declined_pair_copies == declined_copies,
+          why);
+  };
+  run(20, 0, 1, 4096, 1024, "automatic sessions decline the pair that would spill 1024 exact rows");
+  run(22, 0, 2, 3072, 0, "automatic sessions accept the pair that fits the exact prefix up to the switch");
+  run(20, 2, 2, 2048, 0, "explicit concurrency keeps the original pair layout and all eight copies on GPU");
+  run(10, 1, 1, 2048, 0, "a single session keeps all eight copies on GPU even when moving one would cover the switch");
+  // One session reads positions 2048 to 3072 over the bus; the pair would read 0 to 3072: 2048 more.
+  run(10, 0, 1, 2048, 2048, "when one session already spills, automatic sizing preserves its 2048 resident rows", 0,
+      3);
+  eo.max_ctx = 3072;
+  // A wholly exact context too: a pair that moves 1024 of its positions to host memory reads them over the bus.
+  run(4, 0, 1, 3072, 1024, "at the switch the whole context is exact and automatic sizing keeps it on the GPU");
+  run(4, 2, 2, 2048, 0, "two sessions asked for: the pair, 1024 positions read over the bus");
+  eo.max_ctx = 4096;
+  eo.kv_ram = 0;
+  run(20, 0, 1, 4096, 0, "with host KV disabled only one full session fits");
+  eo.kv_ram = 16 * mib;
+  eo.kv_method = "strata";
+  run(20, 0, 2, 2048, 0, "explicit Strata has no exact prefix to protect");
+  // 12 MiB hold one session's eight copies and every row; two sessions' 6 MiB each, with two copies in host memory.
+  run(12, 0, 1, 4096, 0, "automatic sessions decline the pair that would move two layers' copies to host memory", 0, 2);
+  run(12, 2, 2, 0, 0, "explicit concurrency takes the pair with two copies in host memory", 2, 0);
+}
+
 // Pause the fourth pass while a retry replaces the prewarm. Its next request must find all four
 // completed passes in the original slot even when a second slot is available.
 const flyx_backend_api* cpu = nullptr;
@@ -295,6 +504,274 @@ int gate_prefill(flyx_plan* plan, flyx_seq* seq, const int32_t* tokens, int32_t 
     resume_pass.get_future().wait();
   }
   return cpu->prefill(plan, seq, tokens, n, params);
+}
+
+// A synthetic 5090-shaped placement. The CPU backend executes the visited rows, while the real
+// planner, leases, admission queue, checkpoint store and sequence lifetime see the full quoted bill.
+constexpr int kMillion = 1 << 20, kSwitch = 130944;
+constexpr uint64_t kRoom = 12620000000ull, kWeights = 17050000000ull, kWorkspace = 1250000000ull;
+int live_sequences = 0, freed_sequences = 0, rejected_reads = 0;
+std::atomic<int> sequence_attempts{0};
+bool reject_snapshot = false;
+
+int mixed_bill(flyx_bmodel*, const flyx_seq_layout* l, flyx_seq_size* out) {
+  const int dev = std::min(l->device_positions, l->max_ctx);
+  const int copies = l->method == FLYX_KV_READ_ALL || (l->method == FLYX_KV_AUTO && l->max_ctx <= kSwitch) ? 0 : 8;
+  const int host = std::min(copies, l->copy_host);
+  const uint64_t copy = uint64_t(l->max_ctx) * 512;
+  const uint64_t tail = uint64_t(l->max_ctx - dev) * 16384;
+  *out = {400000000 + uint64_t(dev) * 16384 + (copies - host) * copy, tail + host * copy + 4096,
+          dev, copies ? kSwitch : l->max_ctx, copies, tail};
+  return 0;
+}
+
+// Pause at the first two passes of a marked prompt. Each release gives the scheduler an admission
+// opportunity before the next pass, so the queue assertions do not race token generation.
+struct PassGate {
+  std::mutex mu;
+  std::condition_variable cv;
+  int seen = 0, released = 0;
+  void pass() {
+    std::unique_lock lock(mu);
+    if (seen >= 2) return;
+    int at = ++seen;
+    cv.notify_all();
+    cv.wait_for(lock, std::chrono::seconds(20), [&] { return released >= at; });
+  }
+  bool wait(int n) {
+    std::unique_lock lock(mu);
+    return cv.wait_for(lock, std::chrono::seconds(10), [&] { return seen >= n; });
+  }
+  void allow(int n) {
+    std::lock_guard lock(mu);
+    released = n;
+    cv.notify_all();
+  }
+};
+PassGate eight_gate, short_gate, long_gate, foreground_gate;
+
+void check_byte_queue(const char* model, EngineOptions eo, flyx_backend_api mock) {
+  mock.prefill = [](flyx_plan* p, flyx_seq* s, const int32_t* t, int32_t n, const flyx_gen_params* g) {
+    if (n && t[0] == 66) eight_gate.pass();
+    if (n && t[0] == 68) short_gate.pass();
+    if (n && t[0] == 69) long_gate.pass();
+    if (n && t[0] == 84) foreground_gate.pass();
+    return cpu->prefill(p, s, t, n, g);
+  };
+  flyx_test_delegate(&mock);
+  SchedulerOptions options;
+  options.queue_timeout_ms = 1500;
+  Scheduler sched(model, eo, options);
+  std::string err;
+  if (!sched.ok(&err)) return check(false, err);
+  auto job = [&](int token, int limit, bool prewarm = false) {
+    Request r;
+    r.label = std::to_string(token);
+    r.chat = false;
+    r.tokens.assign(64, token);
+    r.gen.max_new_tokens = limit;
+    r.gen.prefill_only = prewarm;
+    r.gen.ignore_eos = true;
+    return send(sched, r);
+  };
+  {
+    std::vector<std::unique_ptr<Reply>> eight;
+    eight.push_back(job(66, 32768 - 64));
+    check(eight_gate.wait(1), "lead 32K request reached prefill");
+    for (int i = 0; i < 7; ++i) eight.push_back(job(87 + i, 32768 - 64));
+    eight_gate.allow(1);
+    check(eight_gate.wait(2), "32K requests reached their next scheduling boundary");
+    TelemetrySnapshot t;
+    flyx_device_stats d{};
+    bool ok = false;
+    sched.telemetry(&t, &d, &ok);
+    check(t.running == 8 && t.sessions.size() == 8 && t.model.full_context_sessions == 1 &&
+              std::all_of(t.sessions.begin(), t.sessions.end(), [](auto s) { return s.capacity == 33792; }) &&
+              t.ledger_used <= kRoom + kWeights + kWorkspace,
+          "eight simultaneous exact-32K requests fit with 33,792 positions each on the 12.62 GB mock budget");
+    for (auto& r : eight) r->job->cancel();
+    eight_gate.allow(2);
+  }
+  auto foreground = job(84, 2);
+  check(foreground_gate.wait(1), "foreground job holds a short sequence");
+  auto prewarm = job(85, kMillion, true);
+  auto interactive = job(86, 2);
+  foreground_gate.allow(1);
+  check(foreground_gate.wait(2) && !prewarm->job->has_started() && interactive->job->has_started(),
+        "a memory-blocked prewarm yields admission to younger real work");
+  prewarm->job->cancel();
+  foreground_gate.allow(2);
+  foreground->wait();
+  interactive->wait();
+  prewarm->wait();
+  auto first = job(68, 2);
+  check(short_gate.wait(1), "first bounded request running");
+  auto older = job(69, kMillion);
+  std::vector<std::unique_ptr<Reply>> younger;
+  for (int i = 0; i < 8; ++i) younger.push_back(job(70 + i, 2));
+  short_gate.allow(1);
+  check(short_gate.wait(2) && sched.queued() == 9 && !older->job->has_started() &&
+            sched.engine()->host_in_use() == 8 * 4096, "older long waiter preserves all idle slots and blocks younger grants");
+  short_gate.allow(2);
+  check(long_gate.wait(1) && !younger.front()->job->has_started(), "the oldest long request acquires the freed budget");
+  auto cancelled = job(80, kMillion);
+  auto timeout = job(81, kMillion);
+  cancelled->job->cancel();
+  long_gate.allow(1);
+  check(long_gate.wait(2), "first long request still owns its full completion envelope");
+  cancelled->wait();
+  check(cancelled->error == "cancelled" && !timeout->job->has_started(),
+        "a second 1M request queues and a cancellation behind the blocked head completes");
+  // Force the queue deadline while the first long request is still inside its prefill.
+  std::this_thread::sleep_for(std::chrono::milliseconds(options.queue_timeout_ms + 20));
+  older->job->cancel();
+  long_gate.allow(2);
+  first->wait();
+  older->wait();
+  timeout->wait();
+  check(timeout->error == "timed out waiting in the queue" && timeout->unavailable && older->done,
+        "full-context wait times out without blocking the active request's cancellation");
+  auto next = job(82, 2);
+  next->wait();
+  check(next->done, "new work completes after queued expiry and active cancellation");
+}
+
+void check_mixed_capacity(const char* model, EngineOptions eo) {
+  std::unique_ptr<os::DynLib> lib;
+  flyx_device_info device{};
+  std::string err;
+  if (!open_backend(eo, &lib, &cpu, &device, &err)) return check(false, err);
+  auto mock = *cpu;
+  mock.memory = [](flyx_bmodel*, flyx_memory_info* out) {
+    *out = {kWeights, kWorkspace, kRoom, kRoom + kWeights + kWorkspace, 0};
+    return 0;
+  };
+  mock.seq_size = mixed_bill;
+  mock.seq_new_in = [](flyx_bmodel* m, const flyx_seq_layout* l, flyx_seq** out) {
+    ++sequence_attempts;
+    const int rc = cpu->seq_new(m, std::min(8192, l->max_ctx), out);
+    if (!rc) ++live_sequences;
+    return rc;
+  };
+  // The model-open calibration also creates sequences through seq_new, outside this accounting.
+  mock.seq_new = [](flyx_bmodel* m, int n, flyx_seq** out) {
+    const int rc = cpu->seq_new(m, n, out);
+    if (!rc) ++live_sequences;
+    return rc;
+  };
+  mock.seq_free = [](flyx_seq* s) {
+    --live_sequences;
+    ++freed_sequences;
+    cpu->seq_free(s);
+  };
+  mock.snapshot_load = [](flyx_seq* s, const flyx_host_pieces* src, uint64_t bytes, int anchor) {
+    if (!reject_snapshot) return cpu->snapshot_load(s, src, bytes, anchor);
+    ++rejected_reads;
+    return -1;  // the backend rejects a snapshot with another copy-presence/layout hash
+  };
+  flyx_test_delegate(&mock);
+  eo.backend = "test-host-kv";
+  eo.max_ctx = kMillion;
+  eo.ctx_given = true;
+  eo.speculative = false;
+  eo.vram_reserve = 0;
+  eo.kv_ram = 48000000000ll;
+  Engine engine;
+  if (!engine.load(model, eo, &err, 0)) return check(false, err);
+  GenerateRequest rq;
+  rq.prompt.assign(320, 7);
+  rq.ignore_eos = true;
+  const auto full = engine.plan_for_capacity(request_capacity(engine, rq));
+  rq.max_new_tokens = 32768 - int(rq.prompt.size());
+  const auto small = engine.plan_for_capacity(request_capacity(engine, rq));
+  check(full.layout.max_ctx == kMillion && full.size.device_positions >= full.size.strata_from &&
+            full.size.strata_from == kSwitch && full.size.copies == 8 && engine.sessions_that_fit() == 1,
+        "unbounded solo request keeps the loaded 1M layout and the entire exact AUTO prefix");
+  check(small.layout.max_ctx == 33792 && small.size.copies == 0 && small.size.device <= kRoom / 8 &&
+            engine.ledger().used() == kWeights + kWorkspace, "side-effect-free 32K quotes share one workspace");
+  SnapshotStore store(8 << 20, 4096);
+  PrefixCache cache(&engine, 8, &store);
+  auto acquire = [&](const plan::SessionPlan& plan) {
+    PrefixCache::Choice choice;
+    return cache.acquire(plan, rq.prompt, {}, &choice, &err);
+  };
+  auto* first = acquire(full);
+  if (!first) return check(false, err);
+  rq.prefill_only = true;
+  GenerateResult result;
+  if (generate(*first, rq, {}, &result, &err)) return check(false, err);
+  const int before = freed_sequences;
+  std::vector<Session*> active;
+  for (int i = 0; i < 8; ++i) {
+    auto* s = acquire(small);
+    if (!s) return check(false, err);
+    s->set_in_use(true);
+    active.push_back(s);
+  }
+  check(live_sequences == 8 && freed_sequences == before + 1 && store.size() > 0 &&
+            engine.ledger().used() == kWeights + kWorkspace + 8 * small.size.device &&
+            engine.host_in_use() == 8 * small.size.host,
+        "idle million-token sequence checkpointed and destroyed before eight 32K grants");
+  PrefixCache::Choice waits;
+  check(!cache.acquire(full, rq.prompt, {}, &waits, &err) && waits.pressure && engine.host_in_use() == 8 * small.size.host,
+        "a waiting long request holds neither an allocation nor a partial host lease");
+  for (auto* s : active) s->set_in_use(false);
+  // Replace the earlier (large-layout) checkpoint by a short conversation's own history.
+  rq.prompt.assign(340, 8);
+  rq.max_new_tokens = 32768 - int(rq.prompt.size());
+  if (generate(*active.front(), rq, {}, &result, &err)) return check(false, err);
+  auto* long_again = acquire(full);
+  if (!long_again) return check(false, err);
+  check(cache.size() == 1 && live_sequences == 1 && freed_sequences == before + 9 &&
+            engine.host_in_use() == full.size.host && engine.host_mapped_in_use() == full.size.host_mapped &&
+            engine.ledger().used() == kWeights + kWorkspace + full.size.device,
+        "all eight idle sequences reclaimed; the long request receives the original solo bill");
+  rq.prompt.push_back(9);
+  reject_snapshot = true;
+  check(generate(*long_again, rq, {}, &result, &err) == 0 && rejected_reads > 0 &&
+            result.usage.reused_tokens == 0 && result.reuse.find("recomputed from the start") != std::string::npos,
+        "an incompatible exact-only checkpoint on a longer turn falls back to canonical cold prefill");
+  reject_snapshot = false;
+  cache.clear();
+  check(live_sequences == 0 && engine.host_in_use() == 0 && engine.ledger().used() == kWeights + kWorkspace,
+        "destroying the last resident gives back both leases");
+  // Two real requests with different bounds in one tier and a prewarm whose default reply crosses a tier.
+  // Disable snapshots so a claimed live hit cannot be a parked checkpoint restored behind the scenes.
+  {
+    eo.max_new_tokens = 4096;
+    SchedulerOptions options;
+    options.host_cache_bytes = 0;
+    Scheduler sched(model, eo, options);
+    if (!sched.ok(&err)) return check(false, err);
+    const std::string first_prompt = "A short conversation about two birds";
+    auto first = send(sched, raw(sched, "first", first_prompt, 2));
+    first->wait();
+    const int count = sequence_attempts;
+    auto follow = send(sched, raw(sched, "second", first_prompt + first->text + " and their nests", 2048));
+    follow->wait_started();
+    follow->job->cancel();
+    follow->wait();
+    check(first->done && follow->done && follow->reused >= sched.count_text_tokens(first_prompt) &&
+              follow->reuse == "continued the live state" && sequence_attempts == count,
+          "turn two continues live across linear 1K boundaries with zero new allocations: " + follow->reuse);
+
+    const std::string warm_prompt = "Prepare these facts for a question later";
+    auto warm = raw(sched, "warm", warm_prompt, 1);
+    warm.gen.prefill_only = true;
+    warm.gen.max_new_tokens = 0;
+    auto ready = send(sched, warm);
+    ready->wait();
+    const int after_warm = sequence_attempts;
+    auto real = send(sched, raw(sched, "real", warm_prompt + " about the facts", 4096));
+    real->wait_started();
+    real->job->cancel();
+    real->wait();
+    check(ready->done && real->done && real->reused == sched.count_text_tokens(warm_prompt) &&
+              real->reuse == "continued the live state" && sequence_attempts == after_warm,
+          "a default-bound prewarm keeps the live state for a 4K reply with zero new allocations: " + real->reuse);
+  }
+  eo.max_new_tokens = 0;
+  check_byte_queue(model, eo, mock);
 }
 
 void check_interrupted_prewarm(const char* model, EngineOptions eo, const SchedulerOptions& so, const std::string& mode) {
@@ -482,6 +959,18 @@ int main(int argc, char** argv) {
   }
   so.verbose = std::getenv("FLYX_TEST_VERBOSE") ? 1 : 0;  // the scheduler's request log
   const std::string mode = argc > 3 ? argv[3] : "";
+  if (mode == "mixed-capacity") {
+    check_mixed_capacity(argv[1], eo);
+    return flyx::test::finish("mixed capacity");
+  }
+  if (mode == "session-budget") {
+    check_session_budget(argv[1], eo);
+    return flyx::test::finish("scheduler session budget");
+  }
+  if (mode == "session-keys") {
+    check_session_keys(argv[1], eo, so);
+    return flyx::test::finish("scheduler session keys");
+  }
   if (mode == "raw-clients") so.max_sessions = 1;
   if (mode == "interrupted-prewarm" || mode == "reassigned-prewarm" || mode == "repeated-prewarm") {
     check_interrupted_prewarm(argv[1], eo, so, mode);
@@ -909,7 +1398,7 @@ int main(int argc, char** argv) {
     }
   }
 
-  // Default max_sessions (0) resolves to kDefaultSessions (8), capped by sessions_that_fit().
+  // Default max_sessions (0) resolves to the configured ceiling kDefaultSessions (8).
   {
     SchedulerOptions so_def;
     Scheduler sched_def(argv[1], eo, so_def);
@@ -917,11 +1406,8 @@ int main(int argc, char** argv) {
     if (!sched_def.ok(&err_def)) {
       check(false, "default-sessions scheduler load failed: " + err_def);
     } else {
-      const int expected =
-          std::max(1, std::min(SchedulerOptions::kDefaultSessions, sched_def.engine()->sessions_that_fit()));
-      check(sched_def.max_sessions() == expected &&
-                (eo.backend != "cpu_ref" || sched_def.max_sessions() == SchedulerOptions::kDefaultSessions),
-            "default max_sessions resolves to kDefaultSessions (8) capped by available memory");
+      const int expected = SchedulerOptions::kDefaultSessions;
+      check(sched_def.max_sessions() == expected, "default max_sessions exposes the configured ceiling");
       TelemetrySnapshot ts;
       flyx_device_stats ds{};
       bool dev_ok = false;
