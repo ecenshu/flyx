@@ -1,9 +1,12 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // Sequence state and row buffers, sized from the blocks and the state table.
+#include "backends/cuda/runtime/offload/expert_store.h"
 #include "backends/cuda/runtime/checked_size.h"
 #include "backends/cuda/runtime/strata_probe.h"
 #include "backends/cuda/runtime/window_ring.h"
 #include "backends/cuda/backend.h"
+#include "backends/cuda/kernels/moe_blocks_ops.h"
+#include "backends/cuda/runtime/offload/mapped_experts.h"
 #include "flyx/gemm_tables.inc"
 #include "ops/sampling/sampling.h"
 
@@ -37,10 +40,10 @@ RowNeeds row_needs(const flyx_bmodel* m) {
       ks({Z});
     } else if (const auto* hc = std::get_if<HcBlock>(&blk)) {
       n.hc_streams = std::max(n.hc_streams, hc->streams);
-      n.proj = std::max(n.proj, hc->streams * hc->hidden);
-      n.act = std::max(n.act, hc->rank);
+      n.proj = std::max({n.proj, hc->streams * hc->hidden, hc->rank + hc->streams});
+      n.act = std::max(n.act, hc->rank + hc->streams);
       ks({hc->streams * hc->hidden, hc->rank});
-      n.q8 |= hc->down.q8_inputs() || hc->up.q8_inputs() || hc->inject.q8_inputs();
+      n.q8 |= hc->down.q8_inputs() || hc->up.q8_inputs() || hc->inject.q8_inputs() || hc->down_inject.q8_inputs();
     } else if (const auto* a = std::get_if<AttnBlock>(&blk)) {
       if (a->index_state >= 0) {
         n.index_proj = std::max(n.index_proj, (1 + a->index_heads) * a->index_dim);
@@ -99,6 +102,15 @@ RowNeeds row_needs(const flyx_bmodel* m) {
       n.moe_experts = std::max(n.moe_experts, e->n_experts);
       n.moe_topk = std::max(n.moe_topk, e->top_k);
       n.moe_inter = std::max(n.moe_inter, e->inter);
+      n.moe_nvfp4 |= e->gate_up.q || e->down.q || e->up.q;
+      // Streamed cold banks launch one bounded tile at a time. Resident and directly mapped
+      // projections can group a whole pass when their GGML inputs use the prompt MMQ kernel.
+      if (m->opt.kernels.moe_mmq && !e->cold_gu) {
+        auto mmq = [](const ExpertMat& w) { return w.packed() && w.blk.q8 && moe_mmq_type(w.blk.dtype); };
+        if (mmq(e->gate_up) || mmq(e->up)) n.moe_mmq_inputs = std::max(n.moe_mmq_inputs, size_t(e->hidden));
+        if (mmq(e->down))
+          n.moe_mmq_inputs = std::max(n.moe_mmq_inputs, size_mul(size_t(e->top_k), size_t(e->inter)));
+      }
       n.max_loop_rank = std::max(n.max_loop_rank, e->loop_rank);
       ks({e->hidden, e->inter, 2 * e->hidden, e->loop_rank});
     } else if (const auto* h = std::get_if<HeadBlock>(&blk)) {
@@ -162,6 +174,43 @@ int max_drafts(const Block& drafter) {
   return std::holds_alternative<MtpBlock>(drafter) || std::holds_alternative<Eagle4Block>(drafter) ? FLYX_MAX_ROWS - 1
                                                                                                   : 0;
 }
+
+namespace {
+// The MoE stage buffer of a set of R rows: one buffer whose views alias (q8_a with q8_d and q8_s, bf16_a, a4), as big
+// as the most any expert kernel stages at once.  Every kernel that stages takes the 256-row chunks' rows, in 8 bits or
+// bf16 (stage_elems values); a prompt pass of a model with NVFP4 experts more: the bf16 rows of the whole pass for the
+// 16-row kernel (moe_nvfp4=1, or 2 where moe_w4a4 does not run), or the FP4 input planes of the whole pass
+// (moe_nvfp4=2 on sm_120a: moe_a4_bytes of gate|up's rows and of down's pairs, in turn).  Part of the prefill scratch:
+// ensure_prefill_rows allocates (and the fit sees) what this says, for any R.
+struct MoeStage {
+  size_t elems = 0, q8_elems = 0, q8_d_at = 0, q8_s_at = 0, bytes = 0;
+  bool a4 = false;
+};
+MoeStage moe_stage_size(const flyx_bmodel* m, int R, bool prefill) {
+  const RowNeeds& n = m->need;
+  const size_t H = size_t(m->hidden), I = size_t(n.moe_inter), K = size_t(n.moe_topk), chunk = size_t(std::min(R, 256));
+  auto align256 = [](size_t bytes) { return (bytes + 255) / 256 * 256; };
+  MoeStage st;
+  st.elems = std::max(chunk * H, chunk * K * I);
+  size_t a4_bytes = 0;
+  const int mode = m->opt.kernels.moe_nvfp4;
+  if (prefill && n.moe_nvfp4 && R > FLYX_MAX_ROWS && mode >= 1) {
+    if (mode == 2 && moe_w4a4_supported())
+      a4_bytes = std::max(moe_a4_bytes(R, int(H)), moe_a4_bytes(R * n.moe_topk, int(I)));
+    else
+      st.elems = std::max({st.elems, size_t(R) * H, size_t(R) * K * I});
+  }
+  // Packed prompt inputs can use the whole pass without reserving a bf16 array of that size.
+  st.q8_elems = prefill ? std::max(st.elems, size_mul(size_t(R), n.moe_mmq_inputs)) : st.elems;
+  const size_t q8_a = align256(st.q8_elems), q8_d = align256((st.q8_elems + 31) / 32 * sizeof(float));
+  const size_t q8_s = align256((st.q8_elems + 15) / 16 * sizeof(float));
+  st.q8_d_at = q8_a;
+  st.q8_s_at = q8_a + q8_d;
+  st.bytes = std::max({st.elems * sizeof(bf16), q8_a + q8_d + q8_s, a4_bytes});
+  st.a4 = a4_bytes > 0;
+  return st;
+}
+}  // namespace
 
 // Row buffers for R rows; `prefill`: the prefill set (attention partials for
 // the prefill splits, GDN prefill scratch, windowed attention softmax state),
@@ -240,29 +289,37 @@ void alloc_rows(const flyx_bmodel* m, int R, bool prefill, RowBufs* b, Alloc&& a
   if (n.moe_experts > 0) {
     b->moe_idx = static_cast<int*>(alloc(size_t(R) * n.moe_topk * sizeof(int)));
     b->moe_w = f(size_t(R) * n.moe_topk);
+    if (!prefill && b->gather_rows > 0) {
+      const int pairs = b->gather_rows * n.moe_topk;
+      b->gathered = static_cast<uint8_t*>(alloc(m->offload->mapped_experts().gather_bytes(pairs)));
+      b->gather_ids = static_cast<int*>(alloc(size_t(pairs) * sizeof(int)));
+      b->gather_slot = static_cast<int*>(alloc(size_t(pairs) * sizeof(int)));
+    }
     if (!prefill) b->moe_guess = f(size_t(n.moe_experts) + size_t(H));  // scores, then a mixed row (R == 1)
     // moe_gu is dead during moe_down (and unused when fused), so down_buf safely aliases it.
     const size_t gu_or_down = std::max(size_t(2) * size_t(n.moe_inter), size_t(H));
     b->moe_gu = f(size_t(R) * size_t(n.moe_topk) * gu_or_down);
     b->moe_act = f(size_t(R) * size_t(n.moe_topk) * size_t(n.moe_inter));
-    const int chunk = std::min(R, 256);
-    b->moe_sc.pairs = static_cast<int*>(alloc(size_t(chunk) * size_t(n.moe_topk) * sizeof(int)));
-    b->moe_sc.tasks = static_cast<MoeTask*>(alloc(size_t(chunk) * size_t(n.moe_topk) * sizeof(MoeTask)));
+    // The pairs and tasks hold all R rows' (down_buf, moe_gu, does too): a prompt pass groups whole
+    // (MoeScratch::group_rows); the kernels that stage their inputs take what moe_stage_size gives.
+    b->moe_sc.pairs = static_cast<int*>(alloc(size_t(R) * size_t(n.moe_topk) * sizeof(int)));
+    b->moe_sc.tasks = static_cast<MoeTask*>(alloc(size_t(R) * size_t(n.moe_topk) * sizeof(MoeTask)));
     b->moe_sc.n_tasks = static_cast<int*>(alloc(sizeof(int)));
     b->moe_sc.down_buf = b->moe_gu;
-    const size_t stage_elems =
-        std::max(size_t(chunk) * size_t(H), size_t(chunk) * size_t(n.moe_topk) * size_t(n.moe_inter));
-    const size_t q8_a_bytes = (stage_elems + 255) / 256 * 256;
-    const size_t q8_d_bytes = (((stage_elems + 31) / 32) * sizeof(float) + 255) / 256 * 256;
-    const size_t q8_s_bytes = (((stage_elems + 15) / 16) * sizeof(float) + 255) / 256 * 256;
-    const size_t stage_bytes = std::max(stage_elems * sizeof(bf16), q8_a_bytes + q8_d_bytes + q8_s_bytes);
-    auto* stage_base = static_cast<uint8_t*>(alloc(stage_bytes));
+    const MoeStage stage = moe_stage_size(m, R, prefill);
+    auto* stage_base = static_cast<uint8_t*>(alloc(stage.bytes));
     b->moe_sc.q8_a = reinterpret_cast<int8_t*>(stage_base);
-    b->moe_sc.q8_d = reinterpret_cast<float*>(stage_base + q8_a_bytes);
-    b->moe_sc.q8_s = reinterpret_cast<float*>(stage_base + q8_a_bytes + q8_d_bytes);
+    b->moe_sc.q8_d = reinterpret_cast<float*>(stage_base + stage.q8_d_at);
+    b->moe_sc.q8_s = reinterpret_cast<float*>(stage_base + stage.q8_s_at);
     b->moe_sc.bf16_a = reinterpret_cast<bf16*>(stage_base);
-    b->moe_sc.stage_elems = stage_elems;
-    b->moe_sc.chunk_rows = chunk;
+    b->moe_sc.stage_elems = stage.elems;
+    b->moe_sc.prompt_q8_elems = stage.q8_elems;
+    b->moe_sc.chunk_rows = std::min(R, 256);
+    b->moe_sc.group_rows = R;
+    if (stage.a4) {
+      b->moe_sc.a4 = stage_base;
+      b->moe_sc.a4_bytes = stage.bytes;
+    }
     b->moe_sc.max_experts = n.moe_experts;
     b->moe_sc.max_top_k = n.moe_topk;
   }
@@ -356,7 +413,7 @@ void alloc_rows(const flyx_bmodel* m, int R, bool prefill, RowBufs* b, Alloc&& a
 
 template <class Alloc>
 void alloc_cert_scratch(const flyx_bmodel* m, CertScratch* c, Alloc&& alloc) {
-  if (!m->opt.kernels.head_cert || m->opt.kernels.head_fp8) return;
+  if (!m->has_certified_head) return;
   c->norms = static_cast<float*>(alloc(2 * FLYX_MAX_ROWS * sizeof(float)));
   c->key = static_cast<int*>(alloc(FLYX_MAX_ROWS * sizeof(int)));
   c->cols = static_cast<int*>(alloc(size_t(m->vocab) * sizeof(int)));
@@ -406,6 +463,26 @@ void reserve_prefill_inputs(flyx_bmodel* m, size_t embed_rows, size_t position_r
   }
 }
 
+namespace {
+// The bytes alloc_rows lays out for passes of `rows` rows, each buffer 256-byte aligned.
+size_t prefill_layout_bytes(const flyx_bmodel* m, int rows) {
+  auto align256 = [](size_t bytes) { return (bytes + 255) / 256 * 256; };
+  size_t total = 0;
+  RowBufs probe{};
+  alloc_rows(m, rows, true, &probe, [&](size_t bytes) {
+    const size_t off = total;
+    total += align256(bytes);
+    return reinterpret_cast<void*>(uintptr_t(256) + off);
+  });
+  return total;
+}
+}  // namespace
+
+size_t prefill_rows_bytes(const flyx_bmodel* m, int rows) {
+  const size_t gran = vmm_granularity();
+  return (prefill_layout_bytes(m, rows) + gran - 1) / gran * gran;
+}
+
 // The prefill buffers all sessions share, for passes of up to `rows` rows: a
 // wider plan replaces them; sessions only borrow them during a pass.  Allocated
 // from one VMM slab when the driver supports VMM so tiered strata pools can
@@ -424,13 +501,7 @@ int ensure_prefill_rows(flyx_bmodel* m, int rows) {
     m->prefill_allocs.clear();
     m->prefill_bytes = 0;
     auto align256 = [](size_t bytes) { return (bytes + 255) / 256 * 256; };
-    size_t total = 0;
-    RowBufs probe{};
-    alloc_rows(m, rows, true, &probe, [&](size_t bytes) {
-      const size_t off = total;
-      total += align256(bytes);
-      return reinterpret_cast<void*>(uintptr_t(256) + off);
-    });
+    const size_t total = prefill_layout_bytes(m, rows);
     // Never in host memory (device_room, device_malloc): a pass reads them a layer at a time.  Where the copies of the
     // head kept for speed left no room, lowering fails and the engine has the backend give those back (trim).  In
     // pieces of the granularity (prefill_vmm_alloc, the whole last one) the floor of pieces; without them,
@@ -476,8 +547,7 @@ int ensure_prefill_rows(flyx_bmodel* m, int rows) {
     m->prefill_bytes = 0;
     m->prefill_bufs = {};
     m->prefill_rows = 0;
-    const bool oom = dynamic_cast<const OutOfDeviceMemory*>(&e) != nullptr;
-    return (oom ? fail_oom : fail)(std::string("prefill buffers: ") + e.what());
+    return fail_exception(e, "prefill buffers: ");
   }
   m->prefill_rows = rows;
   return 0;
@@ -601,19 +671,26 @@ bool take_method(const flyx_bmodel* m, const flyx_seq_layout* layout, flyx_seq* 
   return true;
 }
 
-uint64_t query_pinned_budget(const flyx_bmodel* m) {
-  if (m->opt.pageable_kv == PageableKvMode::off) return UINT64_MAX;
-  if (m->opt.pageable_kv == PageableKvMode::on) return 0;
-  if (m->opt.pinned_host_mb >= 0) return uint64_t(m->opt.pinned_host_mb) << 20;
+uint64_t query_pinned_budget(const BackendOptions& options) {
+  if (options.pinned_host_mb >= 0) return uint64_t(options.pinned_host_mb) << 20;
   return host_pinned_budget();
 }
+
+namespace {
+// The pinned host memory a session's K/V may take: none, unlimited or the pinned budget, by pageable_kv.
+uint64_t kv_pinned_budget(const BackendOptions& options) {
+  if (options.pageable_kv == PageableKvMode::off) return UINT64_MAX;
+  if (options.pageable_kv == PageableKvMode::on) return 0;
+  return query_pinned_budget(options);
+}
+}  // namespace
 
 bool resolve_placement(flyx_bmodel* m, const flyx_seq_layout& l, ResolvedPlacement* out, std::string* why) {
   *out = ResolvedPlacement{};
   flyx_seq s;
   if (!take_method(m, &l, &s)) return *why = "a K/V layout this backend does not read", false;
   s.dry = true;
-  s.pinned_budget = query_pinned_budget(m);
+  s.pinned_budget = kv_pinned_budget(m->opt);  // the budget seq_size and new_seq size a session with
   s.device_positions = std::max(0, l.device_positions);
   s.copy_host = std::max(0, l.copy_host);
   try {
@@ -738,8 +815,9 @@ strata_profile::Key strata_key(const flyx_bmodel* m, const flyx_seq_layout& l, c
 // evidence on the model for advise_switch, and says what FLYX_STRATA_ADVISE now reports for `layout` and why.  Every
 // call first forgets what an earlier one kept; `req` NULL only forgets.  Nothing measured where the switch is set or
 // the probe would not be faithful: a backend option's strata_from, no copy for the model, strata_profile=off, a round
-// not timed at load (the rest of a round is priced from it), K/V in pageable memory (its refinements gather on the
-// host, which the probe does not run), a switch at its floor or no depth worth measuring.
+// not timed at load (the rest of a round is priced from it; the probe's kernels are still launched once there, their
+// modules loaded with the model), K/V in pageable memory (its refinements gather on the host, which the probe does not
+// run), a switch at its floor or no depth worth measuring.
 int prepare_strata_advice(flyx_bmodel* m, const flyx_seq_layout* layout, const flyx_strata_request* req,
                           flyx_strata_report* out) {
   if (!m || !layout || !out) return fail("prepare_strata_advice: a null argument");
@@ -770,21 +848,61 @@ int prepare_strata_advice(flyx_bmodel* m, const flyx_seq_layout* layout, const f
   if (!req) return finish(FLYX_STRATA_DEFAULT, "measurements forgotten");
   try {
     if (layout->method != FLYX_KV_AUTO) return finish(FLYX_STRATA_DEFAULT, "not --kv-method auto");
-    if (m->opt.kernels.strata_from >= 0) return finish(FLYX_STRATA_PINNED, "backend option strata_from");
     if (!strata_takes(m, layout->method_arg ? layout->method_arg : 2))
       return finish(FLYX_STRATA_DEFAULT, "the backend keeps no copy for this model");
+    const int n = std::clamp<int>(req->n_widths, 0, FLYX_STRATA_WIDTHS);
+    // Rounds past the switch read the copy whether a probe measured it or not: where none ran (the switch nothing
+    // prices, at its floor, with no depth worth measuring, or from the profile cache), the probe's kernels' modules
+    // load here all the same (load_graph_kernels: captured, nothing run) and not in a request's first rounds (CUDA
+    // loads a module at its first use: NVFP4 Inkling-2 at 1M on a cold file cache, 128 tokens in 3.6 s against 1.4 s
+    // once loaded; Q2_K_XL with its K/V in host memory and the switch at its floor 360, a first request's 128 tokens in
+    // 2.46 s against 0.95 s).
+    const auto load_copy_kernels = [&] {
+      constexpr int kWarmAt = 1024;  // a short depth: no position from host memory
+      std::vector<strata_profile::Width> rows{{1, 0.0}};
+      for (int i = 0; i < n; ++i) {
+        const int r = req->rows[i];
+        if (r > 1 && r <= std::min(FLYX_MAX_ROWS, m->round_rows) &&
+            std::none_of(rows.begin(), rows.end(), [r](const strata_profile::Width& w) { return w.rows == r; }))
+          rows.push_back({r, 0.0});
+      }
+      const int at = std::min(kWarmAt, layout->max_ctx - FLYX_MAX_ROWS);
+      const double spent = std::isfinite(req->spent_ms) ? std::max(0.0, req->spent_ms) : strata_profile::kBudgetMs;
+      const double left = strata_profile::kBudgetMs - spent - took();
+      ResolvedPlacement placed;
+      std::string ignored;
+      if (at > 0 && left > 0 && resolve_placement(m, *layout, &placed, &ignored) && !placed.caches.empty() &&
+          !placed.pageable()) {
+        StrataProbe plan;
+        plan.widths = rows;
+        plan.depths = {at};
+        plan.round_at = at;
+        plan.budget_ms = plan.target_ms = left;
+        plan.warm_only = true;
+        strata_profile::Evidence unused;
+        probe_strata(m, *layout, placed, plan, &unused, &warm_ms, &ignored);
+      }
+    };
+    const auto unpriced = [&](const char* why, int source = FLYX_STRATA_DEFAULT) {
+      load_copy_kernels();
+      return finish(source, why);
+    };
+    // A switch a backend option sets is measured against nothing, but rounds past it read the copy all the same: its
+    // kernels launched once here too (a pinned switch's first request otherwise loaded their modules in its rounds:
+    // Inkling-2-Mini NVFP4 at 256K, a 2.9K request 22% slower on the load that pinned it).
+    if (m->opt.kernels.strata_from >= 0)
+      return m->opt.kernels.strata_from < layout->max_ctx ? unpriced("backend option strata_from", FLYX_STRATA_PINNED)
+                                                           : finish(FLYX_STRATA_PINNED, "backend option strata_from");
     if (m->opt.strata_profile == strata_profile::Mode::off) return finish(FLYX_STRATA_DEFAULT, "strata_profile=off");
     // Every round the advice guards was timed at load: a width without its own time would price the switch from none.
     std::vector<strata_profile::Width> widths;
-    const int n = std::clamp<int>(req->n_widths, 0, FLYX_STRATA_WIDTHS);
     for (int i = 0; i < n; ++i) {
       if (req->rows[i] < 1 || req->rows[i] > std::min(FLYX_MAX_ROWS, m->round_rows) ||
           (i == 0) != (req->rows[i] == 1) || !(req->round_ms[i] > 0) || !std::isfinite(req->round_ms[i]))
-        return finish(FLYX_STRATA_DEFAULT, "a round not timed at load (or of rows the rounds do not take)");
+        return unpriced("a round not timed at load (or of rows the rounds do not take)");
       widths.push_back({req->rows[i], req->round_ms[i]});
     }
-    if (widths.empty() || req->round_at <= 0)
-      return finish(FLYX_STRATA_DEFAULT, "no round timed at load to price the switch against");
+    if (widths.empty() || req->round_at <= 0) return unpriced("no round timed at load to price the switch against");
     ResolvedPlacement placed;
     std::string why;
     if (!resolve_placement(m, *layout, &placed, &why)) return finish(FLYX_STRATA_DEFAULT, "the placement: " + why);
@@ -796,9 +914,11 @@ int prepare_strata_advice(flyx_bmodel* m, const flyx_seq_layout* layout, const f
     int rows = 1;
     for (const auto& w : widths) rows = std::max(rows, w.rows);
     const std::vector<int> depths = strata_profile::schedule(at, fallback, rows, req->round_at);
-    if (depths.size() < 2)
+    if (depths.size() < 2) {
+      if (fallback < layout->max_ctx) load_copy_kernels();
       return finish(FLYX_STRATA_DEFAULT, fallback <= kAutoExactFloor ? "the switch at its floor: nothing to measure"
                                                                       : "no depth worth measuring before the switch");
+    }
     const strata_profile::Key key = strata_key(m, *layout, *req, widths, placed, depths);
     const std::string dir = req->cache_dir ? req->cache_dir : "";
     // The load's probe time: what the engine says its earlier calls took (reserve-floor retries and reopens of the
@@ -817,6 +937,7 @@ int prepare_strata_advice(flyx_bmodel* m, const flyx_seq_layout* layout, const f
     const strata_profile::Prepared prepared =
         strata_profile::prepare(m->opt.strata_profile, dir, key, widths, depths, left, probe);
     warm_ms = prepared.warm_ms;
+    if (!(warm_ms > 0)) load_copy_kernels();  // the profile cache's evidence, or none: no probe launched them
     if (!prepared.evidence) return finish(FLYX_STRATA_DEFAULT, prepared.why);
     m->strata_evidence = prepared.evidence;
     m->strata_evidence_geometry = placed.geometry();
@@ -833,10 +954,11 @@ int prepare_strata_advice(flyx_bmodel* m, const flyx_seq_layout* layout, const f
 }
 
 namespace {
-
 int new_seq(flyx_bmodel* m, const flyx_seq_layout* layout, bool capture_only, flyx_seq** out) {
+  if (out) *out = nullptr;
+  if (device_lost()) return fail_device_lost();
   // Sample the WDDM pinned budget once so dry-run sizing and real allocation choose the identical hybrid split.
-  const uint64_t pinned_budget = query_pinned_budget(m);
+  const uint64_t pinned_budget = kv_pinned_budget(m->opt);
   // Dry-run first to measure the exact arena sizes so the real build performs one device and one host allocation
   // instead of hundreds of per-layer cudaMalloc/cudaHostAlloc calls.
   flyx_seq probe;
@@ -847,10 +969,8 @@ int new_seq(flyx_bmodel* m, const flyx_seq_layout* layout, bool capture_only, fl
   probe.copy_host = std::max(0, layout->copy_host);
   try {
     build_seq(m, layout->max_ctx, &probe);
-  } catch (const OutOfDeviceMemory& e) {
-    return fail_oom(std::string("seq_new: ") + e.what());
   } catch (const std::exception& e) {
-    return fail(std::string("seq_new: ") + e.what());
+    return fail_exception(e, "seq_new: ");
   }
 
   auto s = std::make_unique<flyx_seq>();
@@ -859,14 +979,25 @@ int new_seq(flyx_bmodel* m, const flyx_seq_layout* layout, bool capture_only, fl
   s->pinned_budget = pinned_budget;
   s->device_positions = std::max(0, layout->device_positions);
   s->copy_host = std::max(0, layout->copy_host);
+  s->own.gather_rows = probe.own.gather_rows;
   s->arena_dev_bytes = probe.arena_dev_bytes;
   s->arena_host_bytes = probe.arena_host_bytes;
   try {
     build_seq(m, layout->max_ctx, s.get());
-  } catch (const OutOfDeviceMemory& e) {
-    return fail_oom(std::string("seq_new: ") + e.what());
+    if (m->offload && !capture_only) {
+      m->offload->on_session_open(m, s->st);
+      try {
+        if (auto* pool = m->offload->hybrid(); pool && s->own.hybrid_box) pool->add(s->own.hybrid_box);
+      } catch (...) {
+        // The open counted the session (the placement's "sole session" rule reads the count): a session that fails
+        // here is freed without seq_free's close, so its count goes back now.
+        m->offload->on_session_close(m, s.get());
+        throw;
+      }
+    }
   } catch (const std::exception& e) {
-    return fail(std::string("seq_new: ") + e.what());
+    s.reset();
+    return fail_exception(e, "seq_new: ");
   }
   *out = s.release();
   return 0;
@@ -892,17 +1023,15 @@ int seq_size(flyx_bmodel* m, const flyx_seq_layout* layout, flyx_seq_size* out) 
   flyx_seq s;
   if (!take_method(m, layout, &s)) return fail("a K/V layout this backend does not read");
   s.dry = true;
-  s.pinned_budget = query_pinned_budget(m);
+  s.pinned_budget = kv_pinned_budget(m->opt);
   s.device_positions = std::max(0, layout->device_positions);
   s.copy_host = std::max(0, layout->copy_host);
   size_t room = 0;  // for its round graphs: the device memory the driver takes for them
   try {
     build_seq(m, layout->max_ctx, &s);
     room = graph_room(s, true);  // plans no session captured yet sized first (graphs.cpp)
-  } catch (const OutOfDeviceMemory& e) {
-    return fail_oom(e.what());
   } catch (const std::exception& e) {
-    return fail(e.what());
+    return fail_exception(e);
   }
   *out = {};
   // Include the VMM granularity rounding of the device arena so --vram-reserve 0 does not undercount the last piece.
@@ -928,6 +1057,7 @@ int seq_bytes(flyx_bmodel* m, int32_t max_ctx, uint64_t* out) {
 
 int memory(flyx_bmodel* m, flyx_memory_info* out) {
   *out = {};
+  if (device_lost()) return fail_device_lost();  // an engine asks after a failure (FLYX_ERR_DEVICE)
   out->weights = m->bytes;
   out->workspace = m->prefill_bytes + m->prefill_embeds_cap * sizeof(float) +
                    m->prefill_embed_rows_cap * sizeof(int32_t) +
@@ -939,6 +1069,8 @@ int memory(flyx_bmodel* m, flyx_memory_info* out) {
   out->process = gpu_process_memory();
   out->reserve_floor = device_reserve_floor();
   out->speed = head_speed_bytes(m);
+  out->trimmable = out->speed + draft_speed_bytes(m);
+  out->granularity = vmm_piece_bytes();
   return 0;
 }
 
@@ -1220,13 +1352,21 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
     if (const auto* p = std::get_if<PleBlock>(&blk); p && p->store) {
       if (s->ple_stages.empty()) s->ple_stages.resize(m->states.sconv.size());
       auto& slot = s->ple_stages.at(p->state);
-      const size_t count = size_t(kPleStage) * p->heads();
-      slot.ids = s->host_alloc<int>(count);
-      slot.host = s->host_alloc<uint8_t>(count * p->stride);
-      slot.device = s->alloc<uint8_t>(count * p->stride);
-      for (int n = 1; n <= kPleStage; ++n)
-        slot.calls[n] = {p->store.get(), slot.ids, slot.host, size_t(n) * p->heads(), &s->ple_failed};
+      const size_t count = size_t(flyx::cuda::kPleStage) * p->heads();
+      for (int bi = 0; bi < flyx_seq::kPleBufs; ++bi) {
+        auto& buf = slot.bufs[bi];
+        buf.ids = s->host_alloc<int>(count);
+        buf.host = s->host_alloc<uint8_t>(count * p->stride);
+        buf.device = s->alloc<uint8_t>(count * p->stride);
+        if (!s->dry) {
+          CK(cudaEventCreateWithFlags(&buf.ready_ev, cudaEventDisableTiming));
+          CK(cudaEventCreateWithFlags(&buf.free_ev, cudaEventDisableTiming));
+        }
+        for (int n = 1; n <= flyx::cuda::kPleStage; ++n)
+          buf.ops[n] = {p->store.get(), buf.ids, buf.host, size_t(n) * p->heads(), &buf.pending, &s->ple_failed};
+      }
     }
+  if (!s->ple_stages.empty() && !s->dry) create_side(&s->ple_side);
   for (int width : m->states.index_width) s->index_keys.push_back(s->alloc<float>(size_t(s->cap) * width));
   if (m->need.index_group) {
     s->index_scores = s->alloc<float>(size_t(kIndexTile) * (s->cap / m->need.index_group + 1));
@@ -1721,18 +1861,22 @@ void build_seq(flyx_bmodel* m, int32_t max_ctx, flyx_seq* s) {
   s->profile = m->opt.profile;
   s->graphs = m->opt.graphs;
   if (!s->dry) {
-    CK(cudaStreamCreateWithFlags(&s->st, cudaStreamNonBlocking));
+    CK(create_stream_flags(&s->st, cudaStreamNonBlocking));
     create_side(&s->side);
     if (m->need.max_bank) prepare_sublayer_clusters(m->opt.kernels.sc_cluster);
     if (m->need.moe_experts && sm90_or_newer()) {
       create_side(&s->expert_side);
-      CK(cudaEventCreateWithFlags(&s->expert_read, cudaEventDisableTiming));
+      CK(create_event_flags(&s->expert_read, cudaEventDisableTiming));
     }
-    if (dv) CK(cudaStreamCreateWithFlags(&s->dv.body, cudaStreamNonBlocking));
+    if (m->offload && m->offload->maps_experts()) {
+      create_side(&s->gather_side);
+      CK(create_event_flags(&s->gather_gate, cudaEventDisableTiming));
+    }
+    if (dv) CK(create_stream_flags(&s->dv.body, cudaStreamNonBlocking));
     s->dv.skip_noop = m->opt.dv_conditional;
-    for (auto& e : s->ev) CK(cudaEventCreateWithFlags(&e, cudaEventDisableTiming));
-    CK(cudaEventCreateWithFlags(&s->idle_ev, cudaEventDisableTiming));
-    CK(cudaEventCreateWithFlags(&s->ready_ev, cudaEventDisableTiming));
+    for (auto& e : s->ev) CK(create_event_flags(&e, cudaEventDisableTiming));
+    CK(create_event_flags(&s->idle_ev, cudaEventDisableTiming));
+    CK(create_event_flags(&s->ready_ev, cudaEventDisableTiming));
     if (s->arena_dev_bytes > 0) {
       // In pieces where the driver maps memory (Windows places them as allocations that small: kPiecesFloor); a
       // sequence only captured, never run, over one piece; else one allocation.
@@ -1748,6 +1892,7 @@ void build_seq(flyx_bmodel* m, int32_t max_ctx, flyx_seq* s) {
       s->dev_arena_cap = s->arena_dev_bytes;
     }
     if (s->arena_host_bytes > 0) {
+      s->host_allocs.reserve(s->host_allocs.size() + 1);
       void* p = nullptr;
       CK(cudaHostAlloc(&p, s->arena_host_bytes, cudaHostAllocMapped));
       std::memset(p, 0, s->arena_host_bytes);
@@ -1766,6 +1911,7 @@ void build_seq(flyx_bmodel* m, int32_t max_ctx, flyx_seq* s) {
   if (!s->dry) CK(cudaHostGetDevicePointer(reinterpret_cast<void**>(&s->ring_host_dev), s->ring_host, 0));
   s->tok_host = s->pinned_alloc<int>(size_t(prefill_rows));
   s->P = s->alloc<DevParams>(1);
+  if (m->offload && m->offload->experts()) s->route_error = s->alloc<int>(1);
   s->G = s->alloc<DevGen>(1);
   s->mask_words = (m->vocab + 31) / 32;
   s->mask = s->alloc<uint32_t>(size_t(s->mask_words));
@@ -1779,9 +1925,34 @@ void build_seq(flyx_bmodel* m, int32_t max_ctx, flyx_seq* s) {
   s->ld_proj = n.proj;
   s->ld_act = n.act;
   auto seq_bytes_alloc = [&](size_t bytes) { return static_cast<void*>(s->alloc<unsigned char>(bytes)); };
+  if (s->own.gather_rows < 0)
+    s->own.gather_rows = m->offload && m->offload->maps_experts() && m->opt.expert_gather
+                             ? m->offload->mapped_experts().planned_rows()
+                             : 0;
   alloc_rows(m, R, false, &s->own, seq_bytes_alloc);
+  if (m->offload && m->offload->hybrid() && m->need.moe_topk > 0) {
+    // The hybrid cold experts' mailbox (mapped host memory, counted with the session's host bytes) and records.
+    auto& experts = m->offload->mapped_experts();
+    HybridMailbox layout{};
+    const size_t bytes = hybrid_mailbox_layout(experts.hybrid_K(), experts.hybrid_N(), &layout);
+    auto* box = reinterpret_cast<HybridMailbox*>(s->host_alloc<uint8_t>(bytes));
+    s->own.hybrid_visit = s->alloc<HybridVisit>(1);
+    const int pairs = FLYX_MAX_ROWS * m->need.moe_topk;
+    s->own.hybrid_ids = s->alloc<int>(size_t(pairs));
+    s->own.hybrid_copy = s->alloc<int>(size_t(pairs));
+    if (!s->dry) {
+      void* device = nullptr;
+      CK(cudaHostGetDevicePointer(&device, box, 0));
+      if (device != box) throw std::runtime_error("hybrid cold experts: mapped host memory at another device address");
+      box->x_at = layout.x_at, box->dx_at = layout.dx_at, box->out_at = layout.out_at, box->ld_out = layout.ld_out;
+      box->rows = layout.rows, box->K_max = layout.K_max, box->N_max = layout.N_max;
+      box->doorbell = box->ticket = 0;
+      CK(cudaMemset(s->own.hybrid_visit, 0, sizeof(HybridVisit)));
+      s->own.hybrid_box = box;
+    }
+  }
   s->drafts = s->alloc<int>(size_t(m->wide_rows));
-  if (m->wide_rows > FLYX_MAX_ROWS) s->P_shift = s->alloc<DevParams>(1);
+  if (m->wide_rows > FLYX_MAX_ROWS || m->need.index_group) s->P_shift = s->alloc<DevParams>(1);
   const int head_rows = std::max({FLYX_MAX_ROWS, d ? d->block : 1, ds ? ds->block : 1});
   const int logit_cols = std::max(V, (d || ds || m->mtp_block >= 0 || m->eagle4_block >= 0) ? kDraftPickFloats : 0);
   const int chunks = (V + 4095) / 4096;
@@ -1906,7 +2077,8 @@ void build_seq(flyx_bmodel* m, int32_t max_ctx, flyx_seq* s) {
 
 void seq_free(flyx_seq* s) {
   // -v: what its rounds ran from (a run's rounds without a graph: the sum of these lines).
-  if (s && s->m && s->m->verbose && s->m->opt.graphs && (s->graph_stats.from_graph || s->graph_stats.without_graph))
+  if (s && s->m && s->m->verbose && s->m->allows_graphs() &&
+      (s->graph_stats.from_graph || s->graph_stats.without_graph))
     std::fprintf(stderr, "flyx-cuda: a session's rounds: %llu from a graph, %llu without; %llu graphs made, %.2f MiB "
                          "held of its room's %.2f\n", (unsigned long long)s->graph_stats.from_graph,
                  (unsigned long long)s->graph_stats.without_graph, (unsigned long long)s->graph_stats.captured,
@@ -1935,6 +2107,8 @@ void seq_free(flyx_seq* s) {
       it = uses ? B.hits.erase(it) : std::next(it);
     }
   }
+  auto* m = s && !s->capture_only ? s->m : nullptr;
+  if (m && m->offload) m->offload->on_session_close(m, s);
   delete s;
 }
 
@@ -1969,9 +2143,9 @@ void alloc_batch(flyx_bmodel* m) {
     B->dflash.unary = af(size_t(FLYX_MAX_ROWS) * d->sel_topk);
     B->dflash.hid = af(size_t(FLYX_MAX_ROWS) * d->sel_rank);
   }
-  CK(cudaStreamCreateWithFlags(&B->st, cudaStreamNonBlocking));
+  CK(create_stream_flags(&B->st, cudaStreamNonBlocking));
   create_side(&B->side);
-  CK(cudaEventCreateWithFlags(&B->done, cudaEventDisableTiming));
+  CK(create_event_flags(&B->done, cudaEventDisableTiming));
   m->batch = std::move(B);
 }
 

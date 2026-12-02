@@ -10,8 +10,6 @@
 
 namespace flyx::plan {
 
-uint64_t host_keep(uint64_t total_ram) { return std::max<uint64_t>(2ull << 30, total_ram / 16); }
-
 uint64_t device_reserve(uint64_t total_vram, bool gpu_paged) {
   // Windows pages a process's GPU memory out rather than refuse it, and does so before the GPU is full, the earlier
   // the larger the allocation (backends/cuda/runtime/device_stats.cpp): a 27B session filling the budget on a 16 GB
@@ -48,17 +46,55 @@ GpuHeld held_of(const flyx_memory_info& mi) {
   return h;
 }
 
-// The host memory K/V may take: as asked, or what the machine can spare (its available memory less host_keep() or
-// tiers.ram_reserve, and less what the process takes besides).
+// The host memory K/V may take: as asked, or what the machine and its cgroup can pin (less host_keep() or
+// tiers.ram_reserve, tiers.reserved, and measured proportional pinning overhead).  When tiers.pageable_host is true
+// (CPU backend or --kv-ram 0 checkpoints), also cap by pageable availability so idle cuMemCreate(HOST) driver-pool
+// headroom is never granted to allocations that cannot reuse it.
+uint64_t host_budget(const KvTiers& tiers, const os::HostMemory& mem) {
+  if (tiers.ram >= 0) return uint64_t(tiers.ram);
+  const uint64_t pinned =
+      host_room_for(mem, tiers.reserved, tiers.ram_reserve, tiers.host_keep_profile, /*for_pinned=*/true);
+  if (!tiers.pageable_host) return pinned;
+  const uint64_t pageable =
+      host_room_for(mem, tiers.reserved, tiers.ram_reserve, tiers.host_keep_profile, /*for_pinned=*/false);
+  return std::min(pinned, pageable);
+}
+
 uint64_t host_budget(const KvTiers& tiers) {
   if (tiers.ram >= 0) return uint64_t(tiers.ram);
-  const os::SystemMemory m = os::system_memory();
-  const uint64_t base_keep = tiers.ram_reserve >= 0 ? uint64_t(tiers.ram_reserve) : host_keep(m.total);
-  const uint64_t spare = m.available - std::min(m.available, base_keep);
-  return spare - std::min(spare, tiers.reserved);
+  return host_budget(tiers, os::host_memory());
+}
+
+uint64_t host_pageable_budget(const KvTiers& tiers, const os::HostMemory& mem) {
+  if (tiers.ram >= 0) return uint64_t(tiers.ram);
+  const uint64_t pinned =
+      host_room_for(mem, tiers.reserved, tiers.ram_reserve, tiers.host_keep_profile, /*for_pinned=*/true);
+  const uint64_t pageable =
+      host_room_for(mem, tiers.reserved, tiers.ram_reserve, tiers.host_keep_profile, /*for_pinned=*/false);
+  return std::min(pinned, pageable);
+}
+
+uint64_t host_pageable_budget(const KvTiers& tiers) {
+  if (tiers.ram >= 0) return uint64_t(tiers.ram);
+  return host_pageable_budget(tiers, os::host_memory());
 }
 
 namespace {
+
+// Host bytes of a sequence not allocated via cuMemCreate(HOST) (cudaHostAlloc checkpoints/copies, pageable K/V).
+uint64_t unmapped_host(const flyx_seq_size& s) {
+  return s.host > s.host_mapped ? s.host - s.host_mapped : 0;
+}
+
+bool session_fits_host(const flyx_seq_size& s, uint64_t total_budget, uint64_t pageable_budget) {
+  return s.host <= total_budget && unmapped_host(s) <= pageable_budget;
+}
+
+uint64_t host_shortfall(const flyx_seq_size& s, uint64_t total_budget, uint64_t pageable_budget) {
+  const uint64_t total_short = s.host > total_budget ? s.host - total_budget : 0;
+  const uint64_t pg_short = unmapped_host(s) > pageable_budget ? unmapped_host(s) - pageable_budget : 0;
+  return std::max(total_short, pg_short);
+}
 
 // The layout of a session's K/V at `ctx` with as many positions on the GPU as `available` bytes hold (in steps of
 // 1024), at most tiers.gpu; false when not even its fixed state fits (*why: the backend's error, if it gave one).  When
@@ -274,13 +310,18 @@ struct TierPlacer {
     if (by) *by = CtxLimit::kNone;
     bool placed = tiered(api, bm, ctx, tiers, room, l, s, &e);
     out->auto_exact = false;
-    if (tiers.allow_auto_exact && exact_ok && (!placed || s->host > out->host_budget) && tiers.method == FLYX_KV_AUTO) {
+    const auto fits_host = [&](const flyx_seq_size& sz) {
+      return session_fits_host(sz, out->host_budget, out->host_pageable_budget);
+    };
+    if (tiers.allow_auto_exact && exact_ok && (!placed || !fits_host(*s)) && tiers.method == FLYX_KV_AUTO) {
+      const bool pg_limited = placed && s->host <= out->host_budget;
       out->copy_note = !placed ? "it does not fit on the GPU"
-                               : "it would take " + gb(s->host) + " of host memory, " + gb(out->host_budget) +
-                                     " can be spared";
+                               : "it would take " + gb(pg_limited ? unmapped_host(*s) : s->host) +
+                                     " of host memory, " +
+                                     gb(pg_limited ? out->host_pageable_budget : out->host_budget) + " can be spared";
       flyx_seq_layout le{};
       flyx_seq_size se{};
-      if (tiered(api, bm, ctx, exact_of(tiers), room, &le, &se, &e) && (!placed || se.host <= out->host_budget))
+      if (tiered(api, bm, ctx, exact_of(tiers), room, &le, &se, &e) && (!placed || fits_host(se)))
         *l = le, *s = se, placed = true, out->auto_exact = true;
     }
     if (!placed) {
@@ -290,9 +331,10 @@ struct TierPlacer {
       if (by) *by = CtxLimit::kGpu;
       return false;
     }
-    if (s->host > out->host_budget) {
-      *note = "it would take " + gb(s->host) + " of host memory, " + gb(out->host_budget) +
-              " can be spared (--kv-ram GB gives more)";
+    if (!fits_host(*s)) {
+      const bool pg_limited = s->host <= out->host_budget;
+      *note = "it would take " + gb(pg_limited ? unmapped_host(*s) : s->host) + " of host memory, " +
+              gb(pg_limited ? out->host_pageable_budget : out->host_budget) + " can be spared (--kv-ram GB gives more)";
       if (by) *by = CtxLimit::kHost;
       return false;
     }
@@ -314,45 +356,85 @@ struct TierPlacer {
     return by;
   }
 
-  // Extra bytes on one side that would place wanted_ctx under --ctx max, or zero if no candidate does.
-  uint64_t need_more_for(int wanted_ctx, CtxLimit by, bool exact_ok) const {
+  // Extra bytes on one side that would place wanted_ctx under --ctx max, or zero if no candidate does.  On the GPU's
+  // side, where host memory cannot hold wanted_ctx's part past the GPU (every exact position there, the copies as the
+  // tiers keep them), the GPU's shortfall for the longest context it can hold instead, a multiple of 1,024 tokens
+  // longer than `above` (*host_cap; with a smaller split's room more positions stay on the GPU, so the load can place
+  // more than it): a split the GPU cut short to 1,024 tokens otherwise stayed there whenever host memory could not
+  // hold the model's whole context.
+  uint64_t need_more_for(int wanted_ctx, CtxLimit by, bool exact_ok, int above = 0, int* host_cap = nullptr) const {
+    if (host_cap) *host_cap = 0;
     if (by == CtxLimit::kNone || wanted_ctx <= 0) return 0;
     if (by == CtxLimit::kGpu && room == UINT64_MAX) return 0;
-    auto shortfall = [&](const KvTiers& t) -> uint64_t {
+    const auto fits_host = [&](const flyx_seq_size& sz) {
+      return session_fits_host(sz, out->host_budget, out->host_pageable_budget);
+    };
+    // The GPU's side's candidate layout of `ctx`: every exact position in host memory, the copies as the tiers keep
+    // them; false where the backend sizes none.
+    auto gpu_side = [&](const KvTiers& t, int ctx, flyx_seq_layout* l, flyx_seq_size* s) {
+      int copy_host = t.method == FLYX_KV_READ_ALL ? 0 : INT32_MAX;
+      if (copy_host && t.copy_gpu >= 0) {
+        flyx_seq_size all{};
+        const flyx_seq_layout la{ctx, 0, t.method, t.method_arg, INT32_MAX, t.strata_from};
+        if (api->seq_size(bm, &la, &all) != 0) return false;
+        copy_host = std::max(0, all.copies - t.copy_gpu);
+      }
+      *l = {ctx, 0, t.method, t.method_arg, copy_host, t.strata_from};
+      return api->seq_size(bm, l, s) == 0;
+    };
+    // The context the GPU's side aims at: wanted_ctx where host memory holds its candidate, else the longest it holds.
+    auto aim = [&](const KvTiers& t) {
+      flyx_seq_layout l{};
+      flyx_seq_size s{};
+      if (by != CtxLimit::kGpu || !gpu_side(t, wanted_ctx, &l, &s) || fits_host(s)) return wanted_ctx;
+      int lo = 0, hi = (wanted_ctx - 1) / 1024;  // in units of 1,024 tokens: lo holds (0: none yet), hi + 1 does not
+      while (lo < hi) {
+        const int mid = (lo + hi + 1) / 2;
+        if (gpu_side(t, mid * 1024, &l, &s) && fits_host(s)) lo = mid;
+        else hi = mid - 1;
+      }
+      return lo * 1024 > above ? lo * 1024 : 0;
+    };
+    auto shortfall = [&](const KvTiers& t, int ctx) -> uint64_t {
+      if (ctx <= 0) return 0;
       uint64_t device = room;
       flyx_seq_layout l{};
       flyx_seq_size s{};
       std::string why;
       if (by == CtxLimit::kGpu) {
-        int copy_host = t.method == FLYX_KV_READ_ALL ? 0 : INT32_MAX;
-        if (copy_host && t.copy_gpu >= 0) {
-          flyx_seq_size all{};
-          const flyx_seq_layout la{wanted_ctx, 0, t.method, t.method_arg, INT32_MAX, t.strata_from};
-          if (api->seq_size(bm, &la, &all) != 0) return 0;
-          copy_host = std::max(0, all.copies - t.copy_gpu);
-        }
-        l = {wanted_ctx, 0, t.method, t.method_arg, copy_host, t.strata_from};
-        if (api->seq_size(bm, &l, &s) != 0 || s.host > out->host_budget || s.device <= room) return 0;
+        if (!gpu_side(t, ctx, &l, &s) || !fits_host(s) || s.device <= room) return 0;
         device = s.device;
       }
-      if (!tiered(api, bm, wanted_ctx, t, device, &l, &s, &why)) return 0;
-      if (by == CtxLimit::kGpu) return s.host <= out->host_budget ? device - room : 0;
-      return s.host > out->host_budget ? s.host - out->host_budget : 0;
+      if (!tiered(api, bm, ctx, t, device, &l, &s, &why)) return 0;
+      if (by == CtxLimit::kGpu) return fits_host(s) ? device - room : 0;
+      return host_shortfall(s, out->host_budget, out->host_pageable_budget);
     };
-    const uint64_t need = shortfall(tiers);
-    if (!exact_ok || tiers.method != FLYX_KV_AUTO) return need;
-    const uint64_t exact = shortfall(exact_of(tiers));
-    if (!exact || (need && need <= exact)) return need;
+    auto quote = [&](uint64_t bytes, int ctx) {
+      if (host_cap && bytes && ctx < wanted_ctx) *host_cap = ctx;
+      return bytes;
+    };
+    const int at = aim(tiers);
+    const uint64_t need = shortfall(tiers, at);
+    if (!exact_ok || tiers.method != FLYX_KV_AUTO) return quote(need, at);
+    const KvTiers exact_tiers = exact_of(tiers);
+    const int exact_at = aim(exact_tiers);
+    const uint64_t exact = shortfall(exact_tiers, exact_at);
+    if (!exact || (need && need <= exact)) return quote(need, at);
 
-    // More memory can enable a shorter Strata context, which --ctx max prefers to exact at wanted_ctx.
+    // More memory can enable a shorter Strata context, which --ctx max prefers to exact at the one aimed at.
     Budget probe;
     probe.host_budget = out->host_budget + (by == CtxLimit::kHost ? exact : 0);
+    probe.host_pageable_budget =
+        out->host_pageable_budget == UINT64_MAX
+            ? UINT64_MAX
+            : out->host_pageable_budget + (by == CtxLimit::kHost ? exact : 0);
     const TierPlacer replay{api, bm, tiers, room + (by == CtxLimit::kGpu ? exact : 0), &probe};
     flyx_seq_layout l{};
     flyx_seq_size s{};
     std::string why;
-    if (!replay.place(wanted_ctx, &l, &s, &why, false) && replay.longest_placed(wanted_ctx, &l, &s, false)) return need;
-    return exact;
+    if (!replay.place(exact_at, &l, &s, &why, false) && replay.longest_placed(exact_at, &l, &s, false))
+      return quote(need, at);
+    return quote(exact, exact_at);
   }
 
   // The longest context below max_ctx, a multiple of 1024, that the GPU and host memory hold together (0: none): a
@@ -396,7 +478,6 @@ bool fit_gpu_only(const flyx_backend_api* api, flyx_bmodel* bm, const KvTiers& t
 
 // The device bytes of the shortest session there is (kLeastCtx tokens): `in_host`, with its K/V and their copies in
 // host memory, which is the least a session keeps on the GPU; else wholly on the GPU.  0: the backend sizes none.
-constexpr int kLeastCtx = 1024;
 uint64_t least_session(const TierPlacer& placer, bool in_host) {
   uint64_t bytes = 0;
   if (!in_host) return device_bytes(placer.api, placer.bm, kLeastCtx, placer.tiers, &bytes) ? bytes : 0;
@@ -419,11 +500,15 @@ std::string format_oom_error(const TierPlacer& placer, const flyx_memory_info& m
     fit_ctx = placer.longest_placed(max_ctx, &l, &placed);
   }
   if (!fit_ctx) {
-    for (int ctx = max_ctx / 2; ctx >= 1024; ctx /= 2) {
+    int lo = 1, hi = (max_ctx - 1) / kLeastCtx;
+    while (lo <= hi) {
+      const int mid = lo + (hi - lo) / 2;
       uint64_t b = 0;
-      if (device_bytes(placer.api, placer.bm, ctx, placer.tiers, &b) && b <= left) {
-        fit_ctx = ctx;
-        break;
+      if (device_bytes(placer.api, placer.bm, mid * kLeastCtx, placer.tiers, &b) && b <= left) {
+        fit_ctx = mid * kLeastCtx;
+        lo = mid + 1;
+      } else {
+        hi = mid - 1;
       }
     }
   }
@@ -441,10 +526,43 @@ std::string format_oom_error(const TierPlacer& placer, const flyx_memory_info& m
   return msg + vram_fix(held, 0, has_drafter, mostly_bf16);
 }
 
+std::string format_host_oom_error(const TierPlacer& placer, int max_ctx, uint64_t need_host, uint64_t avail_host,
+                                  bool exact_ok) {
+  flyx_seq_layout l{};
+  flyx_seq_size placed{};
+  const int fit_ctx = placer.longest_placed(max_ctx, &l, &placed, exact_ok);
+  std::string msg = "Not enough host memory for " + std::to_string(max_ctx) + "-token context (needs " +
+                    gb(need_host) + ", " + gb(avail_host) +
+                    " available for K/V; --kv-ram GB gives more).";
+  if (fit_ctx > 0) msg += " Max supported context: " + std::to_string(fit_ctx) + " tokens.";
+  return msg;
+}
+
 }  // namespace
 
+bool refit_workspace(const flyx_backend_api* api, flyx_bmodel* bm, const KvTiers& tiers, uint64_t sessions,
+                     uint64_t host_room, ResourceLedger* ledger, Budget* out, uint64_t host_pageable_room) {
+  flyx_seq_size size{};
+  if (!sessions || api->seq_size(bm, &out->layout, &size) != 0 || size.host_mapped > size.host) return false;
+  const uint64_t pg_per_session = host_pageable_room == UINT64_MAX ? UINT64_MAX : host_pageable_room / sessions;
+  if (!session_fits_host(size, host_room / sessions, pg_per_session) ||
+      !device_bytes(api, bm, out->layout.max_ctx, tiers, &out->whole_bytes))
+    return false;
+  flyx_memory_info mi{};
+  uint64_t reserve = 0;
+  std::string err;
+  out->weights.release();
+  out->workspace.release();
+  if (!init_device_budget(api, bm, tiers, false, false, ledger, out, &mi, &reserve, &err) || !mi.total ||
+      size.device > out->sessions_room / sessions) return false;
+  out->session_bytes = size.device;
+  out->session_host_bytes = size.host;
+  out->session_host_mapped = size.host_mapped;
+  return true;
+}
+
 SessionPlan plan_for_capacity(const flyx_backend_api* api, flyx_bmodel* bm, const SessionPlan& full, int capacity,
-                              uint64_t device_room, uint64_t host_room) {
+                              uint64_t device_room, uint64_t host_room, uint64_t host_pageable_room) {
   if (capacity <= 0 || capacity >= full.layout.max_ctx) return full;
   SessionPlan short_plan{full.layout, {}};
   short_plan.layout.max_ctx = capacity;
@@ -456,7 +574,9 @@ SessionPlan plan_for_capacity(const flyx_backend_api* api, flyx_bmodel* bm, cons
   if (full.layout.method == FLYX_KV_STRATA && size.copies != full.size.copies) return full;
   // Shorter layouts can cost more, e.g. when the backend keeps extra checkpoint ring slots.
   if (size.device > std::min(device_room, full.size.device) || size.host > std::min(host_room, full.size.host) ||
-      size.host_mapped > size.host) return full;
+      size.host_mapped > size.host ||
+      unmapped_host(size) > std::min(host_pageable_room, unmapped_host(full.size)))
+    return full;
   return short_plan;
 }
 
@@ -482,14 +602,19 @@ std::string oom_fix_advice(bool has_others, bool has_drafter) {
 
 std::string ctx_limit_note(const Budget& b) {
   if (b.ctx_limit == CtxLimit::kHost)
-    return "a longer context does not fit host memory: " + gb(b.host_budget) +
-           " of it can be spared for K/V (--kv-ram GB gives more)" +
+    return "host memory limits the context to " + std::to_string(b.layout.max_ctx) +
+           " tokens: a longer one does not fit the " + gb(b.host_budget) +
+           " of it that can be spared for K/V (--kv-ram GB gives more)" +
            (b.ctx_need_more ? " (" + gb(b.ctx_need_more) + " more RAM needed for max context)" : "");
   if (b.ctx_limit != CtxLimit::kGpu) return "";
   const std::string others = held_note(b.held);
+  const std::string more =
+      !b.ctx_need_more  ? ""
+      : b.ctx_host_cap ? "; " + gb(b.ctx_need_more) + " more VRAM needed for " + std::to_string(b.ctx_host_cap) +
+                             " tokens, the longest host memory holds"
+                        : "; " + gb(b.ctx_need_more) + " more VRAM needed for max context";
   return "a longer context does not fit the GPU: the sessions have " + gb(b.sessions_room) +
-         " of it after the weights" + (others.empty() ? "" : "; " + others) +
-         (b.ctx_need_more ? "; " + gb(b.ctx_need_more) + " more VRAM needed for max context" : "") +
+         " of it after the weights" + (others.empty() ? "" : "; " + others) + more +
          (closable(b.held) ? " (closing other programs gives a longer context)" : "");
 }
 
@@ -498,7 +623,9 @@ bool account(const flyx_backend_api* api, flyx_bmodel* bm, bool has_drafter, boo
   const int max_ctx = *fitted_ctx;
   *out = Budget{};  // a call before held leases: reserved again beside them, the weights would count twice
   out->layout = {max_ctx, INT32_MAX, tiers.method, tiers.method_arg, 0, tiers.strata_from};
-  out->host_budget = host_budget(tiers);
+  const os::HostMemory hmem = tiers.ram < 0 ? os::host_memory() : os::HostMemory{};
+  out->host_budget = host_budget(tiers, hmem);
+  out->host_pageable_budget = host_pageable_budget(tiers, hmem);
   flyx_memory_info mi{};
   uint64_t reserve = 0;
   if (!init_device_budget(api, bm, tiers, has_drafter, mostly_bf16, ledger, out, &mi, &reserve, err)) return false;
@@ -515,6 +642,9 @@ bool account(const flyx_backend_api* api, flyx_bmodel* bm, bool has_drafter, boo
   const TierPlacer placer{api, bm, tiers, ledger->budget() ? ledger->available() : UINT64_MAX, out};
   const bool tiers_on = tiers.ram != 0 && out->host_budget > 0;
   const bool limited = tiers.gpu >= 0 && tiers.gpu < max_ctx;
+  CtxLimit place_by = CtxLimit::kNone;
+  uint64_t place_need_host = 0;
+  uint64_t place_avail_host = out->host_budget;
   if (limited || out->session_bytes > placer.room) {
     flyx_seq_layout l{};
     flyx_seq_size s{};
@@ -522,48 +652,76 @@ bool account(const flyx_backend_api* api, flyx_bmodel* bm, bool has_drafter, boo
       out->tier_note = "--kv-ram 0";
     } else if (out->host_budget == 0) {
       out->tier_note = "no host memory to spare for it (--kv-ram GB gives some)";
-    } else if (placer.place(max_ctx, &l, &s, &out->tier_note, !longest)) {
+    } else if (placer.place(max_ctx, &l, &s, &out->tier_note, !longest, &place_by)) {
       out->layout = l;
       out->session_bytes = s.device;
       out->session_host_bytes = s.host;
       out->session_host_mapped = s.host_mapped;
       return true;
-    } else if (longest) {
-      // --ctx max, in place of a refusal: the longest the two hold with auto's copy (every position exact past the
-      // GPU's part would have each step read all of it over the bus: a deep conversation at the bus's speed); only
-      // when the copy fits nowhere, every position exact.
-      bool exact_ok = false;
-      int ctx = placer.longest_placed(max_ctx, &l, &s, exact_ok);
-      if (ctx == 0 && tiers.allow_auto_exact) {
-        exact_ok = true;
-        ctx = placer.place(max_ctx, &l, &s, &out->tier_note) ? max_ctx : placer.longest_placed(max_ctx, &l, &s);
+    } else {
+      if (place_by == CtxLimit::kHost) {
+        const bool pg_limited = s.host <= out->host_budget;
+        place_need_host = pg_limited ? unmapped_host(s) : s.host;
+        place_avail_host = pg_limited ? out->host_pageable_budget : out->host_budget;
       }
-      if (ctx > 0) {
-        *fitted_ctx = ctx;
-        out->layout = l;
-        out->session_bytes = s.device;
-        out->session_host_bytes = s.host;
-        out->session_host_mapped = s.host_mapped;
-        out->tier_note.clear();
-        if (ctx < max_ctx) {
-          out->ctx_limit = placer.limit_past(ctx, max_ctx, exact_ok);
-          out->ctx_need_more = placer.need_more_for(max_ctx, out->ctx_limit, exact_ok);
+      if (longest) {
+        // --ctx max, in place of a refusal: the longest the two hold with auto's copy (every position exact past the
+        // GPU's part would have each step read all of it over the bus: a deep conversation at the bus's speed); only
+        // when the copy fits nowhere, every position exact.
+        bool exact_ok = false;
+        int ctx = placer.longest_placed(max_ctx, &l, &s, exact_ok);
+        if (ctx == 0 && tiers.allow_auto_exact) {
+          exact_ok = true;
+          ctx = placer.place(max_ctx, &l, &s, &out->tier_note) ? max_ctx : placer.longest_placed(max_ctx, &l, &s);
         }
-        return true;
+        if (ctx > 0) {
+          *fitted_ctx = ctx;
+          out->layout = l;
+          out->session_bytes = s.device;
+          out->session_host_bytes = s.host;
+          out->session_host_mapped = s.host_mapped;
+          out->tier_note.clear();
+          if (ctx < max_ctx) {
+            out->ctx_limit = placer.limit_past(ctx, max_ctx, exact_ok);
+            out->ctx_need_more = placer.need_more_for(max_ctx, out->ctx_limit, exact_ok, ctx, &out->ctx_host_cap);
+          }
+          return true;
+        }
       }
     }
   }
   if (out->session_bytes > placer.room) {
     if (min_ctx > 0 && fit_gpu_only(api, bm, tiers, placer.room, max_ctx, min_ctx, fitted_ctx, out)) {
       out->ctx_limit = CtxLimit::kGpu;
-      // With host RAM, reloading the wanted context tries tiered placement before this GPU-only fallback.
-      if (!tiers_on) out->ctx_need_more = sb - placer.room;
+      // With host memory for K/V, what the GPU lacks for the context asked for placed in tiers: a session with any
+      // position in host memory keeps more on the GPU than its K/V's device part (its fixed state, the positions'
+      // scales and the stagings), so where that is more than the room, no tiered placement holds even the shortest
+      // context, while a short one wholly on the GPU fits.  The load can then trade experts for it (the engine's
+      // context trade needs the quote): Inkling-2-Mini NVFP4's default plain server on an RTX 5070 Ti kept 111
+      // experts and a 2,048-token context, refusing every longer prompt, where 0.1 GB more held the model's 1M.
+      // Where host memory cannot hold more than the GPU's own context, none (need_more_for: nothing to quote).
+      out->ctx_need_more = tiers_on ? placer.need_more_for(max_ctx, CtxLimit::kGpu, tiers.allow_auto_exact,
+                                                          *fitted_ctx, &out->ctx_host_cap)
+                                    : sb - placer.room;
       return true;
     }
     out->oom = true;
-    *err = format_oom_error(placer, mi, reserve, max_ctx, has_drafter, mostly_bf16, tiers_on);
-    if (tiers.method == FLYX_KV_AUTO && !tiers.allow_auto_exact)
-      *err += " The requested context must keep the target model's AUTO attention switch.";
+    if (place_by == CtxLimit::kHost) {
+      out->ctx_limit = CtxLimit::kHost;
+      out->ctx_need_more = place_need_host > place_avail_host ? place_need_host - place_avail_host : 0;
+      *err = format_host_oom_error(placer, max_ctx, place_need_host, place_avail_host, !longest);
+    } else {
+      out->ctx_need_more =
+          tiers_on ? placer.need_more_for(max_ctx, CtxLimit::kGpu, tiers.allow_auto_exact, 0, &out->ctx_host_cap)
+                   : sb - placer.room;
+      *err = format_oom_error(placer, mi, reserve, max_ctx, has_drafter, mostly_bf16, tiers_on);
+    }
+    if (tiers_on && tiers.method == FLYX_KV_AUTO && !tiers.allow_auto_exact) {
+      const flyx_seq_layout al{max_ctx, 0, FLYX_KV_AUTO, tiers.method_arg, INT32_MAX, tiers.strata_from};
+      flyx_seq_size as{};
+      if (api->seq_size(bm, &al, &as) == 0 && as.copies > 0)
+        *err += " The requested context must keep the target model's AUTO attention switch.";
+    }
     return false;
   }
   return true;
@@ -603,6 +761,23 @@ uint64_t copy_position_bytes(const flyx_model_desc& model, int bits) {
   return 0;
 }
 
+bool place_in_room(const flyx_backend_api* api, flyx_bmodel* bm, const KvTiers& tiers, const Budget& budget,
+                   uint64_t room, uint64_t host_budget, flyx_seq_layout* layout, flyx_seq_size* size, int max_ctx,
+                   int32_t strata_from, uint64_t host_pageable_budget) {
+  KvTiers t = tiers;
+  t.method = budget.layout.method;
+  t.method_arg = budget.layout.method_arg;
+  t.strata_from = budget.layout.method != FLYX_KV_AUTO   ? budget.layout.strata_from
+                  : strata_from != FLYX_STRATA_ADVISE ? strata_from
+                                                      : FLYX_STRATA_ADVISE;
+  Budget b;  // the placer's notes; it reads the host budget
+  b.host_budget = host_budget;
+  b.host_pageable_budget = std::min(host_pageable_budget, budget.host_pageable_budget);
+  const TierPlacer placer{api, bm, t, room, &b};
+  std::string note;
+  return placer.place(max_ctx > 0 ? max_ctx : budget.layout.max_ctx, layout, size, &note, false);
+}
+
 bool speed_frees_copies(const flyx_backend_api* api, flyx_bmodel* bm, const KvTiers& tiers, const Budget& budget,
                         uint64_t speed, uint64_t copy_round) {
   const flyx_seq_layout& l = budget.layout;
@@ -618,7 +793,7 @@ bool speed_frees_copies(const flyx_backend_api* api, flyx_bmodel* bm, const KvTi
   flyx_seq_size size{};
   std::string why;
   return tiered(api, bm, l.max_ctx, t, room, &more, &size, &why) && more.copy_host < l.copy_host &&
-         size.host <= budget.host_budget;
+         session_fits_host(size, budget.host_budget, budget.host_pageable_budget);
 }
 
 namespace {
@@ -634,17 +809,22 @@ struct PairFit {
   uint64_t host = 0;
 };
 PairFit dry_pair(const flyx_backend_api* api, flyx_bmodel* bm, const KvTiers& tiers, const ResourceLedger& ledger,
-                 const flyx_seq_layout& l, const flyx_seq_size& size, uint64_t host_budget, bool preserve) {
+                 const flyx_seq_layout& l, const flyx_seq_size& size, uint64_t host_budget,
+                 uint64_t host_pageable_budget, bool preserve) {
   Budget b;  // no leases: fit_second_session reads and writes the layout and its bytes alone
   b.layout = l;
   b.session_bytes = size.device;
   b.session_host_bytes = size.host;
   b.session_host_mapped = size.host_mapped;
   b.host_budget = host_budget;
+  b.host_pageable_budget = host_pageable_budget;
   fit_second_session(api, bm, tiers, ledger, &b, preserve);
   const uint64_t device = ledger.budget() ? ledger.available() / 2 : UINT64_MAX;
-  return {b.session_bytes <= device && b.session_host_bytes <= host_budget / 2, b.layout.device_positions,
-          b.session_host_bytes};
+  const uint64_t host_pg = host_pageable_budget == UINT64_MAX ? UINT64_MAX : host_pageable_budget / 2;
+  const uint64_t unmapped =
+      b.session_host_bytes > b.session_host_mapped ? b.session_host_bytes - b.session_host_mapped : 0;
+  return {b.session_bytes <= device && b.session_host_bytes <= host_budget / 2 && unmapped <= host_pg,
+          b.layout.device_positions, b.session_host_bytes};
 }
 
 }  // namespace
@@ -705,9 +885,18 @@ void freeze_auto_switch(const flyx_backend_api* api, flyx_bmodel* bm, KvTiers* t
   // layout's, or the backend keeps no copy for this model (every position exact whatever the switch).
   flyx_seq_layout one = kept;
   one.strata_from = 1;
-  if (flyx_seq_size at_one{}; ctx > 1 && api->seq_size(bm, &one, &at_one) == 0 && at_one.strata_from != 1)
+  if (flyx_seq_size at_one{}; ctx > 1 && api->seq_size(bm, &one, &at_one) == 0 && at_one.strata_from != 1) {
+    // A switch an option sets is priced against nothing, but rounds past it read the copy: the backend is asked once
+    // all the same, so it loads what reads it (CUDA launches the probe's kernels, their modules loaded here and not in
+    // a request's first rounds: a 2.9K request on a load that pinned its switch ran 22% slower without).
+    if (measure && api->prepare_strata_advice && pinned && at_one.strata_from < ctx) {
+      budget->switch_measured = api->prepare_strata_advice(bm, &kept, measure, &budget->switch_report) == 0;
+      budget->switch_report.note[sizeof(budget->switch_report.note) - 1] = '\0';
+      if (!budget->switch_measured) budget->switch_report = flyx_strata_report{};
+    }
     return freeze(kept, now,
                   at_one.strata_from < ctx || pinned ? "a backend option" : "the backend keeps no copy for this model");
+  }
   if (tiers->gpu >= 0) return freeze(kept, now, "--kv-gpu");
   if (tiers->ram == 0 || budget->host_budget == 0) return freeze(kept, now, "no host memory for K/V");
   // A backend that measures (prepare_strata_advice) may find the copy faster even with every position on the GPU: a
@@ -731,18 +920,21 @@ void freeze_auto_switch(const flyx_backend_api* api, flyx_bmodel* bm, KvTiers* t
   if (pairs) {
     flyx_seq_layout exact = kept;
     exact.strata_from = literal_switch(std::min(now.strata_from, ctx));
-    exact_pair = dry_pair(api, bm, *tiers, *ledger, exact, now, budget->host_budget, session_limit == 0);
+    exact_pair = dry_pair(api, bm, *tiers, *ledger, exact, now, budget->host_budget, budget->host_pageable_budget,
+                          session_limit == 0);
   }
   // Where the trial would leave the GPU: positions to host memory, or a second session worse seated than the exact
   // session's (not seated, fewer of its positions on the GPU, more of its bytes in host memory).
   const auto leaves = [&](const flyx_seq_layout& l, const flyx_seq_size& size) {
     if (std::min(l.device_positions, ctx) < ctx) return true;
     if (!pairs || !exact_pair.two) return false;
-    const PairFit copied = dry_pair(api, bm, *tiers, *ledger, l, size, budget->host_budget, session_limit == 0);
+    const PairFit copied = dry_pair(api, bm, *tiers, *ledger, l, size, budget->host_budget,
+                                    budget->host_pageable_budget, session_limit == 0);
     return !copied.two || std::min(copied.device_positions, ctx) < std::min(exact_pair.device_positions, ctx) ||
            copied.host > exact_pair.host;
   };
-  if (!tiered(api, bm, ctx, t, room, &probe, &probed, &why) || probed.host > budget->host_budget)
+  if (!tiered(api, bm, ctx, t, room, &probe, &probed, &why) ||
+      !session_fits_host(probed, budget->host_budget, budget->host_pageable_budget))
     return freeze(kept, now, resident ? kExact : "the load's estimate (no placement with the copy fits)");
   if (resident) {
     flyx_seq_layout at_zero = probe;
@@ -768,7 +960,9 @@ void freeze_auto_switch(const flyx_backend_api* api, flyx_bmodel* bm, KvTiers* t
     t.strata_from = literal_switch(std::min(advice.strata_from, ctx));
     flyx_seq_layout placed{};
     flyx_seq_size size{};
-    if (!tiered(api, bm, ctx, t, room, &placed, &size, &why) || size.host > budget->host_budget) break;
+    if (!tiered(api, bm, ctx, t, room, &placed, &size, &why) ||
+        !session_fits_host(size, budget->host_budget, budget->host_pageable_budget))
+      break;
     if (resident && leaves(placed, size)) break;
     flyx_seq_layout again = placed;
     again.strata_from = FLYX_STRATA_ADVISE;
@@ -787,7 +981,12 @@ void fit_second_session(const flyx_backend_api* api, flyx_bmodel* bm, const KvTi
   budget->declined_pair_copies = 0;
   const uint64_t device = ledger.budget() ? ledger.available() / 2 : UINT64_MAX;
   const uint64_t host = budget->host_budget / 2;
-  if (!host || (budget->session_bytes <= device && budget->session_host_bytes <= host)) return;
+  const uint64_t host_pg = budget->host_pageable_budget == UINT64_MAX ? UINT64_MAX : budget->host_pageable_budget / 2;
+  const uint64_t cur_unmapped = budget->session_host_bytes > budget->session_host_mapped
+                                    ? budget->session_host_bytes - budget->session_host_mapped
+                                    : 0;
+  if (!host || (budget->session_bytes <= device && budget->session_host_bytes <= host && cur_unmapped <= host_pg))
+    return;
 
   const int ctx = budget->layout.max_ctx;
   KvTiers pair = tiers;
@@ -800,7 +999,7 @@ void fit_second_session(const flyx_backend_api* api, flyx_bmodel* bm, const KvTi
   flyx_seq_size size{};
   std::string why;
   if (!tiered(api, bm, ctx, pair, device, &layout, &size, &why)) return;
-  if (size.host > host) return;
+  if (!session_fits_host(size, host, host_pg)) return;
   // A switch measured for the one session's placement answers for that placement alone (prepare_strata_advice): a
   // pair placed otherwise (another device part, more copies in host memory) takes the switch the backend gives the
   // one session's placement without the measurements, and is placed again at it.
@@ -818,7 +1017,7 @@ void fit_second_session(const flyx_backend_api* api, flyx_bmodel* bm, const KvTi
     flyx_seq_size advice{};
     if (api->seq_size(bm, &ask, &advice) != 0) return;
     pair.strata_from = literal_switch(std::min(advice.strata_from, ctx));
-    if (!tiered(api, bm, ctx, pair, device, &layout, &size, &why) || size.host > host) return;
+    if (!tiered(api, bm, ctx, pair, device, &layout, &size, &why) || !session_fits_host(size, host, host_pg)) return;
     unmeasured = true;
   }
   if (preserve_placement) {

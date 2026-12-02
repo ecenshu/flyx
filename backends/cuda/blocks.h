@@ -8,6 +8,8 @@
 // read only these.  supported() (regions/plan.cpp) says which blocks the kernels take.
 #pragma once
 
+#include <memory>
+
 #include <algorithm>
 #include <cstdint>
 #include <string>
@@ -87,6 +89,7 @@ struct HcBlock {
   int phase = 0, hidden = 0, streams = 0, rank = 0;
   Norm norm;
   Lin down, up, inject;
+  Lin down_inject;  // optional stacked [down; inject] for FLYX_HC_MIX (bound in place of separate down and inject)
 };
 
 struct PleBlock {
@@ -148,12 +151,13 @@ struct GdnBlock {
   int n_in() const { return gd.C() + v_width() + 2 * gd.nv; }
 };
 
-// norm -> gate | up -> silu(gate) * up -> down, added to the residual.
+// norm -> gate | up -> silu(gate) * up -> down, added to the residual; a body (ABI 61): no norm, written, not added.
 struct MlpBlock {
   int hidden = 0, inter = 0;
-  Norm norm;
+  Norm norm;                   // none for a body
   Lin w_gu, w_down;
   Adapters lora;               // its own adapters on gate, up and down
+  bool body_only = false;      // a hyper-connection's body: its input mixed already, its projection the block's output
 };
 
 // Final norm -> logits -> the token choice per row.
@@ -429,12 +433,18 @@ struct RelAttnBlock {
 };
 
 // Inkling-2 sparse MoE block with AttnRes, optional cross-pass loop control, SiTU activation, and post ShortConv.
+struct ColdMatrix;
+struct MappedExpertPair;
 struct MoeBlock {
   bool body_only = false, separate_gate_up = false;
   int shared_inter = 0;
   ExpertMat up;
   Lin shared_gu, shared_down;
   float* shared_router = nullptr;
+  const MappedExpertPair* mapped = nullptr;
+  std::shared_ptr<ColdMatrix> cold_gu, cold_down;
+  uint32_t* route_histogram = nullptr;
+  const int* route_slots = nullptr;
   int hidden = 0, inter = 0, n_experts = 0, top_k = 0, conv = 0;
   bool gating_sigmoid = true, norm_weights = true;
   float route_scale = 1.f, norm_eps = 1e-20f, situ_beta = 0.f, situ_linear_beta = 0.f;

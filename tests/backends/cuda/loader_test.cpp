@@ -2,31 +2,177 @@
 // Link the production binder and runtime with a backend.cpp whose device allocator can refuse a small request (or
 // fail its room check otherwise).
 #include <algorithm>
+#include <array>
+#include <numeric>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <string>
 #include <utility>
 #include <vector>
 
+#include <cuda.h>
+
 #include "backends/cuda/loader/loader.h"
+#include "backends/cuda/runtime/offload/expert_placement.h"
+#include "backends/cuda/runtime/offload/host_handoff.h"
+#include "backends/cuda/runtime/offload/mapped_experts.h"
 #include "core/plan/budget.h"
+#include "core/speculation/calibrate.h"
+
+extern "C" const flyx_backend_api* flyx_backend_get_api(void);
 
 namespace flyx::cuda {
 namespace {
 bool refuse_room = false;
 bool room_error = false;  // the room check fails otherwise than for want of memory
 cudaError_t allocation_error = cudaSuccess;
+int stream_calls = 0;
+int stream_fail_at = 0;  // 1-indexed call to fail (0 = none)
+cudaError_t stream_error = cudaSuccess;
+int event_calls = 0;
+int event_fail_at = 0;  // 1-indexed call to fail (0 = none)
+cudaError_t event_error = cudaSuccess;
+
+void reset_resource_faults() {
+  stream_calls = 0;
+  stream_fail_at = 0;
+  stream_error = cudaSuccess;
+  event_calls = 0;
+  event_fail_at = 0;
+  event_error = cudaSuccess;
+}
 
 void require(bool ok, const char* what) {
   if (!ok) throw std::runtime_error(std::string(what) + ": " + g_error);
 }
 
+// A refused expert page names the memory that is short: a host page's refusal is the machine's memory (the elastic load
+// must not keep fewer experts on the GPU for it, which would ask more of it), a device page's the GPU's.
+void expert_page_refusals() {
+  const auto thrown = [](int result, bool host) {
+    try {
+      expert_page_check(result, host, 64ull << 20, "allocating expert page");
+    } catch (const OutOfHostMemory& e) {
+      return std::string("host: ") + e.what();
+    } catch (const OutOfDeviceMemory&) {
+      return std::string("device");
+    } catch (const std::exception&) {
+      return std::string("other");
+    }
+    return std::string("none");
+  };
+  const std::string host = thrown(CUDA_ERROR_OUT_OF_MEMORY, true);
+  require(host.rfind("host: out of host memory: 64 MiB", 0) == 0, "a refused host page: OutOfHostMemory");
+  require(thrown(CUDA_ERROR_OUT_OF_MEMORY, false) == "device", "a refused device page: OutOfDeviceMemory");
+  require(thrown(CUDA_ERROR_INVALID_VALUE, true) == "other", "another error on a host page: neither");
+  require(thrown(CUDA_SUCCESS, true) == "none", "a page made: nothing thrown");
+}
+
+void certified_head_capability() {
+  flyx_bmodel m;
+  HeadBlock h{};
+  h.hidden = 32;
+  h.vocab = 64;
+  auto* w = m.alloc<bf16>(size_t(h.hidden) * h.vocab);
+  CK(cudaMemset(w, 0, size_t(h.hidden) * h.vocab * sizeof(bf16)));
+  h.w = w;
+  h.softcap = 1.f;
+  m.blocks.emplace_back(h);
+  make_head_fp8(&m);
+  require(m.opt.kernels.head_cert && !m.has_certified_head, "softcapped head preserves its requested option");
+  std::get<HeadBlock>(m.blocks.front()).softcap = 0.f;
+  const size_t base = m.bytes;
+  make_head_fp8(&m);
+  require(m.has_certified_head && m.bytes > base, "certified head is available after binding its planes");
+  require(trim(&m, 1) > 0 && m.bytes == base && !m.has_certified_head && m.opt.kernels.head_cert,
+          "trimming the certificate preserves the requested option");
+}
+
+// flyx_memory_info::speed stays target-only (trim steps 1-2: W12 + certified head) so speed_in_the_way() never trims
+// draft heads, while flyx_memory_info::trimmable includes trim steps 3-4 (h.draft, h.coarse, d.markov_coarse) so
+// session-room accounting never mistakes optional draft-head copies for fixed session overhead, and granularity
+// reports vmm_piece_bytes().
+void trimmable_and_granularity() {
+  flyx_bmodel m;
+  HeadBlock h{};
+  h.hidden = 128;
+  h.vocab = 256;
+  auto* w = m.alloc<bf16>(size_t(h.hidden) * h.vocab);
+  CK(cudaMemset(w, 0, size_t(h.hidden) * h.vocab * sizeof(bf16)));
+  h.w = w;
+  m.blocks.emplace_back(h);
+  DSparkBlock d{};
+  d.head = 0;
+  d.markov_rank = 128;
+  m.blocks.emplace_back(d);
+  m.dspark_block = 1;
+  const size_t base = m.bytes;
+
+  make_head_fp8(&m);
+  const size_t cert_bytes = m.bytes - base;
+  require(m.has_certified_head && cert_bytes > 0, "certified head allocated");
+
+  auto& hb = std::get<HeadBlock>(m.blocks[0]);
+  auto& db = std::get<DSparkBlock>(m.blocks[1]);
+  const size_t VH = size_t(hb.vocab) * size_t(hb.hidden);
+  hb.draft.q = m.alloc<uint8_t>(VH / 2);
+  hb.draft.s = m.alloc<uint8_t>(VH / 16);
+  hb.draft.rs = m.alloc<float>(hb.vocab);
+  const size_t draft_nvfp4 = VH / 2 + VH / 16 + size_t(hb.vocab) * sizeof(float);
+
+  const size_t tiled = size_t(hb.vocab + 255) / 256 * 256;
+  hb.coarse.bits = m.alloc<uint32_t>(tiled * size_t(hb.hidden) / 32);
+  hb.coarse.scales = m.alloc<bf16>(tiled * size_t(hb.hidden) / 64);
+  const size_t head_coarse = tiled * size_t(hb.hidden) / 32 * sizeof(uint32_t) +
+                             tiled * size_t(hb.hidden) / 64 * sizeof(bf16);
+
+  db.markov_coarse.bits = m.alloc<uint32_t>(tiled * size_t(db.markov_rank) / 32);
+  db.markov_coarse.scales = m.alloc<bf16>(tiled * size_t(db.markov_rank) / 64);
+  const size_t markov_coarse = tiled * size_t(db.markov_rank) / 32 * sizeof(uint32_t) +
+                               tiled * size_t(db.markov_rank) / 64 * sizeof(bf16);
+
+  const uint64_t want_draft = draft_nvfp4 + head_coarse + markov_coarse;
+  require(head_speed_bytes(&m) == cert_bytes, "head_speed_bytes stays target-only (excludes draft-head copies)");
+  require(draft_speed_bytes(&m) == want_draft, "draft_speed_bytes matches h.draft + h.coarse + d.markov_coarse");
+
+  flyx_memory_info mi{};
+  require(memory(&m, &mi) == 0, "memory() succeeds");
+  require(mi.speed == cert_bytes && mi.trimmable == cert_bytes + want_draft,
+          "memory() reports target speed in mi.speed and all 4 trim() steps in mi.trimmable");
+  require(mi.granularity == vmm_piece_bytes() && mi.granularity > 0, "memory() reports vmm_piece_bytes() granularity");
+
+  // Trimming mi.speed frees target head copies while leaving draft-head copies intact.
+  require(trim(&m, mi.speed) == cert_bytes, "trim(mi.speed) frees target head copies only");
+  require(memory(&m, &mi) == 0 && mi.speed == 0 && draft_speed_bytes(&m) == want_draft &&
+              mi.trimmable == want_draft && m.bytes == base + want_draft,
+          "after trimming mi.speed, draft-head copies remain intact and reported in mi.trimmable");
+
+  // Trimming UINT64_MAX frees every remaining draft-head copy and brings m.bytes back to base.
+  require(trim(&m, UINT64_MAX) == want_draft, "trim(UINT64_MAX) frees every remaining draft-head copy");
+  require(memory(&m, &mi) == 0 && mi.speed == 0 && draft_speed_bytes(&m) == 0 && mi.trimmable == 0 &&
+              m.bytes == base,
+          "after full trim, mi.speed == 0, mi.trimmable == 0, and weights return to base");
+}
+
 void oom_paths() {
+  flyx_seq dry;
+  dry.dry = true;
+  for (int which = 0; which < 3; ++which) {
+    bool rejected = false;
+    try {
+      if (which == 0) dry.alloc<float>(SIZE_MAX);
+      if (which == 1) dry.host_alloc<float>(SIZE_MAX);
+      if (which == 2) dry.pinned_alloc<float>(SIZE_MAX);
+    } catch (const std::overflow_error&) {
+      rejected = true;
+    }
+    require(rejected && !dry.arena_dev_bytes && !dry.arena_host_bytes, "overflow leaves sequence arenas empty");
+  }
   flyx_bmodel m;
   m.hidden = m.vocab = m.need.k_max = 64;
-  m.opt.graphs = true;
   flyx_node node{FLYX_NODE_COMMIT, 0, 0};
   flyx_program prefill{FLYX_PHASE_PREFILL, 0, 32, 1, &node};
   flyx_plan* plan = nullptr;
@@ -127,7 +273,8 @@ void pieces_and_alias() {
   {
     DevicePieces alias;
     unsigned char* p = static_cast<unsigned char*>(device_alias(kBytes, &alias));
-    require(p && alias.alias && alias.handles.size() == 1 && alias.bytes >= kBytes && alias.mapped == alias.bytes,
+    require(p && alias.granule_mappings && alias.handles.size() == 1 && alias.bytes >= kBytes &&
+                alias.mapped == alias.bytes,
             "device_alias: one piece");
     const int64_t took = held_now() - before;
     require(!counted || took <= int64_t(gran + 2 * kMiB), "device_alias: one piece of memory under the range");
@@ -138,6 +285,1068 @@ void pieces_and_alias() {
     require(at[0] == 0x5a && at[1] == 0x5a, "device_alias: every piece the same memory");
   }
   require(!counted || held_now() <= before + int64_t(2 * kMiB), "device_alias: the memory back when released");
+  {
+    DevicePieces first, second;
+    auto* a = static_cast<uint8_t*>(expert_pages(2 * gran, gran, &first));
+    auto* b = static_cast<uint8_t*>(expert_pages(2 * gran, gran, &second));
+    if (!a || !b) return;
+    uint8_t* scratch = nullptr;
+    CK(cudaMalloc(&scratch, gran));
+    CK(cudaMemset(a, 0x45, gran));
+    CK(cudaMemset(b + gran, 0x98, gran));
+    DevicePieces slot;
+    auto* staging = static_cast<uint8_t*>(expert_pages(2 * gran, 2 * gran, &slot));
+    require(staging != nullptr, "device prompt slot");
+    std::vector<uint8_t> hot{1, 0};
+    MappedExpertPair::PromptPlane prompt;
+    prompt.hot = &hot;
+    prompt.source = a;
+    prompt.bytes = gran + 13;  // the final granule is padded in VMM, but only 13 bytes belong to the plane
+    prompt.dest = static_cast<uint8_t*>(expert_page_view({first.handles[0], slot.handles[1]}, &prompt.view));
+    require(prompt.dest != nullptr, "contiguous prompt plane");
+    CK(cudaMemset(staging, 0xaa, 2 * gran));
+    CK(cudaMemset(a + gran, 0x72, gran));
+    prompt.upload(nullptr);
+    std::array<uint8_t, 15> edge{};
+    CK(cudaMemcpy(edge.data(), prompt.dest + gran - 1, edge.size(), cudaMemcpyDeviceToHost));
+    require(edge.front() == 0x45 && edge[1] == 0x72 && edge[13] == 0x72 && edge.back() == 0xaa,
+            "resident and staged host pages preserve the tail of the slot");
+    const auto resident = first.handles[0], host = second.handles[1];
+    copy_expert_pages(first, 0, second, 1, scratch);
+    CK(cudaStreamSynchronize(nullptr));
+    exchange_expert_backing(first, 0, second, 1);
+    replace_expert_view_page(prompt.view, 0, slot.handles[0]);
+    hot[0] = 0;
+    prompt.upload(nullptr);
+    CK(cudaMemcpy(edge.data(), prompt.dest + gran - 1, edge.size(), cudaMemcpyDeviceToHost));
+    require(edge.front() == 0x45 && edge[1] == 0x72 && edge.back() == 0xaa,
+            "a demoted resident page is staged at the same prompt address");
+    require(first.handles[0] == host && second.handles[1] == resident, "global page exchange preserves device quota");
+    std::vector<uint8_t> bytes(gran);
+    for (const auto [src, expected] : {std::pair{a, 0x45}, std::pair{b + gran, 0x98}}) {
+      CK(cudaMemcpy(bytes.data(), src, gran, cudaMemcpyDeviceToHost));
+      require(std::all_of(bytes.begin(), bytes.end(), [&](uint8_t v) { return v == expected; }),
+              "each projection keeps its bytes and device address after promotion");
+    }
+    CK(cudaFree(scratch));
+  }
+  require(!counted || held_now() <= before + int64_t(2 * kMiB), "expert pages released after cross-layer exchange");
+}
+
+// The weights' arena (ModelAllocations::packing): while packing, alloc() carves each request from one range at 256-byte
+// steps, mapped in pieces as the carving reaches them, and reports the physical VRAM mapped; a carved weight is never
+// given back alone; past packing, alloc() and release() are cudaMalloc's again; a piece the room check refuses is the
+// device's shortage; the arena's memory goes back when the model closes.
+void arena_packing() {
+  constexpr size_t kMiB = 1ull << 20;
+  CK(cudaSetDevice(0));
+  remember_device(0);
+  const size_t piece = weight_arena_piece();
+  const int64_t before = held_now();
+  const bool counted = before > 0;
+  {
+    flyx_bmodel m;
+    m.packing = true;
+    const std::array<size_t, 5> asks{3 * kMiB, 300, 5 * kMiB + 1, 1, 2 * kMiB};
+    std::vector<unsigned char*> got;
+    for (size_t n : asks) got.push_back(m.alloc<unsigned char>(n));
+    if (m.arena.off) {
+      std::printf("  skip arena: the driver maps no memory\n");
+      return;
+    }
+    require(piece > 0, "arena: weight_arena_piece() reports the driver piece size when VMM is active");
+    size_t at = 0, asked = 0;
+    for (size_t i = 0; i < asks.size(); ++i) {
+      at = (at + 255) / 256 * 256;
+      require(got[i] == reinterpret_cast<unsigned char*>(m.arena.pieces.va) + at && m.carved.count(got[i]) == 1,
+              "arena: each weight carved after the last, 256-byte aligned");
+      at += asks[i];
+      asked += asks[i];
+    }
+    const size_t mapped = m.arena.pieces.mapped;
+    flyx_memory_info mi{};
+    require(memory(&m, &mi) == 0, "arena: memory() succeeds");
+    require(m.allocs.empty() && m.bytes == mapped && mi.weights == mapped && m.arena.used == at && mapped > asked,
+            "arena: m.bytes and memory().weights report the mapped physical VRAM, not just the carved bytes");
+    require(mapped >= at && mapped < at + piece && m.arena.pieces.handles.size() == (mapped + piece - 1) / piece,
+            "arena: mapped in pieces as far as the carving reached");
+    for (size_t i = 0; i < asks.size(); ++i) CK(cudaMemset(got[i], int(i + 1), asks[i]));
+    for (size_t i = 0; i < asks.size(); ++i) {
+      unsigned char ends[2] = {};
+      CK(cudaMemcpy(&ends[0], got[i], 1, cudaMemcpyDeviceToHost));
+      CK(cudaMemcpy(&ends[1], got[i] + asks[i] - 1, 1, cudaMemcpyDeviceToHost));
+      require(ends[0] == i + 1 && ends[1] == i + 1, "arena: each weight its own bytes");
+    }
+    bool refused = false;
+    try {
+      m.release(got[1], asks[1]);
+    } catch (const std::logic_error&) {
+      refused = true;
+    }
+    require(refused && m.bytes == mapped && m.carved.size() == asks.size(), "arena: a carved weight not given back alone");
+    // Past the mapped pieces, a piece the room check refuses: the device's shortage, nothing carved.
+    refuse_room = true;
+    bool short_of_room = false;
+    try {
+      m.alloc<unsigned char>(m.arena.pieces.mapped - m.arena.used + 1);
+    } catch (const OutOfDeviceMemory&) {
+      short_of_room = true;
+    }
+    refuse_room = false;
+    require(short_of_room && m.arena.used == at && m.bytes == mapped, "arena: a refused piece throws, carving nothing");
+    m.packing = false;
+    void* alone = m.alloc<unsigned char>(kMiB);
+    require(m.allocs.count(alone) == 1 && !m.carved.count(alone) && m.bytes == mapped + kMiB,
+            "arena: past packing, alloc is cudaMalloc's");
+    m.release(alone, kMiB);
+    require(m.allocs.empty() && m.bytes == mapped, "arena: past packing, release gives back");
+    const int64_t took = held_now() - before;
+    require(!counted || (took >= int64_t(10 * kMiB) && took <= int64_t(m.arena.pieces.mapped + 4 * kMiB)),
+            "arena: what it maps");
+  }
+  require(!counted || held_now() <= before + int64_t(2 * kMiB), "arena: the memory back when the model closes");
+}
+
+// start_hybrid() allocates the mapped online share table (kHybridSlots bytes) via model->host_pinned so pinned_bytes
+// and host_bytes report it rather than leaking an unaccounted cudaHostAlloc.
+void hybrid_share_accounting() {
+  if (!vmm_supported() || !expert_pages_supported()) {
+    std::printf("  skip hybrid_share_accounting: the driver maps no expert pages\n");
+    return;
+  }
+  constexpr int H = 256, I = 512, E = 32, V = 64;
+  // IQ2_XXS: 66 bytes per 256-element block -> E * 2 * I * (H / 256) * 66 = 2,162,688 bytes (> 2 MiB VMM granule).
+  const std::vector<uint8_t> gu_bytes(size_t(E) * 2 * I * (H / 256) * 66, 0);
+  const std::vector<uint16_t> embed_w(size_t(V) * H, 0);
+  const std::vector<float> norm_w(H, 1.f);
+  const std::vector<uint16_t> router_w(size_t(E) * H, 0);
+  const std::vector<uint16_t> down_w(size_t(E) * H * I, 0);
+  const std::vector<uint16_t> head_w(size_t(V) * H, 0);
+  flyx_tensor_view tv_embed{"embed", FLYX_DT_BF16, 2, {V, H}, embed_w.data(), embed_w.size() * 2};
+  flyx_tensor_view tv_norm{"norm", FLYX_DT_F32, 1, {H}, norm_w.data(), norm_w.size() * 4};
+  flyx_tensor_view tv_router{"router", FLYX_DT_BF16, 2, {E, H}, router_w.data(), router_w.size() * 2};
+  flyx_tensor_view tv_gu{"gate_up", FLYX_DT_GGML_IQ2_XXS, 3, {E, 2 * I, H}, gu_bytes.data(), gu_bytes.size()};
+  flyx_tensor_view tv_down{"down", FLYX_DT_BF16, 3, {E, H, I}, down_w.data(), down_w.size() * 2};
+  flyx_tensor_view tv_head{"head", FLYX_DT_BF16, 2, {V, H}, head_w.data(), head_w.size() * 2};
+  flyx_weight weights[] = {{&tv_embed}, {&tv_norm}, {&tv_router}, {&tv_gu}, {&tv_down}, {&tv_head}};
+  weights[3].activations = FLYX_ACT_Q8;
+
+  flyx_block blocks[3]{};
+  blocks[0].kind = FLYX_BLOCK_EMBED;
+  blocks[0].embed = {H, V, 0, 0, {-1, 0, 0.0, 1e-6}};
+  blocks[1].kind = FLYX_BLOCK_MOE;
+  auto& mb = blocks[1].moe;
+  mb.hidden = H;
+  mb.inter = I;
+  mb.n_experts = E;
+  mb.top_k = 2;
+  mb.gating = 1;
+  mb.norm_weights = 1;
+  mb.route_scale = 1.f;
+  mb.norm_eps = 1e-20f;
+  mb.norm = {1, 0, 0.0, 1e-6};
+  mb.router = 2;
+  mb.router_bias = -1;
+  mb.gate_up = 3;
+  mb.down = 4;
+  mb.post_conv = mb.res_query = mb.sconv = -1;
+  mb.loop_ctrl_down = mb.loop_ctrl_gain = mb.loop_ctrl_forget = -1;
+  blocks[2].kind = FLYX_BLOCK_HEAD;
+  blocks[2].head = {H, V, {1, 0, 0.0, 1e-6}, 5, V, 0.f, 0};
+
+  flyx_model_desc d{};
+  d.hidden = H;
+  d.vocab = V;
+  d.weights = weights;
+  d.n_weights = 6;
+  d.blocks = blocks;
+  d.n_blocks = 3;
+
+  const flyx_backend_api* api = flyx_backend_get_api();
+  auto open_with = [&](const char* opt_str) {
+    flyx_open_options opts{};
+    opts.options = opt_str;
+    opts.gpu_experts_plus_one = flyx_encode_cap(E / 2);
+    flyx_bmodel* m = nullptr;
+    require(api->open(&d, &opts, &m) == 0 && m != nullptr, opt_str);
+    return m;
+  };
+  flyx_bmodel* off = open_with("head_cert=0,blocks=packed,expert_profile=0,expert_hybrid=0");
+  const size_t pinned_off = off->pinned_bytes, host_off = off->host_bytes;
+  api->close(off);
+  flyx_bmodel* on =
+      open_with("head_cert=0,blocks=packed,expert_profile=0,expert_hybrid=1,expert_hybrid_share=50,expert_hybrid_threads=1");
+  const size_t pinned_on = on->pinned_bytes, host_on = on->host_bytes;
+  const bool active = on->offload && on->offload->maps_experts() && on->offload->mapped_experts().hybrid() != nullptr;
+  api->close(on);
+  if (!active) {
+    std::printf("  skip hybrid_share_accounting: host reads on expert pages not supported\n");
+    return;
+  }
+  require(pinned_on == pinned_off + kHybridSlots && host_on == host_off + kHybridSlots,
+          "start_hybrid accounts the kHybridSlots share table in pinned_bytes and host_bytes");
+}
+
+// flyx_moe_block::expert_prior (ABI 66): the backend reads a model-supplied per-expert routing count prior generically
+// for any n_experts (here 32, not 128), places higher-scoring experts on device pages at load, and ignores the prior
+// when expert_profile=0.
+void generic_expert_prior() {
+  if (!vmm_supported() || !expert_pages_supported() || vmm_granularity() > (4u << 20)) {
+    std::printf("  skip generic_expert_prior: the driver maps no expert pages at <= 4 MiB granularity\n");
+    return;
+  }
+  constexpr int H = 256, I = 512, E = 32, V = 64;
+  const std::vector<uint16_t> embed_w(size_t(V) * H, 0);
+  const std::vector<float> norm_w(H, 1.f);
+  const std::vector<uint16_t> router_w(size_t(E) * H, 0);
+  const std::vector<uint16_t> gu_w(size_t(E) * 2 * I * H, 0);
+  const std::vector<uint16_t> down_w(size_t(E) * H * I, 0);
+  const std::vector<uint16_t> head_w(size_t(V) * H, 0);
+  std::array<uint16_t, E> prior{};
+  for (int e = 0; e < E; ++e) prior[size_t(e)] = e < E / 2 ? 1 : 1000;
+
+  flyx_tensor_view tv_embed{"embed", FLYX_DT_BF16, 2, {V, H}, embed_w.data(), embed_w.size() * 2};
+  flyx_tensor_view tv_norm{"norm", FLYX_DT_F32, 1, {H}, norm_w.data(), norm_w.size() * 4};
+  flyx_tensor_view tv_router{"router", FLYX_DT_BF16, 2, {E, H}, router_w.data(), router_w.size() * 2};
+  flyx_tensor_view tv_gu{"gate_up", FLYX_DT_BF16, 3, {E, 2 * I, H}, gu_w.data(), gu_w.size() * 2};
+  flyx_tensor_view tv_down{"down", FLYX_DT_BF16, 3, {E, H, I}, down_w.data(), down_w.size() * 2};
+  flyx_tensor_view tv_head{"head", FLYX_DT_BF16, 2, {V, H}, head_w.data(), head_w.size() * 2};
+  flyx_weight weights[] = {{&tv_embed}, {&tv_norm}, {&tv_router}, {&tv_gu}, {&tv_down}, {&tv_head}};
+
+  flyx_block blocks[3]{};
+  blocks[0].kind = FLYX_BLOCK_EMBED;
+  blocks[0].embed = {H, V, 0, 0, {-1, 0, 0.0, 1e-6}};
+  blocks[1].kind = FLYX_BLOCK_MOE;
+  auto& mb = blocks[1].moe;
+  mb.hidden = H;
+  mb.inter = I;
+  mb.n_experts = E;
+  mb.top_k = 4;
+  mb.gating = 1;
+  mb.norm_weights = 1;
+  mb.route_scale = 1.f;
+  mb.norm_eps = 1e-20f;
+  mb.norm = {1, 0, 0.0, 1e-6};
+  mb.router = 2;
+  mb.router_bias = -1;
+  mb.gate_up = 3;
+  mb.down = 4;
+  mb.post_conv = mb.res_query = mb.sconv = -1;
+  mb.loop_ctrl_down = mb.loop_ctrl_gain = mb.loop_ctrl_forget = -1;
+  mb.expert_prior = prior.data();
+  blocks[2].kind = FLYX_BLOCK_HEAD;
+  blocks[2].head = {H, V, {1, 0, 0.0, 1e-6}, 5, V, 0.f, 0};
+
+  flyx_model_desc d{};
+  d.hidden = H;
+  d.vocab = V;
+  d.weights = weights;
+  d.n_weights = 6;
+  d.blocks = blocks;
+  d.n_blocks = 3;
+
+  const flyx_backend_api* api = flyx_backend_get_api();
+  const auto tmp_dir = std::filesystem::temp_directory_path() / "flyx-loader-test-generic-prior";
+  std::error_code ec;
+  std::filesystem::remove_all(tmp_dir, ec);
+  auto check_residency = [&](const std::string& opt_str, bool want_upper_half_hot, const char* msg) {
+    flyx_open_options opts{};
+    opts.options = opt_str.c_str();
+    opts.gpu_experts_plus_one = flyx_encode_cap(E / 2);
+    flyx_bmodel* m = nullptr;
+    require(api->open(&d, &opts, &m) == 0 && m != nullptr, msg);
+    const auto& f = std::get<MoeBlock>(m->blocks[1]);
+    require(f.mapped != nullptr && f.route_slots != nullptr && f.mapped->resident != nullptr, msg);
+    std::vector<int> slots(E);
+    std::vector<uint8_t> resident(E);
+    CK(cudaMemcpy(slots.data(), f.route_slots, E * sizeof(int), cudaMemcpyDeviceToHost));
+    CK(cudaMemcpy(resident.data(), f.mapped->resident, E * sizeof(uint8_t), cudaMemcpyDeviceToHost));
+    api->close(m);
+    for (int e = 0; e < E; ++e) {
+      const bool hot = resident[size_t(slots[size_t(e)])] != 0;
+      const bool expect = want_upper_half_hot ? (e >= E / 2) : (e < E / 2);
+      require(hot == expect, msg);
+    }
+  };
+  check_residency("head_cert=0,blocks=bf16,expert_profile=" + tmp_dir.string(), true,
+                  "generic 32-expert prior places higher-scoring experts on device pages at load");
+  check_residency("head_cert=0,blocks=bf16,expert_profile=0", false,
+                  "expert_profile=0 ignores model-supplied expert_prior");
+  std::filesystem::remove_all(tmp_dir, ec);
+}
+
+// Multi-plane mapped experts (different payload strides and smaller scale planes): every plane of a layer is sized to
+// cover the same aligned resident slot count so resident() matches actual on-device slots instead of dropping to 0%
+// when a small scale plane's floor(hot * stride / granule) is 0.  Estimate and open agree, set_resident preserves
+// alignment and round-trips bytes, and priced BetweenRequests promotion does not evict scale pages backing hot payload
+// slots.
+void mapped_plane_alignment() {
+  constexpr size_t kGran = 2u << 20;
+  // Pure formula check on Flash-Next UD-IQ1_S geometry (E=512, down payload 475,136 B, gate/up payload 409,600 B,
+  // down scales 16,384 B, gate/up scales 12,800 B).
+  {
+    constexpr size_t E = 512, kDown = 475136, kGu = 409600, kDownS = 16384, kGuS = 12800;
+    const size_t r148 = mapped_layer_resident_slots(kDown, E, 148, kGran);
+    require(r148 == 145, "Flash-Next at hot=148 aligns to 145 resident slots (33 down payload pages)");
+    require(mapped_plane_device_pages((E * kDown + kGran - 1) / kGran, kDown, E, r148, kGran) == 33,
+            "down payload gets 33 device pages for 145 slots");
+    require(mapped_plane_device_pages((E * kGu + kGran - 1) / kGran, kGu, E, r148, kGran) == 29,
+            "gate/up payload gets 29 device pages to cover all 145 slots");
+    require(mapped_plane_device_pages((E * kDownS + kGran - 1) / kGran, kDownS, E, r148, kGran) == 2,
+            "down scales get 2 device pages to cover all 145 slots");
+    require(mapped_plane_device_pages((E * kGuS + kGran - 1) / kGran, kGuS, E, r148, kGran) == 1,
+            "gate/up scales get 1 device page instead of floor=0 so all 145 slots are complete");
+    const size_t r511 = mapped_layer_resident_slots(kDown, E, 511, kGran);
+    const size_t down_pages = (E * kDown + kGran - 1) / kGran;
+    require(r511 < E && mapped_plane_device_pages(down_pages, kDown, E, r511, kGran) < down_pages,
+            "hot=E-1 keeps at least one host page on the widest plane");
+  }
+
+  if (!vmm_supported() || !expert_pages_supported() || vmm_granularity() > kGran) {
+    std::printf("  skip mapped_plane_alignment (GPU): the driver maps no expert pages at <= 2 MiB granularity\n");
+    return;
+  }
+  const size_t gran = vmm_granularity();
+  // Separate gate/up (GGML NVFP4: payload stride 1 MiB, scale stride 128 KiB -> 2 pages at 2 MiB) and BF16 down
+  // (stride 4 MiB -> 64 pages).  At hot=3, floor(3 * 128 KiB / 2 MiB) == 0 and floor(3 * 1 MiB / 2 MiB) == 1, whereas
+  // aligned sizing gives R=3 slots across every plane (down: 6 pages, gate/up payload: 2 pages, gate/up scales: 1).
+  constexpr int H = 2048, I = 1024, E = 32, V = 64;
+  const std::vector<uint16_t> embed_w(size_t(V) * H, 0);
+  const std::vector<float> norm_w(H, 1.f);
+  const std::vector<uint16_t> router_w(size_t(E) * H, 0);
+  const std::vector<uint8_t> nvfp4_w(size_t(E) * I * (H / 64) * 36, 0);
+  const std::vector<uint16_t> down_w(size_t(E) * H * I, 0);
+  const std::vector<uint16_t> head_w(size_t(V) * H, 0);
+  std::array<uint16_t, E> prior{};
+  for (int e = 0; e < E; ++e) prior[size_t(e)] = e >= E / 2 ? 1000 : 1;
+
+  flyx_tensor_view tv_embed{"embed", FLYX_DT_BF16, 2, {V, H}, embed_w.data(), embed_w.size() * 2};
+  flyx_tensor_view tv_norm{"norm", FLYX_DT_F32, 1, {H}, norm_w.data(), norm_w.size() * 4};
+  flyx_tensor_view tv_router{"router", FLYX_DT_BF16, 2, {E, H}, router_w.data(), router_w.size() * 2};
+  flyx_tensor_view tv_gate{"gate", FLYX_DT_GGML_NVFP4, 3, {E, I, H}, nvfp4_w.data(), nvfp4_w.size()};
+  flyx_tensor_view tv_up{"up", FLYX_DT_GGML_NVFP4, 3, {E, I, H}, nvfp4_w.data(), nvfp4_w.size()};
+  flyx_tensor_view tv_down{"down", FLYX_DT_BF16, 3, {E, H, I}, down_w.data(), down_w.size() * 2};
+  flyx_tensor_view tv_head{"head", FLYX_DT_BF16, 2, {V, H}, head_w.data(), head_w.size() * 2};
+  flyx_weight weights[] = {{&tv_embed}, {&tv_norm}, {&tv_router}, {&tv_gate}, {&tv_up}, {&tv_down}, {&tv_head}};
+
+  flyx_block blocks[3]{};
+  blocks[0].kind = FLYX_BLOCK_EMBED;
+  blocks[0].embed = {H, V, 0, 0, {-1, 0, 0.0, 1e-6}};
+  blocks[1].kind = FLYX_BLOCK_MOE;
+  auto& mb = blocks[1].moe;
+  mb.hidden = H;
+  mb.inter = I;
+  mb.n_experts = E;
+  mb.top_k = 2;
+  mb.gating = 1;
+  mb.norm_weights = 1;
+  mb.route_scale = 1.f;
+  mb.norm_eps = 1e-20f;
+  mb.norm = {1, 0, 0.0, 1e-6};
+  mb.router = 2;
+  mb.router_bias = -1;
+  mb.gate_up = -1;
+  mb.separate_gate_up = 1;
+  mb.gate = 3;
+  mb.up = 4;
+  mb.down = 5;
+  mb.post_conv = mb.res_query = mb.sconv = -1;
+  mb.loop_ctrl_down = mb.loop_ctrl_gain = mb.loop_ctrl_forget = -1;
+  blocks[2].kind = FLYX_BLOCK_HEAD;
+  blocks[2].head = {H, V, {1, 0, 0.0, 1e-6}, 6, V, 0.f, 0};
+
+  flyx_model_desc d{};
+  d.hidden = H;
+  d.vocab = V;
+  d.weights = weights;
+  d.n_weights = 7;
+  d.blocks = blocks;
+  d.n_blocks = 3;
+
+  const flyx_backend_api* api = flyx_backend_get_api();
+  const size_t max_stride = size_t(H) * I * sizeof(uint16_t);
+  const size_t expect_r3 = mapped_layer_resident_slots(max_stride, E, 3, gran);
+  const size_t expect_r6 = mapped_layer_resident_slots(max_stride, E, 6, gran);
+  require(expect_r3 == 3 && expect_r6 == 6, "down stride (4 MiB) yields exact resident slot counts at 3 and 6");
+
+  auto read_resident = [](flyx_bmodel* m, std::vector<int>* slots_out) {
+    const auto& f = std::get<MoeBlock>(m->blocks[1]);
+    require(f.mapped != nullptr && f.route_slots != nullptr && f.mapped->resident != nullptr,
+            "separate_gate_up mapped block exposes route_slots and resident");
+    std::vector<uint8_t> res(E);
+    CK(cudaMemcpy(res.data(), f.mapped->resident, E * sizeof(uint8_t), cudaMemcpyDeviceToHost));
+    if (slots_out) {
+      slots_out->resize(E);
+      CK(cudaMemcpy(slots_out->data(), f.route_slots, E * sizeof(int), cudaMemcpyDeviceToHost));
+    }
+    return res;
+  };
+
+  {  // Cold start without a prior: estimate == open, slots 0..R-1 all resident, set_resident preserves alignment.
+    flyx_open_options opts{};
+    opts.options = "head_cert=0,blocks=packed,expert_profile=0,embed=gpu";
+    opts.gpu_experts_plus_one = flyx_encode_cap(3);
+    flyx_load_estimate est{};
+    require(estimate_load(&d, &opts, 0, 0, &est) == 0, "estimate aligned multi-plane mapped model");
+    {
+      BackendOptions bo{};
+      std::string err;
+      require(parse_options(opts.options, &bo, &err), "parse options for aligned bind check");
+      bo.gpu_experts = 3;
+      bo.keep_expert_archive = bo.expert_prefill_min != 0;
+      flyx_bmodel m_bind(std::move(bo));
+      bind(&m_bind, d);
+      require(m_bind.bytes == est.weights_bytes && m_bind.pinned_bytes == est.offload_pinned_bytes &&
+                  m_bind.host_bytes - m_bind.pinned_bytes == est.offload_pageable_bytes,
+              ("aligned multi-plane estimate matches bind() device, pinned and pageable bytes (bytes=" +
+               std::to_string(m_bind.bytes) + "/" + std::to_string(est.weights_bytes) +
+               " pinned=" + std::to_string(m_bind.pinned_bytes) + "/" + std::to_string(est.offload_pinned_bytes) +
+               " page=" + std::to_string(m_bind.host_bytes - m_bind.pinned_bytes) + "/" +
+               std::to_string(est.offload_pageable_bytes) + ")")
+                  .c_str());
+    }
+    flyx_bmodel* m = nullptr;
+    require(api->open(&d, &opts, &m) == 0 && m != nullptr, "open aligned multi-plane mapped model");
+    require(m->pinned_bytes == est.offload_pinned_bytes &&
+                m->host_bytes - m->pinned_bytes == est.offload_pageable_bytes,
+            "aligned multi-plane estimate matches open_model pinned and pageable bytes");
+    const size_t initial_bytes = m->bytes;
+    auto check_prefix = [&](size_t want, const char* msg) {
+      const auto res = read_resident(m, nullptr);
+      size_t count = 0;
+      for (size_t s = 0; s < E; ++s) {
+        require((res[s] != 0) == (s < want), msg);
+        count += res[s] != 0;
+      }
+      require(count == want, msg);
+    };
+    const size_t payload_bytes = max_stride + 2 * (size_t(I) * (H / 64) * 32);
+    const size_t scale_stride = size_t(I) * (H / 64) * 4;
+    check_prefix(expect_r3, "initial hot=3 keeps slots 0..2 resident across every plane (not 0%)");
+    require(m->offload->mapped_experts().measured_read_ms_per_byte() > 0.0,
+            "measure_reads() measures host reads when both payload and scale planes have host pages");
+    require(std::abs(m->offload->mapped_experts().measured_host_bytes() - double(payload_bytes + 2 * scale_stride)) < 1.0,
+            "measure_reads() counts host-resident scale plane bytes alongside payload bytes for cold host slots");
+    flyx_residency_cost cost{};
+    require(api->set_expert_residency(m, 6, &cost) == 0 && cost.pages > 0, "grow residency 3 -> 6");
+    check_prefix(expect_r6, "set_resident(6) keeps slots 0..5 resident across every plane");
+    require(api->set_expert_residency(m, 3, &cost) == 0 && cost.pages > 0 && m->bytes == initial_bytes,
+            "shrink residency 6 -> 3 restores exact initial bytes");
+    check_prefix(expect_r3, "set_resident(3) restores slots 0..2 resident across every plane");
+    api->close(m);
+  }
+
+  {  // Fully-resident small scale plane beside cold payload pages: at hot = gran / 128 KiB + 1 (17 at 2 MiB), both
+     // 2-page NVFP4 scale planes sit 100% on the device while gate/up/down payload planes still hold cold slots.
+     // measure_reads() must classify slots by paging payload planes rather than bailing out with read_ms_per_byte_==0,
+     // and must count only the payload bytes that actually sit in host memory.
+    const size_t payload_bytes = max_stride + 2 * (size_t(I) * (H / 64) * 32);
+    const size_t scale_stride = size_t(I) * (H / 64) * 4;
+    const size_t scale_pages = (size_t(E) * scale_stride + gran - 1) / gran;
+    const size_t hot_full_scale = std::min<size_t>(E - 4, gran / scale_stride + 1);
+    const size_t r_full_scale = mapped_layer_resident_slots(max_stride, E, hot_full_scale, gran);
+    require(mapped_plane_device_pages(scale_pages, scale_stride, E, r_full_scale, gran) == scale_pages,
+            "hot_full_scale places every page of the 2-page scale plane on the device");
+    const size_t down_pages = (size_t(E) * max_stride + gran - 1) / gran;
+    require(mapped_plane_device_pages(down_pages, max_stride, E, r_full_scale, gran) < down_pages,
+            "hot_full_scale keeps cold payload pages on the host");
+    flyx_open_options opts{};
+    opts.options = "head_cert=0,blocks=packed,expert_profile=0,embed=gpu";
+    opts.gpu_experts_plus_one = flyx_encode_cap(int(hot_full_scale));
+    flyx_bmodel* m = nullptr;
+    require(api->open(&d, &opts, &m) == 0 && m != nullptr, "open model with fully-resident 2-page scale plane");
+    const auto res = read_resident(m, nullptr);
+    size_t count = 0;
+    for (size_t s = 0; s < E; ++s) {
+      require((res[s] != 0) == (s < r_full_scale), "fully-resident scale plane preserves prefix slot residency");
+      count += res[s] != 0;
+    }
+    require(count == r_full_scale, "fully-resident scale plane matches expected resident slot count");
+    require(m->offload->mapped_experts().measured_read_ms_per_byte() > 0.0,
+            "measure_reads() still measures host payload reads when small scale planes are 100% resident");
+    require(std::abs(m->offload->mapped_experts().measured_host_bytes() - double(payload_bytes)) < 1.0,
+            "measure_reads() excludes 100% device-resident scale plane bytes from host_bytes");
+    api->close(m);
+  }
+
+  {  // With a prior favoring upper half (e >= 16): promoted slots are complete across all planes, and a subsequent
+     // BetweenRequests promotion does not evict scale pages backing hot payload slots.
+    mb.expert_prior = prior.data();
+    const auto tmp_dir = std::filesystem::temp_directory_path() / "flyx-loader-test-plane-align";
+    std::error_code ec;
+    std::filesystem::remove_all(tmp_dir, ec);
+    const std::string opt_str = "head_cert=0,blocks=packed,expert_profile=" + tmp_dir.string();
+    flyx_open_options opts{};
+    opts.options = opt_str.c_str();
+    opts.gpu_experts_plus_one = flyx_encode_cap(3);
+    flyx_bmodel* m = nullptr;
+    require(api->open(&d, &opts, &m) == 0 && m != nullptr, "open prior-placed multi-plane mapped model");
+    std::vector<int> slots;
+    auto res = read_resident(m, &slots);
+    size_t hot_upper = 0, hot_total = 0;
+    for (int e = 0; e < E; ++e) {
+      if (res[size_t(slots[size_t(e)])] != 0) {
+        ++hot_total;
+        if (e >= E / 2) ++hot_upper;
+      }
+    }
+    require(hot_total == expect_r3 && hot_upper == expect_r3,
+            "prior placement keeps all 3 top-ranked experts complete across payload and scale planes");
+
+    const flyx_node pf_nodes[] = {{FLYX_NODE_RUN, 0, 0, 0}, {FLYX_NODE_RUN, 1, 0, 0}, {FLYX_NODE_RUN, 2, 1, 0}};
+    const flyx_program pf_prog{FLYX_PHASE_PREFILL, 0, 16, 3, pf_nodes, 0, nullptr, 0};
+    const flyx_node rd_nodes[] = {{FLYX_NODE_RUN, 0, 0, 0}, {FLYX_NODE_RUN, 1, 0, 0}, {FLYX_NODE_RUN, 2, 0, 0},
+                                  {FLYX_NODE_ACCEPT, -1, 0, 0}, {FLYX_NODE_COMMIT, -1, 0, 0}};
+    const flyx_program rd_prog{FLYX_PHASE_ROUND, 0, 1, 5, rd_nodes, 0, nullptr, 0};
+    flyx_plan *pf = nullptr, *rd = nullptr;
+    flyx_seq* seq = nullptr;
+    require(api->lower(m, &pf_prog, &pf) == 0 && api->lower(m, &rd_prog, &rd) == 0 &&
+                api->seq_new(m, 32, &seq) == 0 && seq != nullptr,
+            "lower plans and create sequence for BetweenRequests scale-page protection");
+    const std::vector<int32_t> prompt = {1, 2, 3, 4};
+    flyx_gen_params gen{};
+    gen.top_p = 1.f;
+    gen.limit = 16;
+    flyx_round_result r{};
+    require(api->request_boundary(seq, 1) == 0 && api->prefill(pf, seq, prompt.data(), 4, &gen) == 0 &&
+                api->read(seq, &r) == 0 && api->launch(rd, seq, &gen) == 0 && api->read(seq, &r) == 0 &&
+                api->request_boundary(seq, 0) == 0,
+            "run one request through BetweenRequests boundary");
+    res = read_resident(m, nullptr);
+    const size_t after_hot = size_t(std::count_if(res.begin(), res.end(), [](uint8_t v) { return v != 0; }));
+    require(after_hot >= expect_r3, "BetweenRequests promotion does not evict scale pages backing hot experts");
+    // Single-row round plan (width == 0 -> rows == 1) allocates single-row gather scratch when expert_gather=1.
+    require(m->offload->mapped_experts().planned_rows() == 1 && seq->own.gather_rows == 1 &&
+                seq->own.gathered != nullptr,
+            "plain single-row round plan allocates R==1 gather scratch on mapped experts");
+    api->seq_free(seq);
+    // Growing to full residency guarantees zero cold routes and disables single-row gather.
+    flyx_residency_cost full_cost{};
+    require(api->set_expert_residency(m, E, &full_cost) == 0, "grow residency to full E");
+    require(!std::get<MoeBlock>(m->blocks[1]).mapped->gather_for(1),
+            "full residency turns single-row gather off");
+    api->plan_free(rd);
+    api->plan_free(pf);
+    api->close(m);
+    std::filesystem::remove_all(tmp_dir, ec);
+  }
+}
+
+// Single-row banked moe_bank_gate_up and moe_bank_down across packed GGML Q8_0, BF16, and NVFP4 (both fused stacked
+// gate|up and unfused separate projections): splitting routed experts across two banks reproduces the unbanked R==1
+// output bit-for-bit (Gate 4).
+void single_row_bank_and_gather() {
+  constexpr int E = 8, Half = 4, K = 128, I = 64, top_k = 4;
+  flyx_bmodel m;
+  std::vector<float> x_h(K), act_h(size_t(top_k) * I), w_h{0.4f, 0.25f, 0.2f, 0.15f};
+  for (int i = 0; i < K; ++i) x_h[size_t(i)] = float(((i * 19 + 7) % 23) - 11) * 0.125f;
+  for (size_t i = 0; i < act_h.size(); ++i) act_h[i] = float(((i * 13 + 3) % 19) - 9) * 0.125f;
+  const std::vector<int> ids_h{1, 5, 2, 7};
+
+  auto* x_d = m.alloc<float>(K);
+  auto* act_in_d = m.alloc<float>(size_t(top_k) * I);
+  auto* w_d = m.alloc<float>(top_k);
+  auto* ids_d = m.alloc<int>(top_k);
+  auto* ref_gu = m.alloc<float>(size_t(top_k) * 2 * I);
+  auto* bank_gu = m.alloc<float>(size_t(top_k) * 2 * I);
+  auto* ref_down = m.alloc<float>(K);
+  auto* bank_down = m.alloc<float>(K);
+  CK(cudaMemcpy(x_d, x_h.data(), x_h.size() * sizeof(float), cudaMemcpyHostToDevice));
+  CK(cudaMemcpy(act_in_d, act_h.data(), act_h.size() * sizeof(float), cudaMemcpyHostToDevice));
+  CK(cudaMemcpy(w_d, w_h.data(), w_h.size() * sizeof(float), cudaMemcpyHostToDevice));
+  CK(cudaMemcpy(ids_d, ids_h.data(), ids_h.size() * sizeof(int), cudaMemcpyHostToDevice));
+
+  MoeScratch sc{};
+  sc.chunk_rows = 1;
+  sc.max_experts = E;
+  sc.max_top_k = top_k;
+  sc.pairs = m.alloc<int>(top_k);
+  sc.tasks = m.alloc<MoeTask>(top_k);
+  sc.n_tasks = m.alloc<int>(1);
+  sc.down_buf = m.alloc<float>(size_t(top_k) * std::max(2 * I, K));
+  sc.stage_elems = size_t(top_k) * std::max(K, I);
+  auto* staged = m.alloc<uint8_t>(sc.stage_elems * sizeof(bf16));
+  sc.q8_a = reinterpret_cast<int8_t*>(staged);
+  sc.bf16_a = reinterpret_cast<bf16*>(staged);
+  sc.q8_d = m.alloc<float>(sc.stage_elems / 32);
+  sc.q8_s = m.alloc<float>(sc.stage_elems / 16);
+
+  const BankRange lo{0, Half}, hi{Half, Half};
+  auto check_equal = [](const float* a, const float* b, size_t n, const char* msg) {
+    CK(cudaDeviceSynchronize());
+    std::vector<uint32_t> ah(n), bh(n);
+    CK(cudaMemcpy(ah.data(), a, n * sizeof(uint32_t), cudaMemcpyDeviceToHost));
+    CK(cudaMemcpy(bh.data(), b, n * sizeof(uint32_t), cudaMemcpyDeviceToHost));
+    require(ah == bh, msg);
+  };
+
+  auto check_mat = [&](const ExpertMat& full, const ExpertMat& lo_m, const ExpertMat& hi_m,
+                       const ExpertMat& down_full, const ExpertMat& down_lo, const ExpertMat& down_hi, bool fuse_act,
+                       const Launch& L, const char* label) {
+    const int ld = fuse_act ? I : full.N;
+    CK(cudaMemset(ref_gu, 0xcd, size_t(top_k) * ld * sizeof(float)));
+    CK(cudaMemset(bank_gu, 0xcd, size_t(top_k) * ld * sizeof(float)));
+    moe_gate_up(x_d, K, full, ids_d, 1, top_k, I, K, 0.f, 0.f, fuse_act, ref_gu, ld, &sc, L);
+    moe_bank_gate_up(x_d, K, lo_m, ids_d, 1, top_k, I, K, 0.f, 0.f, fuse_act, bank_gu, ld, &sc, L, false, nullptr, lo);
+    moe_bank_gate_up(x_d, K, hi_m, ids_d, 1, top_k, I, K, 0.f, 0.f, fuse_act, bank_gu, ld, &sc, L, false, nullptr, hi);
+    check_equal(ref_gu, bank_gu, size_t(top_k) * ld, label);
+
+    CK(cudaMemset(ref_down, 0, K * sizeof(float)));
+    CK(cudaMemset(bank_down, 0, K * sizeof(float)));
+    moe_down(act_in_d, I, down_full, ids_d, w_d, 1, top_k, K, I, ref_down, K, false, &sc, L);
+    CK(cudaMemset(sc.down_buf, 0xcd, size_t(top_k) * K * sizeof(float)));
+    moe_bank_down(act_in_d, I, down_lo, ids_d, w_d, 1, top_k, K, I, bank_down, K, false, &sc, L, nullptr, 0,
+                  {lo, true});
+    moe_bank_down(act_in_d, I, down_hi, ids_d, w_d, 1, top_k, K, I, bank_down, K, false, &sc, L, nullptr, 0,
+                  {hi, true});
+    moe_sum_slots(sc.down_buf, w_d, 1, top_k, K, bank_down, false, L.st);
+    check_equal(ref_down, bank_down, K, label);
+  };
+
+  KernelOptions kopt{};
+  Launch L{nullptr, nullptr, &kopt, nullptr, nullptr};
+  L.round_rows = true;
+
+  // 1) Packed GGML Q8_0 (DIRECT_R1 bank filtering).
+  {
+    auto make_q8 = [&](int N, int Kdim) {
+      const size_t blocks = size_t(E) * N * (Kdim / 32);
+      std::vector<uint8_t> data(blocks * 32);
+      std::vector<uint16_t> scales(blocks);
+      for (size_t i = 0; i < data.size(); ++i) data[i] = uint8_t(int((i * 29 + 5) % 15) - 7);
+      for (size_t i = 0; i < scales.size(); ++i) scales[i] = 0x3800;  // fp16 0.5
+      ExpertMat w{};
+      w.n_experts = E;
+      w.N = N;
+      w.blk.dtype = FLYX_DT_GGML_Q8_0;
+      w.blk.rows = E * N;
+      w.blk.q8 = true;
+      auto* d_data = m.alloc<uint8_t>(data.size());
+      auto* d_scales = m.alloc<uint16_t>(scales.size());
+      CK(cudaMemcpy(d_data, data.data(), data.size(), cudaMemcpyHostToDevice));
+      CK(cudaMemcpy(d_scales, scales.data(), scales.size() * sizeof(uint16_t), cudaMemcpyHostToDevice));
+      w.blk.data = d_data;
+      w.blk.scales = d_scales;
+      ExpertMat lo_m = w, hi_m = w;
+      lo_m.n_experts = hi_m.n_experts = Half;
+      lo_m.blk.rows = hi_m.blk.rows = Half * N;
+      hi_m.blk.data += (data.size() / E) * Half;
+      hi_m.blk.scales += (scales.size() / E) * Half;
+      return std::tuple<ExpertMat, ExpertMat, ExpertMat>{w, lo_m, hi_m};
+    };
+    auto [d_full, d_lo, d_hi] = make_q8(K, I);
+    auto [g_sep, g_sep_lo, g_sep_hi] = make_q8(I, K);
+    check_mat(g_sep, g_sep_lo, g_sep_hi, d_full, d_lo, d_hi, false, L, "R==1 banked Q8_0 separate matches unbanked");
+    auto [g_stk, g_stk_lo, g_stk_hi] = make_q8(2 * I, K);
+    check_mat(g_stk, g_stk_lo, g_stk_hi, d_full, d_lo, d_hi, true, L, "R==1 banked Q8_0 stacked matches unbanked");
+  }
+
+  // 2) BF16 (grouped bank path at R==1).
+  {
+    auto make_bf16 = [&](int N, int Kdim) {
+      const size_t n = size_t(E) * N * Kdim;
+      std::vector<uint16_t> data(n);
+      for (size_t i = 0; i < n; ++i) {
+        const float v = float(((i * 17 + 11) % 13) - 6) * 0.0625f;
+        uint32_t bits = 0;
+        std::memcpy(&bits, &v, 4);
+        data[i] = uint16_t(bits >> 16);
+      }
+      ExpertMat w{};
+      w.n_experts = E;
+      w.N = N;
+      auto* d_w = m.alloc<bf16>(n);
+      CK(cudaMemcpy(d_w, data.data(), n * sizeof(uint16_t), cudaMemcpyHostToDevice));
+      w.w = d_w;
+      ExpertMat lo_m = w, hi_m = w;
+      lo_m.n_experts = hi_m.n_experts = Half;
+      hi_m.w += (n / E) * Half;
+      return std::tuple<ExpertMat, ExpertMat, ExpertMat>{w, lo_m, hi_m};
+    };
+    auto [d_full, d_lo, d_hi] = make_bf16(K, I);
+    auto [g_sep, g_sep_lo, g_sep_hi] = make_bf16(I, K);
+    check_mat(g_sep, g_sep_lo, g_sep_hi, d_full, d_lo, d_hi, false, L, "R==1 banked BF16 separate matches unbanked");
+    auto [g_stk, g_stk_lo, g_stk_hi] = make_bf16(2 * I, K);
+    check_mat(g_stk, g_stk_lo, g_stk_hi, d_full, d_lo, d_hi, true, L, "R==1 banked BF16 stacked matches unbanked");
+  }
+
+  // 3) NVFP4 (grouped MMA and vec paths at R==1).
+  {
+    auto make_nvfp4 = [&](int N, int Kdim) {
+      const size_t qn = size_t(E) * N * (Kdim / 2);
+      const size_t sn = size_t(E) * N * (Kdim / 16);
+      std::vector<uint8_t> q(qn), s(sn, 0x38);  // fp8 e4m3 0.5
+      for (size_t i = 0; i < qn; ++i) q[i] = uint8_t(((i * 31 + 3) & 0x77));
+      std::vector<float> rs(E, 1.0f);
+      ExpertMat w{};
+      w.n_experts = E;
+      w.N = N;
+      auto* d_q = m.alloc<uint8_t>(qn);
+      auto* d_s = m.alloc<uint8_t>(sn);
+      auto* d_rs = m.alloc<float>(E);
+      CK(cudaMemcpy(d_q, q.data(), qn, cudaMemcpyHostToDevice));
+      CK(cudaMemcpy(d_s, s.data(), sn, cudaMemcpyHostToDevice));
+      CK(cudaMemcpy(d_rs, rs.data(), size_t(E) * sizeof(float), cudaMemcpyHostToDevice));
+      w.q = d_q;
+      w.s = d_s;
+      w.rs = d_rs;
+      ExpertMat lo_m = w, hi_m = w;
+      lo_m.n_experts = hi_m.n_experts = Half;
+      hi_m.q += (qn / E) * Half;
+      hi_m.s += (sn / E) * Half;
+      hi_m.rs += Half;
+      return std::tuple<ExpertMat, ExpertMat, ExpertMat>{w, lo_m, hi_m};
+    };
+    auto [d_full, d_lo, d_hi] = make_nvfp4(K, I);
+    auto [g_sep, g_sep_lo, g_sep_hi] = make_nvfp4(I, K);
+    auto [g_stk, g_stk_lo, g_stk_hi] = make_nvfp4(2 * I, K);
+    for (bool vec : {false, true}) {
+      kopt.moe_vec = vec;
+      check_mat(g_sep, g_sep_lo, g_sep_hi, d_full, d_lo, d_hi, false, L,
+                vec ? "R==1 banked NVFP4 vec separate matches unbanked"
+                    : "R==1 banked NVFP4 mma separate matches unbanked");
+      check_mat(g_stk, g_stk_lo, g_stk_hi, d_full, d_lo, d_hi, true, L,
+                vec ? "R==1 banked NVFP4 vec stacked matches unbanked"
+                    : "R==1 banked NVFP4 mma stacked matches unbanked");
+    }
+  }
+}
+
+// A page move the driver refuses part way (WDDM does, now and then): each remap of exchange_expert_backing,
+// relocate_expert_page and replace_expert_view_page refused in turn throws PageMoveRefused with the handles as before
+// the call; remap_expert_page then maps each page as those handles say, its bytes where they were; the same move again,
+// unrefused, goes through.
+void page_move_faults() {
+  const size_t gran = vmm_granularity();
+  DevicePieces first, second;  // page 0 device memory, page 1 host memory
+  auto* a = static_cast<uint8_t*>(expert_pages(2 * gran, gran, &first));
+  auto* b = static_cast<uint8_t*>(expert_pages(2 * gran, gran, &second));
+  if (!a || !b) {
+    std::printf("  skip page move faults: the driver maps no expert pages\n");
+    return;
+  }
+  std::vector<uint8_t> bytes(gran);
+  auto fill = [&](uint8_t* p, int v) {
+    CK(cudaMemset(p, v, gran));
+    CK(cudaDeviceSynchronize());
+  };
+  auto reads = [&](const uint8_t* p, int v) {
+    CK(cudaMemcpy(bytes.data(), p, gran, cudaMemcpyDeviceToHost));
+    return std::all_of(bytes.begin(), bytes.end(), [&](uint8_t x) { return x == v; });
+  };
+  auto refused = [](auto&& move) {
+    try {
+      move();
+    } catch (const PageMoveRefused&) {
+      vmm_fault_for_test(0, 0, 0);
+      return true;
+    }
+    vmm_fault_for_test(0, 0, 0);
+    return false;
+  };
+  constexpr int kRefusal = CUDA_ERROR_OUT_OF_MEMORY;
+  fill(a, 0x45);
+  fill(b, 0x11);
+  fill(b + gran, 0x98);
+  for (int call = 1; call <= 6; ++call) {  // two unmaps, two maps, two grants
+    const auto device = first.handles[0], host = second.handles[1];
+    vmm_fault_for_test(call, 1, kRefusal);
+    require(refused([&] { exchange_expert_backing(first, 0, second, 1); }) && first.handles[0] == device &&
+                second.handles[1] == host,
+            "a refused exchange keeps both handles");
+    require(remap_expert_page(first, 0, device) && remap_expert_page(second, 1, host) && reads(a, 0x45) &&
+                reads(b + gran, 0x98),
+            "the pages of a refused exchange mapped back read their bytes");
+  }
+  exchange_expert_backing(first, 0, second, 1);
+  require(reads(a, 0x98) && reads(b + gran, 0x45), "the exchange, unrefused, swaps the backings");
+  fill(a + gran, 0x33);
+  for (int call = 1; call <= 5; ++call) {  // the staging address's map and grant, the page's unmap, map and grant
+    const auto host = first.handles[1];
+    vmm_fault_for_test(call, 1, kRefusal);
+    require(refused([&] { relocate_expert_page(first, 1, true); }) && first.handles[1] == host,
+            "a refused relocation keeps the page's handle");
+    require(remap_expert_page(first, 1, host) && reads(a + gran, 0x33), "a refused relocation's page mapped back");
+  }
+  const auto host = first.handles[1];
+  relocate_expert_page(first, 1, true);
+  require(first.handles[1] != host && reads(a + gran, 0x33), "the relocation, unrefused, keeps the page's bytes");
+  DevicePieces view;
+  auto* v = static_cast<uint8_t*>(expert_page_view({first.handles[0], first.handles[1]}, &view));
+  require(v != nullptr, "a view of the pages");
+  for (int call = 1; call <= 3; ++call) {  // the view page's unmap, map and grant
+    vmm_fault_for_test(call, 1, kRefusal);
+    require(refused([&] { replace_expert_view_page(view, 0, second.handles[0]); }), "a refused view page");
+    require(remap_expert_page(view, 0, first.handles[0]) && reads(v, 0x98), "a refused view page mapped back");
+  }
+  replace_expert_view_page(view, 0, second.handles[0]);
+  require(reads(v, 0x11) && reads(v + gran, 0x33), "the view page, unrefused, reads its new backing");
+}
+
+// WDDM refuses a page remap now and then (vmm_fault_for_test injects it here): a refused page move at a request
+// boundary leaves the pages where they were, mapped again from the backend's tables, and the request goes on with them;
+// later request boundaries move pages again (the next one, then after 1, 3 ... more).  Every request's tokens match a
+// load where every move went through.  expert_move_pairs_for_test(1) forces at least one page pair per boundary so the
+// refusal and later recovery run even on a tiny model whose short replies would otherwise repay no move.
+void refused_page_moves() {
+  if (!vmm_supported() || !expert_pages_supported()) {
+    std::printf("  skip refused page moves: the driver maps no expert pages\n");
+    return;
+  }
+  constexpr int H = 256, I = 512, E = 8, V = 64;
+  auto make_bf16 = [](size_t n, uint32_t seed) {
+    std::vector<uint16_t> v(n);
+    uint32_t s = seed;
+    for (size_t i = 0; i < n; ++i) {
+      s = s * 1664525u + 1013904223u;
+      const float x = (float(int32_t(s >> 8) & 0xFFFF) / 32768.f - 1.f) * 0.25f;
+      uint32_t bits = 0;
+      std::memcpy(&bits, &x, sizeof(bits));
+      v[i] = uint16_t(bits >> 16);
+    }
+    return v;
+  };
+  const auto embed_w = make_bf16(size_t(V) * H, 101u);
+  const std::vector<float> norm_w(H, 1.f);
+  const auto router_w = make_bf16(size_t(E) * H, 202u);
+  const auto gu_w = make_bf16(size_t(E) * 2 * I * H, 303u);   // 4 MiB (2 VMM granules)
+  const auto down_w = make_bf16(size_t(E) * H * I, 404u);     // 2 MiB (1 VMM granule)
+  const auto head_w = make_bf16(size_t(V) * H, 505u);
+  flyx_tensor_view tv_embed{"embed", FLYX_DT_BF16, 2, {V, H}, embed_w.data(), embed_w.size() * 2};
+  flyx_tensor_view tv_norm{"norm", FLYX_DT_F32, 1, {H}, norm_w.data(), norm_w.size() * 4};
+  flyx_tensor_view tv_router{"router", FLYX_DT_BF16, 2, {E, H}, router_w.data(), router_w.size() * 2};
+  flyx_tensor_view tv_gu{"gate_up", FLYX_DT_BF16, 3, {E, 2 * I, H}, gu_w.data(), gu_w.size() * 2};
+  flyx_tensor_view tv_down{"down", FLYX_DT_BF16, 3, {E, H, I}, down_w.data(), down_w.size() * 2};
+  flyx_tensor_view tv_head{"head", FLYX_DT_BF16, 2, {V, H}, head_w.data(), head_w.size() * 2};
+  flyx_weight weights[] = {{&tv_embed}, {&tv_norm}, {&tv_router}, {&tv_gu}, {&tv_down}, {&tv_head}};
+
+  flyx_block blocks[3]{};
+  blocks[0].kind = FLYX_BLOCK_EMBED;
+  blocks[0].embed = {H, V, 0, 0, {-1, 0, 0.0, 1e-6}};
+  blocks[1].kind = FLYX_BLOCK_MOE;
+  auto& mb = blocks[1].moe;
+  mb.hidden = H;
+  mb.inter = I;
+  mb.n_experts = E;
+  mb.top_k = 2;
+  mb.gating = 1;
+  mb.norm_weights = 1;
+  mb.route_scale = 1.f;
+  mb.norm_eps = 1e-20f;
+  mb.norm = {1, 0, 0.0, 1e-6};
+  mb.router = 2;
+  mb.router_bias = -1;
+  mb.gate_up = 3;
+  mb.down = 4;
+  mb.post_conv = mb.res_query = mb.sconv = -1;
+  mb.loop_ctrl_down = mb.loop_ctrl_gain = mb.loop_ctrl_forget = -1;
+  blocks[2].kind = FLYX_BLOCK_HEAD;
+  blocks[2].head = {H, V, {1, 0, 0.0, 1e-6}, 5, V, 0.f, 0};
+
+  flyx_model_desc d{};
+  d.hidden = H;
+  d.vocab = V;
+  d.weights = weights;
+  d.n_weights = 6;
+  d.blocks = blocks;
+  d.n_blocks = 3;
+
+  const flyx_node pf_nodes[] = {{FLYX_NODE_RUN, 0, 0, 0}, {FLYX_NODE_RUN, 1, 0, 0}, {FLYX_NODE_RUN, 2, 1, 0}};
+  const flyx_program pf_prog{FLYX_PHASE_PREFILL, 0, 32, 3, pf_nodes, 0, nullptr, 0};
+  const flyx_node rd_nodes[] = {{FLYX_NODE_RUN, 0, 0, 0}, {FLYX_NODE_RUN, 1, 0, 0}, {FLYX_NODE_RUN, 2, 0, 0},
+                                {FLYX_NODE_ACCEPT, -1, 0, 0}, {FLYX_NODE_COMMIT, -1, 0, 0}};
+  const flyx_program rd_prog{FLYX_PHASE_ROUND, 0, 1, 5, rd_nodes, 0, nullptr, 0};
+
+  std::vector<int32_t> p0(16), p1(16);
+  for (int i = 0; i < 16; ++i) {
+    p0[i] = (i * 5 + 3) % V;
+    p1[i] = (i * 11 + 7) % V;
+  }
+
+  const flyx_backend_api* api = flyx_backend_get_api();
+  auto run_all = [&](bool inject, int* fault_calls) {
+    struct Guard {
+      ~Guard() {
+        expert_move_pairs_for_test(0);
+        vmm_fault_for_test(0, 0, 0);
+      }
+    } guard;
+    flyx_open_options opts{};
+    opts.options = "head_cert=0,blocks=bf16,expert_profile=0";
+    opts.gpu_experts_plus_one = flyx_encode_cap(4);
+    flyx_bmodel* m = nullptr;
+    require(api->open(&d, &opts, &m) == 0 && m != nullptr, "open tiny MoE model for refused_page_moves");
+    flyx_plan *pf = nullptr, *rd = nullptr;
+    flyx_seq* seq = nullptr;
+    auto cleanup = [&]() {
+      if (seq) api->seq_free(seq);
+      if (rd) api->plan_free(rd);
+      if (pf) api->plan_free(pf);
+      if (m) api->close(m);
+    };
+    try {
+      require(api->lower(m, &pf_prog, &pf) == 0 && api->lower(m, &rd_prog, &rd) == 0, "lower prefill and round plans");
+      require(api->seq_new(m, 64, &seq) == 0 && seq != nullptr, "allocate sequence for refused_page_moves");
+      if (inject) {
+        expert_move_pairs_for_test(1);
+        vmm_fault_for_test(1, 2, CUDA_ERROR_OUT_OF_MEMORY);
+      }
+      std::vector<int32_t> out;
+      for (int k = 0; k < 6; ++k) {
+        const auto& prompt = k % 2 ? p1 : p0;
+        require(api->request_boundary(seq, 1) == 0, "request_boundary begin");
+        require(api->rewind(seq, 0, 0) >= 0, "rewind sequence between requests");
+        flyx_gen_params gen{};
+        gen.top_p = 1.f;
+        gen.limit = 64;
+        require(api->prefill(pf, seq, prompt.data(), int32_t(prompt.size()), &gen) == 0, "prefill request");
+        flyx_round_result r{};
+        require(api->read(seq, &r) == 0 && r.n_tokens == 1, "read prefill token");
+        out.push_back(r.tokens[0]);
+        for (int step = 0; step < 6; ++step) {
+          require(api->launch(rd, seq, &gen) == 0, "launch decode round");
+          require(api->read(seq, &r) == 0 && r.n_tokens == 1, "read decode token");
+          out.push_back(r.tokens[0]);
+        }
+        require(api->request_boundary(seq, 0) == 0, "request_boundary end");
+      }
+      if (fault_calls) *fault_calls = vmm_fault_calls_for_test();
+      cleanup();
+      return out;
+    } catch (...) {
+      cleanup();
+      throw;
+    }
+  };
+
+  const auto want = run_all(false, nullptr);
+  int calls = 0;
+  const auto got = run_all(true, &calls);
+  require(got == want, "six requests with refused page moves match reference tokens bit for bit");
+  require(calls >= 8, "first two page-move calls refused and a later request boundary exchanged pages");
+}
+
+// The host-page probe (expert_pages_supported) refused by the driver: a model whose experts all stay on the device
+// never probes, and one with cold experts plans the CPU path with the refusal as its reason; neither load fails.
+// Before, the probe's exception failed every CUDA load ("out of host memory: 2 MiB of experts"), dense ones too, and
+// the probe ran again at each.  A refusal for want of host memory is probed again at later calls, three refusals in all,
+// then kept.  The probe's answer is the process's: a run of its own (cuda_loader_test probe-refused).
+int probe_refused_main() {
+  CK(cudaSetDevice(0));
+  constexpr int e = 2, k = 256;
+  std::vector<uint8_t> data(e * 2 * k * 272);
+  flyx_tensor_view gu{"gate_up", FLYX_DT_GGML_Q8_0, 3, {e, 2 * k, k}, data.data(), data.size()};
+  flyx_tensor_view down{"down", FLYX_DT_GGML_Q8_0, 3, {e, k, k}, data.data(), data.size() / 2};
+  flyx_tensor_view router{"router", FLYX_DT_BF16, 2, {e, k}, data.data(), e * k * 2};
+  flyx_weight weights[] = {{&gu}, {&down}, {&router}};
+  weights[0].activations = weights[1].activations = FLYX_ACT_Q8;
+  flyx_block b{};
+  b.kind = FLYX_BLOCK_MOE;
+  b.moe.hidden = b.moe.inter = k;
+  b.moe.n_experts = e;
+  b.moe.top_k = 2;
+  b.moe.router = 2;
+  b.moe.router_bias = -1;
+  b.moe.down = 1;
+  flyx_model_desc d{};
+  d.weights = weights;
+  d.n_weights = 3;
+  d.blocks = &b;
+  d.n_blocks = 1;
+  flyx_open_options opts{};
+  opts.options = "blocks=packed";
+  vmm_fault_for_test(1, 1 << 20, CUDA_ERROR_OUT_OF_MEMORY);  // every host page of experts refused
+  opts.gpu_experts_plus_one = flyx_encode_cap(e);
+  flyx_load_estimate resident{};
+  require(estimate_load(&d, &opts, 0, 0, &resident) == 0 && resident.cpu_experts == 0 &&
+              vmm_fault_calls_for_test() == 0,
+          "every expert on the device: no probe (its first host page would be the first driver call counted), the "
+          "estimate as ever");
+  // Gate and up stored apart (Qwen4Exp's), every expert on the device: no probe either; the experts still an axis the
+  // fit may take.
+  flyx_tensor_view gate{"gate", FLYX_DT_GGML_Q8_0, 3, {e, k, k}, data.data(), data.size() / 2};
+  flyx_tensor_view up{"up", FLYX_DT_GGML_Q8_0, 3, {e, k, k}, data.data(), data.size() / 2};
+  flyx_weight apart[] = {{&gate}, {&up}, {&down}, {&router}};
+  apart[0].activations = apart[1].activations = apart[2].activations = FLYX_ACT_Q8;
+  flyx_block sb = b;
+  sb.moe.separate_gate_up = 1;
+  sb.moe.gate = 0;
+  sb.moe.up = 1;
+  sb.moe.gate_up = -1;
+  sb.moe.down = 2;
+  sb.moe.router = 3;
+  flyx_model_desc sd = d;
+  sd.weights = apart;
+  sd.n_weights = 4;
+  sd.blocks = &sb;
+  flyx_load_estimate separate{};
+  require(estimate_load(&sd, &opts, 0, 0, &separate) == 0 && separate.experts_per_layer == e &&
+              vmm_fault_calls_for_test() == 0,
+          "gate and up apart, every expert on the device: no probe, the experts an axis");
+  opts.gpu_experts_plus_one = flyx_encode_cap(1);
+  flyx_load_estimate cold{};
+  require(estimate_load(&d, &opts, 0, 0, &cold) == 0, "cold experts, the probe refused: the estimate, no error");
+  const std::string why = expert_pages_refusal();
+  require(!vmm_supported() || why.find("refused a host-backed page of experts: out of host memory") != std::string::npos,
+          ("the refusal kept as the reason: " + why).c_str());
+  // The host short every time: probed again at each later call up to three refusals in all, then kept: no mapped
+  // experts once the host has room again either.  (The reason asked does not probe again.)
+  require(!expert_pages_supported() && !expert_pages_supported(), "refused again at later calls");
+  require(!vmm_supported() || vmm_fault_calls_for_test() == 3,
+          "three probes: the cold estimate's and these two (none for the resident estimates or the reasons)");
+  vmm_fault_for_test(0, 0, 0);
+  require(!expert_pages_supported(), "three refusals for want of host memory: kept, the host's room back or not");
+  std::printf("cuda_loader_test probe-refused: %s\n", why.c_str());
+  return 0;
+}
+
+// The host-page probe refused once for want of host memory (another program's, for a moment): no mapped experts at that
+// call, the probe again at the next, which maps them.  Before, the first refusal was kept for the process's life: every
+// later load took the CPU path.  A run of its own (cuda_loader_test probe-retry).
+int probe_retry_main() {
+  CK(cudaSetDevice(0));
+  if (!vmm_supported()) {
+    std::printf("  skip probe retry: the driver maps no memory\n");
+    return 0;
+  }
+  vmm_fault_for_test(1, 1, CUDA_ERROR_OUT_OF_MEMORY);  // the first host page of experts refused, once
+  const bool first = expert_pages_supported();
+  const std::string why = expert_pages_refusal();
+  vmm_fault_for_test(0, 0, 0);
+  const bool second = expert_pages_supported();
+  require(!first && why.find("out of host memory") != std::string::npos && second && expert_pages_refusal().empty(),
+          ("a probe refused for host memory once: probed again at the next call, which maps expert pages (" + why +
+           ")").c_str());
+  return 0;
+}
+
+// A sticky error (a kernel's illegal address): fail_exception tells it by the device, not by its message, latches it
+// for the process, and from then on every call that touches the device answers FLYX_ERR_DEVICE naming the first
+// error, memory() among them; an error the context does not keep (a refused allocation) does neither.  The context
+// stays broken: the last check of a run of its own (cuda_loader_test sticky).
+int sticky_main() {
+  CK(cudaSetDevice(0));
+  void* huge = nullptr;
+  require(cudaMalloc(&huge, size_t(1) << 50) != cudaSuccess, "a refused allocation");
+  require(fail_exception(CudaError("cudaMalloc: out of memory"), "test: ") == -1 && !device_lost(),
+          "an error the context does not keep: -1, nothing latched");
+  uint8_t* src = nullptr;
+  CK(cudaMalloc(&src, 4096));
+  copy_page_bytes(reinterpret_cast<void*>(uintptr_t(0x1000)), src, 4096, nullptr);
+  const cudaError_t e = cudaDeviceSynchronize();
+  require(e != cudaSuccess, "a copy to an illegal address faults");
+  const int rc = fail_exception(CudaError(std::string("cudaStreamSynchronize: ") + cudaGetErrorString(e)), "test: ");
+  require(rc == FLYX_ERR_DEVICE && device_lost() && g_error.find("restart flyx") != std::string::npos &&
+              g_error.find("cudaStreamSynchronize") != std::string::npos,
+          "a sticky error: FLYX_ERR_DEVICE, latched, the message naming the first error and the restart");
+  const std::string first = g_error;
+  flyx_bmodel m;
+  flyx_memory_info info{};
+  require(memory(&m, &info) == FLYX_ERR_DEVICE && g_error == first, "memory() answers it, the same message");
+  require(fail_exception(std::runtime_error("a later failure"), "test: ") == FLYX_ERR_DEVICE && g_error == first,
+          "a later failure: the first error's message");
+  std::printf("cuda_loader_test sticky: %s\n", first.c_str());
+  return 0;
 }
 
 void residual_query_extent() {
@@ -306,8 +1515,9 @@ void strata_session(flyx_seq* s, int cap, int device_positions, int hosted) {
 // one with one copy in host memory; one buffer without stage_ahead.
 void copy_ring_shapes() {
   const int cap = (1 << 20) + 64;
-  flyx_bmodel m;
-  m.opt.strata_copy_chunks = 16;
+  BackendOptions chunks;
+  chunks.strata_copy_chunks = 16;
+  flyx_bmodel m(chunks);
   flyx_seq s;
   strata_session(&s, cap, 0, 4);
   copy_ring_geometry(&m, &s);
@@ -327,12 +1537,15 @@ void copy_ring_shapes() {
   strata_session(&s, cap, 0, 1);
   copy_ring_geometry(&m, &s);
   require(s.copy_ring == 1, "whole copies, one in host memory: one buffer");
-  m.opt.kernels.stage_ahead = false;
+  BackendOptions unstaged = chunks;
+  unstaged.kernels.stage_ahead = false;
+  flyx_bmodel n(unstaged);
+  n.wide_round = true;
   strata_session(&s, cap, 0, 4);
-  copy_ring_geometry(&m, &s);
+  copy_ring_geometry(&n, &s);
   require(s.copy_ring == 1, "without stage_ahead one buffer, copied by the attention's stream");
-  m.wide_round = false;
-  copy_ring_geometry(&m, &s);
+  n.wide_round = false;
+  copy_ring_geometry(&n, &s);
   require(s.copy_chunks_cap == 16 && s.copy_ring == 1, "chunks without stage_ahead: one buffer");
   require(copy_chunk_positions(1 << 20, 32, 64) == copy_chunk_positions(1 << 20, 32, 32),
           "no more chunks than the scan's splits");
@@ -378,33 +1591,119 @@ void copy_ring_auto() {
 // was counted at: 2 kernels a chunk past the first and, staged ahead, 2 branches a chunk (the graph's first 128 KiB,
 // each other 6 KiB); a stage kernel a chunk more without DMA; its DMA's copies from host memory nothing.
 void graph_room_hosted() {
-  flyx_bmodel m;
-  m.opt.graphs = true;
-  m.graph_prices = graph_prices(120);
-  flyx_plan round{};
-  plan_lowered(&m, &round);
-  plan_counted(&m, &round, size_t(1) << 20);
-  flyx_seq s;
-  s.dry = true;
-  s.m = &m;
-  s.kv_method = FLYX_KV_STRATA;
-  s.copies = 8;
-  s.copy_chunks_cap = 16;
-  const size_t resident = graph_keep(s);
-  require(resident == (size_t(1) << 20) + (kGraphHeadNodes + kStrataNodes * 8) * m.graph_prices.kernel,
-          "copies on the GPU: the plan's count, other heads and the copies' scans");
-  s.copy_host = 8;
-  const size_t forks = 2 * 8 * 16, kernel = m.graph_prices.kernel;
-  const size_t hosted = graph_keep(s);
-  require(hosted - resident == 2 * 8 * 15 * kernel + kGraphForkBytes + (forks - 1) * kGraphForkMoreBytes,
-          "8 copies in host memory, 16 chunks each: their scans and copies, and their branches");
-  m.opt.stage_dma = false;
-  require(graph_keep(s) - hosted == 8 * 16 * kernel, "without DMA a stage kernel a chunk");
-  m.opt.stage_dma = true;
-  m.opt.kernels.stage_ahead = false;
-  require(hosted - graph_keep(s) == kGraphForkBytes + (forks - 1) * kGraphForkMoreBytes,
-          "nothing staged ahead: no branches");
-  forget_graphs(&m, &round);
+  // The room for a session of 8 copies, `host` of them in host memory, on a model of `options` with one counted plan.
+  auto keep = [](BackendOptions options, int cc, int host) {
+    options.graphs = true;
+    flyx_bmodel m(options);
+    m.graph_prices = graph_prices(cc);
+    flyx_plan round{};
+    plan_lowered(&m, &round);
+    plan_counted(&m, &round, size_t(1) << 20);
+    flyx_seq s;
+    s.dry = true;
+    s.m = &m;
+    s.kv_method = FLYX_KV_STRATA;
+    s.copies = 8;
+    s.copy_chunks_cap = 16;
+    s.copy_host = host;
+    const size_t bytes = graph_keep(s);
+    forget_graphs(&m, &round);
+    return bytes;
+  };
+  const BackendOptions staged;
+  for (int cc : {86, 120}) {
+    const size_t resident = keep(staged, cc, 0), kernel = graph_prices(cc).kernel;
+    require(resident == (size_t(1) << 20) + (kGraphHeadNodes + kStrataNodes * 8) * kernel,
+            "copies on the GPU: the plan's count, other heads and the copies' scans");
+    const size_t forks = 2 * 8 * 16;
+    const size_t hosted = keep(staged, cc, 8);
+    require(hosted - resident == 2 * 8 * 15 * kernel + kGraphForkBytes + (forks - 1) * kGraphForkMoreBytes,
+            "8 copies in host memory, 16 chunks each: their scans and copies, and their branches");
+    BackendOptions no_dma = staged;
+    no_dma.stage_dma = false;
+    require(keep(no_dma, cc, 8) - hosted == 8 * 16 * kernel, "without DMA a stage kernel a chunk");
+    BackendOptions unstaged = staged;
+    unstaged.stage_dma = true;
+    unstaged.kernels.stage_ahead = false;
+    require(hosted - keep(unstaged, cc, 8) == kGraphForkBytes + (forks - 1) * kGraphForkMoreBytes,
+            "nothing staged ahead: no branches");
+  }
+  // sm_8x (cc < 90) prices graph nodes ~3.3x higher than sm_90+; verify graph_room reflects the wider sm_8x reserve
+  // so Blackwell-only CI still guards cc < 90 round-graph sizing.
+  const GraphPrices sm8x = graph_prices(86), sm90 = graph_prices(120);
+  require(sm8x.kernel > 3 * sm90.kernel && sm8x.copy > 3 * sm90.copy,
+          "sm_8x graph node prices exceed 3x sm_90+ prices");
+  auto room_for_kernels = [](int cc, size_t n_kernels) {
+    BackendOptions options;
+    options.graphs = true;
+    flyx_bmodel m(options);
+    m.graph_prices = graph_prices(cc);
+    flyx_plan round{};
+    plan_lowered(&m, &round);
+    plan_counted(&m, &round, kGraphBytes + n_kernels * m.graph_prices.kernel);
+    flyx_seq s;
+    s.dry = true;
+    s.m = &m;
+    const size_t room = graph_room(s);
+    forget_graphs(&m, &round);
+    return room;
+  };
+  // 200 kernel nodes: under 2 MiB on sm_120, well over 2 MiB on sm_8x (catches cc < 90 graph room assumptions).
+  const size_t room86 = room_for_kernels(86, 200), room120 = room_for_kernels(120, 200);
+  require(room120 < (size_t(2) << 20) && room86 > (size_t(2) << 20) && room86 > 2 * room120,
+          "sm_8x round-graph room exceeds 2 MiB where sm_90+ stays below it");
+}
+
+// estimate_load() wide_rows sizing for NVFP4 models: explicit free_vram honors the 24 GB post-weight threshold across
+// 16/24/32/80 GB budgets, and free_vram == 0 (unknown) mirrors open_model()'s live GPU memory minus weights.
+void estimate_load_wide_rows() {
+  constexpr int H = 2048, I = 8192, V = 1024;
+  const flyx_tensor_view nvfp4{"nvfp4", FLYX_DT_NVFP4, 2, {H, H}, nullptr, size_t(H) * (H / 2), nullptr, 0, nullptr};
+  const flyx_tensor_view scale{"scale", FLYX_DT_U8, 2, {H, H / 16}, nullptr, size_t(H) * (H / 16), nullptr, 0, nullptr};
+  const flyx_weight weights[] = {{&nvfp4, &scale, nullptr, 0, 0}};
+  flyx_block blocks[1]{};
+  blocks[0].kind = FLYX_BLOCK_MLP;
+  blocks[0].mlp.hidden = H;
+  blocks[0].mlp.inter = I;
+  blocks[0].mlp.gate = blocks[0].mlp.up = blocks[0].mlp.down = 0;
+  flyx_model_desc desc{};
+  desc.hidden = H;
+  desc.vocab = V;
+  desc.weights = weights;
+  desc.n_weights = 1;
+  desc.blocks = blocks;
+  desc.n_blocks = 1;
+
+  flyx_open_options opts{};
+  opts.max_ctx = 4096;
+  opts.options = "wide=0";
+  flyx_load_estimate narrow{};
+  require(estimate_load(&desc, &opts, 0, 0, &narrow) == 0 && narrow.session_bytes > 0,
+          "NVFP4 wide=0 estimate sizes narrow session");
+  opts.options = "wide=1";
+  flyx_load_estimate wide{};
+  require(estimate_load(&desc, &opts, 0, 0, &wide) == 0 && wide.session_bytes > narrow.session_bytes,
+          "NVFP4 wide=1 estimate sizes wider session than wide=0");
+
+  opts.options = "";
+  constexpr uint64_t k24GB = uint64_t(24) * 1000000000;
+  for (uint64_t tight : {uint64_t(1), uint64_t(16) * 1000000000, k24GB}) {
+    flyx_load_estimate est{};
+    require(estimate_load(&desc, &opts, tight, tight, &est) == 0 && est.session_bytes == narrow.session_bytes,
+            "explicit free_vram leaving < 24 GB after weights picks narrow wide_rows");
+  }
+  for (uint64_t roomy : {k24GB + narrow.weights_bytes, uint64_t(32) * 1000000000, uint64_t(80) * 1000000000}) {
+    flyx_load_estimate est{};
+    require(estimate_load(&desc, &opts, roomy, roomy, &est) == 0 && est.session_bytes == wide.session_bytes,
+            "explicit free_vram leaving >= 24 GB after weights picks wide wide_rows");
+  }
+  size_t live_free = 0, live_total = 0;
+  const bool have_live = gpu_memory(&live_free, &live_total);
+  const bool live_roomy = have_live && live_free - std::min<uint64_t>(live_free, narrow.weights_bytes) >= k24GB;
+  flyx_load_estimate unknown{};
+  require(estimate_load(&desc, &opts, 0, 0, &unknown) == 0 &&
+              unknown.session_bytes == (live_roomy ? wide.session_bytes : narrow.session_bytes),
+          "free_vram == 0 mirrors live GPU free memory minus weights for wide_rows");
 }
 
 // A graph's copies priced by where they copy (graph_size): between device buffers GraphPrices::copy, to or from
@@ -472,6 +1771,11 @@ void quantized_bytes(DraftQuant quant) {
 }
 
 void vision_estimates() {
+  struct VmmFallbackGuard {
+    ~VmmFallbackGuard() { vmm_fallback_for_test(false); }
+  } guard;
+  const uint64_t piece = weight_arena_piece();
+  auto packed = [&](uint64_t n) { return n && piece ? (n + piece - 1) / piece * piece : n; };
   flyx_tensor_view view{"vision", FLYX_DT_F32, 2, {3, 64}};
   flyx_weight weight{&view};
   flyx_block block{};
@@ -491,19 +1795,23 @@ void vision_estimates() {
     view.nbytes = 3 * cols * sizeof(float);
     for (int quant : {FLYX_VISION_QUANT_Q8, FLYX_VISION_QUANT_NVFP4}) {
       opts.vision_quant = quant;
-      flyx_load_estimate e{};
-      require(estimate_load(&desc, &opts, 0, 0, &e) == 0, "estimate vision weights");
       const size_t row = quant == FLYX_VISION_QUANT_Q8 ? (cols == 64 ? 68 : 102) : (cols == 64 ? 40 : 76);
-      require(e.weights_bytes == 3 * row, "F32 vision projection padded bytes");
+      flyx_load_estimate e{};
+      vmm_fallback_for_test(true);
+      require(estimate_load(&desc, &opts, 0, 0, &e) == 0 && e.weights_bytes == 3 * row,
+              "F32 vision projection exact padded bytes (no arena)");
+      vmm_fallback_for_test(false);
+      require(estimate_load(&desc, &opts, 0, 0, &e) == 0 && e.weights_bytes == packed(3 * row),
+              "F32 vision projection arena-rounded bytes");
     }
   }
   // A separate Q/K/V stack containing float and file blocks is quantized as a whole.
   view.shape[1] = 64;
   view.nbytes = 3 * 64 * sizeof(float);
-  auto packed = view;
-  packed.dtype = FLYX_DT_GGML_Q4_0;
-  packed.nbytes = 3 * 2 * 18;
-  flyx_weight qkv[3] = {{&packed}, {&view}, {&view}};
+  auto q4 = view;
+  q4.dtype = FLYX_DT_GGML_Q4_0;
+  q4.nbytes = 3 * 2 * 18;
+  flyx_weight qkv[3] = {{&q4}, {&view}, {&view}};
   block = {};
   block.kind = FLYX_BLOCK_VIT_ATTN;
   block.vit_attn.qkv = block.vit_attn.o = -1;
@@ -514,8 +1822,12 @@ void vision_estimates() {
   desc.n_weights = 3;
   opts.vision_quant = FLYX_VISION_QUANT_Q8;
   flyx_load_estimate e{};
+  vmm_fallback_for_test(true);
   require(estimate_load(&desc, &opts, 0, 0, &e) == 0 && e.weights_bytes == 9 * 68,
           "mixed-format Q/K/V estimate uses the upload format of the stack");
+  vmm_fallback_for_test(false);
+  require(estimate_load(&desc, &opts, 0, 0, &e) == 0 && e.weights_bytes == packed(9 * 68),
+          "mixed-format Q/K/V arena-rounded estimate");
 }
 
 // Three distinct floating projections: the target's MLP, DSpine's fc and a co-loaded DSpark layer's q.
@@ -564,6 +1876,8 @@ void copy_layout() {
 }
 
 void companion_estimates() {
+  const uint64_t piece = weight_arena_piece();
+  auto packed = [&](uint64_t n) { return n && piece ? (n + piece - 1) / piece * piece : n; };
   const flyx_tensor_view matrix{"matrix", FLYX_DT_BF16, 2, {3, 64}, nullptr, 3 * 128};
   const flyx_weight weights[] = {{}, {&matrix}, {&matrix}, {&matrix}};
   flyx_block blocks[4]{};
@@ -589,7 +1903,7 @@ void companion_estimates() {
   const size_t copies = 2 * spine.hidden * spine.rank + 4 * spine.layers * spine.head_dim;
   const size_t bf16 = 3 * 128, nvfp4 = 3 * 40;
   require(estimate_load(&desc, &opts, 0, 0, &est) == 0 && est.draft_weights_bytes == nvfp4 + bf16 + copies &&
-              est.weights_bytes == bf16 + est.draft_weights_bytes && est.draft_compact_savings == bf16 - nvfp4,
+              est.weights_bytes == packed(bf16 + est.draft_weights_bytes) && est.draft_compact_savings == bf16 - nvfp4,
           "AUTO beside a float target: DSpine in NVFP4 and DSpark in BF16, including DSpine's fixed copies");
   opts.draft_weights = FLYX_DRAFT_WEIGHTS_NVFP4;
   require(estimate_load(&desc, &opts, 0, 0, &est) == 0 && est.draft_weights_bytes == 2 * nvfp4 + copies &&
@@ -610,40 +1924,621 @@ void companion_estimates() {
   }
 }
 
+void route_budget_and_ticket() {
+  constexpr int experts = 32, layers = 4, h = 256;
+  std::vector<uint16_t> data(experts * 2 * h * h);
+  flyx_tensor_view gate{"gate", FLYX_DT_BF16, 3, {experts, 2 * h, h}, data.data(), data.size() * 2};
+  flyx_tensor_view down{"down", FLYX_DT_BF16, 3, {experts, h, h}, data.data(), data.size()};
+  flyx_tensor_view router{"router", FLYX_DT_BF16, 2, {experts, h}, data.data(), experts * h * 2};
+  std::vector<flyx_weight> weights{{&router}};
+  std::array<flyx_block, layers> blocks{};
+  for (auto& blk : blocks) {
+    blk.kind = FLYX_BLOCK_MOE;
+    auto& b = blk.moe;
+    b.hidden = b.inter = h;
+    b.n_experts = experts;
+    b.top_k = 4;
+    b.router_bias = -1;
+    b.gate_up = int(weights.size());
+    weights.push_back({&gate});
+    b.down = int(weights.size());
+    weights.push_back({&down});
+  }
+  flyx_model_desc desc{};
+  desc.blocks = blocks.data();
+  desc.n_blocks = layers;
+  desc.weights = weights.data();
+  desc.n_weights = int(weights.size());
+  BackendOptions options;
+  options.expert_direct = false;
+  for (int cap : {0, experts / 2, experts - 1, experts}) {
+    options.gpu_experts = cap;
+    const auto plan = plan_offload(desc, options);
+    int slots = 0, full = 0;
+    for (const auto& blk : blocks) {
+      const int hot = plan.hot[blk.moe.gate_up];
+      require(hot == plan.hot[blk.moe.down], "both projections must share residency");
+      slots += hot;
+      full += hot == experts;
+    }
+    require(slots == layers * cap && (cap != experts - 1 || full == layers - 1),
+            "concentrating rare misses conserves the requested expert count");
+  }
+
+  options.expert_direct = true;
+  options.gpu_experts = experts - 2;
+  const auto concentrated = plan_offload(desc, options);
+  if (concentrated.direct)
+    require(concentrated.prefill_slots[0] && concentrated.prefill_slots[1],
+            "stage the concentrated layer when its expected host routes reach one per row");
+  // Mapped experts: the misses spread evenly over as many layers as can each still stage their host experts for a
+  // prompt pass (experts / top_k = 8 cold a layer here), never fewer than that in a layer that has any (the old rule
+  // put 16 in one layer at 28 of 32, and 128 - 7 * 8 = 72 of Inkling-2's 128 at 120).
+  for (int cap : {experts - 2, experts - 4, experts - 6, experts - 7}) {
+    options.gpu_experts = cap;
+    const auto plan = plan_offload(desc, options);
+    if (!plan.direct) continue;
+    const int total = layers * (experts - cap), stage = experts / 4;
+    int sum = 0, used = 0, least = experts, most = 0;
+    for (const auto& blk : blocks) {
+      const int cold = experts - plan.hot[blk.moe.gate_up];
+      require(plan.hot[blk.moe.down] == plan.hot[blk.moe.gate_up], "both projections share a mapped layer's split");
+      sum += cold;
+      if (!cold) continue;
+      ++used;
+      least = std::min(least, cold);
+      most = std::max(most, cold);
+    }
+    require(sum == total, "spreading mapped misses conserves the requested expert count");
+    require(used == std::max(1, total / stage) && least >= stage && most - least <= 1,
+            "mapped misses spread evenly over as many layers as stage their host experts");
+    require(plan.prefill_slots[0] && plan.prefill_slots[1], "every layer with mapped misses stages them for prompts");
+    // The groups a residency change splits by (set_resident): every mapped layer in one, the same split again.
+    size_t grouped = 0;
+    for (const auto& g : plan.groups) {
+      const auto split = mapped_cold_split(g.experts, g.routed, g.layers.size(), cap);
+      for (size_t i = 0; i < g.layers.size(); ++i)
+        require(plan.hot[g.layers[i].first] == g.experts - split[i] && plan.hot[g.layers[i].second] == g.experts - split[i],
+                "a residency change's split is the load's");
+      grouped += g.layers.size();
+    }
+    require(grouped == blocks.size(), "every mapped layer in a group a residency change splits");
+  }
+
+  // Windows lends a process a pinned (non-local) budget that does not follow the RAM free; pinned_host_mb stands in
+  // for it here.  Mapped experts whose host pages do not fit it take the CPU path, its cold experts in pageable
+  // memory and only its staging pinned, rather than fail the open; a budget that holds them keeps the mapped path.
+  options.gpu_experts = experts / 2;
+  options.pinned_host_mb = -1;
+  const auto mapped = plan_offload(desc, options);
+  options.expert_direct = false;
+  const auto cpu = plan_offload(desc, options);
+  options.expert_direct = true;
+  if (mapped.direct && cpu.pinned_bytes < mapped.pinned_bytes) {
+    options.pinned_host_mb = int((cpu.pinned_bytes + mapped.pinned_bytes) / 2 >> 20);
+    const auto tight = plan_offload(desc, options);
+    require(!tight.direct && tight.pinned_bytes <= (uint64_t(options.pinned_host_mb) << 20),
+            "mapped experts past the pinned budget take the CPU path within it");
+    require(tight.cpu_why.find("pinned host memory budget") != std::string::npos,
+            ("the CPU path past the pinned budget says so: " + tight.cpu_why).c_str());
+    // An estimate taken while a model holds pins the open will not (the engine's next split, its model closed
+    // first): its pins back in the budget, the mapped path as the open will see it.
+    const uint64_t tight_budget = uint64_t(options.pinned_host_mb) << 20;
+    require(plan_offload(desc, options, mapped.pinned_bytes - tight_budget + (1u << 20)).direct,
+            "a budget less the pins of a model open now, added back: the mapped path");
+    options.pinned_host_mb = int((mapped.pinned_bytes >> 20) + 1);
+    require(plan_offload(desc, options).direct, "a pinned budget that holds the host pages keeps the mapped path");
+    options.pinned_host_mb = -1;
+  }
+  // No expert resident stays mapped: every page in host memory, read by the GPU's kernels (every split the same
+  // tokens).  The CPU path, whose arithmetic makes the tokens depend on the split, is expert_direct=0's, or where the
+  // driver maps no pages (VMM off for the process), and the plan says why.
+  options.gpu_experts = 0;
+  if (expert_pages_supported()) {
+    const auto none = plan_offload(desc, options);
+    require(none.direct && !none.cold.pairs && none.cpu_why.empty() && !none.resident_expert_bytes,
+            "no expert resident stays on mapped pages");
+    vmm_fallback_for_test(true);
+    const auto no_vmm = plan_offload(desc, options);
+    vmm_fallback_for_test(false);
+    require(!no_vmm.direct && no_vmm.cold.pairs && no_vmm.cpu_why.find("virtual memory management is off") !=
+                                                      std::string::npos,
+            ("where VMM is off the CPU path takes them, saying why: " + no_vmm.cpu_why).c_str());
+    require(expert_pages_supported(), "VMM back for the rest of the tests");
+  }
+  options.expert_direct = false;
+  const auto asked = plan_offload(desc, options);
+  require(!asked.direct && asked.cold.pairs && asked.cpu_why == "expert_direct=0 asks for it",
+          ("expert_direct=0 takes the CPU path: " + asked.cpu_why).c_str());
+  options.expert_direct = true;
+  options.gpu_experts = experts / 2;
+  require(pinned_left(16ull << 30, 0) == (16ull << 30) - (1ull << 30), "pinned budget: a sixteenth reserved");
+  require(pinned_left(4ull << 30, 1ull << 30) == (3ull << 30) - (512ull << 20), "pinned budget: at least 512 MiB");
+  require(pinned_left(4ull << 30, 4ull << 30) == 0 && pinned_left(1ull << 30, UINT64_MAX) == 0,
+          "pinned budget: none past the usage, no wrap");
+
+  CudaStream stream;
+  CudaEvent fallback;
+  stream.create();
+  fallback.create();
+  flyx_bmodel model(options);
+  uint32_t* published = nullptr;
+  auto* ticket = model.host_pinned<uint32_t>(1, &published);
+  *ticket = 7;
+  // A stale generation that never arrives must take a checked event wait and return.
+  HostHandoff missing(stream, fallback, nullptr, nullptr, 0, nullptr, nullptr, 0, true, ticket, 8);
+  missing.wait();
+  constexpr int count = 257;
+  std::vector<int> routes(count);
+  for (int k = 0; k < count; ++k) routes[k] = k % 3;
+  int* host_ids = nullptr;
+  auto* host = model.host_pinned<int>(count, &host_ids);
+  auto* ids = model.alloc<int>(count);
+  CK(cudaMemcpy(ids, routes.data(), count * sizeof(int), cudaMemcpyHostToDevice));
+  moe_place_ids(ids, count, 3, nullptr, nullptr, nullptr, stream,
+                {nullptr, 3, host_ids, nullptr, nullptr, 0, published, 0});
+  HostHandoff packet(stream, fallback, nullptr, nullptr, 0, nullptr, nullptr, 0, true, ticket, 0);
+  packet.wait();
+  require(*ticket == 0 && std::equal(routes.begin(), routes.end(), host),
+          "wrapped route ticket publishes every resident slot including a second CTA-sized group");
+}
+
+// A MoE block's router bound by lin_f32 keeps a float copy beside its bf16 one where its values are not all exact in
+// bf16 (WeightLoader::round_weight: a router of random floats, as a synthetic file's); the estimate counts it then and
+// not otherwise: what the loader allocates either way.
+void router_f32_estimates() {
+  constexpr int e = 4, k = 256;
+  std::vector<uint8_t> experts(size_t(e) * 2 * k * k * sizeof(uint16_t), 0);
+  for (const bool exact : {true, false}) {
+    std::vector<float> router(size_t(e) * k);
+    for (size_t i = 0; i < router.size(); ++i) router[i] = exact ? float(int(i % 7) - 3) : 1.f / float(3 + i % 5);
+    flyx_tensor_view gu{"gate_up", FLYX_DT_BF16, 3, {e, 2 * k, k}, experts.data(), size_t(e) * 2 * k * k * 2};
+    flyx_tensor_view down{"down", FLYX_DT_BF16, 3, {e, k, k}, experts.data(), size_t(e) * k * k * 2};
+    flyx_tensor_view rt{"router", FLYX_DT_F32, 2, {e, k}, router.data(), router.size() * sizeof(float)};
+    flyx_weight weights[] = {{&gu}, {&down}, {&rt}};
+    flyx_block b{};
+    b.kind = FLYX_BLOCK_MOE;
+    b.moe.hidden = b.moe.inter = k;
+    b.moe.n_experts = e;
+    b.moe.top_k = 2;
+    b.moe.router = 2;
+    b.moe.router_bias = -1;
+    b.moe.down = 1;
+    flyx_model_desc d{};
+    d.weights = weights;
+    d.n_weights = 3;
+    d.blocks = &b;
+    d.n_blocks = 1;
+    flyx_open_options opts{};
+    opts.options = "blocks=bf16";
+    flyx_load_estimate est{};
+    require(estimate_load(&d, &opts, 0, 0, &est) == 0, "estimate a block with a float router");
+    BackendOptions options;
+    options.packed_blocks = false;
+    flyx_bmodel m(options);
+    m.packing = true;
+    auto plan = plan_offload(d, m.opt);
+    WeightLoader loader(&m, d);
+    std::shared_ptr<ColdMatrix> cold_gu, cold_down;
+    loader.expert_mat(0, plan.hot[0], plan.direct, cold_gu);
+    loader.expert_mat(1, plan.hot[1], plan.direct, cold_down);
+    loader.lin_f32(2);
+    loader.finish();
+    m.packing = false;
+    require(m.bytes == est.weights_bytes,
+            (std::string("a float router ") + (exact ? "exact" : "not exact") + " in bf16: the estimate's " +
+                std::to_string(est.weights_bytes) + " bytes, the loader's " + std::to_string(m.bytes))
+                .c_str());
+  }
+  // One buffer, its values changed between two estimates (another model's router where a closed one's was mapped):
+  // the second estimate decides by the values it is given, not by the address the first one memoized.
+  // Check the unrounded byte difference directly with VMM fallback so an arena piece does not absorb the router copy.
+  std::vector<float> router(size_t(e) * k);
+  flyx_tensor_view gu{"gate_up", FLYX_DT_BF16, 3, {e, 2 * k, k}, experts.data(), size_t(e) * 2 * k * k * 2};
+  flyx_tensor_view down{"down", FLYX_DT_BF16, 3, {e, k, k}, experts.data(), size_t(e) * k * k * 2};
+  flyx_tensor_view rt{"router", FLYX_DT_F32, 2, {e, k}, router.data(), router.size() * sizeof(float)};
+  flyx_weight weights[] = {{&gu}, {&down}, {&rt}};
+  flyx_block b{};
+  b.kind = FLYX_BLOCK_MOE;
+  b.moe.hidden = b.moe.inter = k;
+  b.moe.n_experts = e;
+  b.moe.top_k = 2;
+  b.moe.router = 2;
+  b.moe.router_bias = -1;
+  b.moe.down = 1;
+  flyx_model_desc d{};
+  d.weights = weights;
+  d.n_weights = 3;
+  d.blocks = &b;
+  d.n_blocks = 1;
+  flyx_open_options opts{};
+  opts.options = "blocks=bf16";
+  struct Unpacked {
+    Unpacked() { vmm_fallback_for_test(true); }
+    ~Unpacked() { vmm_fallback_for_test(false); }
+  } unpacked;
+  uint64_t bytes[2] = {};
+  for (const bool exact : {true, false}) {
+    for (size_t i = 0; i < router.size(); ++i) router[i] = exact ? float(int(i % 7) - 3) : 1.f / float(3 + i % 5);
+    flyx_load_estimate est{};
+    require(estimate_load(&d, &opts, 0, 0, &est) == 0, "estimate a block with a float router (one buffer)");
+    bytes[exact ? 0 : 1] = est.weights_bytes;
+  }
+  require(bytes[1] == bytes[0] + uint64_t(e) * k * sizeof(float),
+          ("one buffer, its values no longer exact in bf16: the float copy counted (" + std::to_string(bytes[0]) +
+           " then " + std::to_string(bytes[1]) + " bytes)")
+              .c_str());
+
+  // Failed open_model and close_model both flush the memo (forget_f32_copies): mutating an unsampled element
+  // (index 1, outside the 64 evenly-spaced sample points of 1,024 elements) must be noticed after either call.
+  const flyx_backend_api* api = flyx_backend_get_api();
+  require(api && api->open && api->close, "cuda backend api exposes open and close");
+  {
+    for (size_t i = 0; i < router.size(); ++i) router[i] = float(int(i % 7) - 3);
+    flyx_load_estimate before{};
+    require(estimate_load(&d, &opts, 0, 0, &before) == 0 && before.weights_bytes == bytes[0],
+            "exact router memoized before failed open");
+    router[1] = 1.f / 3.f;  // unsampled index: memo would still return exact unless cleared
+    flyx_open_options bad = opts;
+    bad.options = "unknown_option_for_test=1";
+    flyx_bmodel* failed_m = nullptr;
+    require(api->open(&d, &bad, &failed_m) != 0 && !failed_m, "open_model fails on unknown option");
+    flyx_load_estimate after{};
+    const int est_rc = estimate_load(&d, &opts, 0, 0, &after);
+    require(est_rc == 0 && after.weights_bytes == bytes[1],
+            ("failed open_model flushes f32-copy memo for unsampled change (got " +
+             std::to_string(after.weights_bytes) + ", want " + std::to_string(bytes[1]) + ")")
+                .c_str());
+  }
+  {
+    forget_f32_copies();
+    for (size_t i = 0; i < router.size(); ++i) router[i] = float(int(i % 7) - 3);
+    flyx_load_estimate before{};
+    require(estimate_load(&d, &opts, 0, 0, &before) == 0 && before.weights_bytes == bytes[0],
+            "exact router memoized before open/close");
+    flyx_model_desc empty_d{};
+    empty_d.hidden = k;
+    empty_d.vocab = 32;
+    flyx_bmodel* opened_m = nullptr;
+    require(api->open(&empty_d, &opts, &opened_m) == 0 && opened_m, "open_model succeeds for minimal desc");
+    router[1] = 1.f / 3.f;  // unsampled index: memo would still return exact unless close_model clears it
+    api->close(opened_m);
+    flyx_load_estimate after{};
+    const int est_rc = estimate_load(&d, &opts, 0, 0, &after);
+    require(est_rc == 0 && after.weights_bytes == bytes[1],
+            ("close_model flushes f32-copy memo for unsampled change (got " + std::to_string(after.weights_bytes) +
+             ", want " + std::to_string(bytes[1]) + ")")
+                .c_str());
+  }
+}
+
 void expert_estimates() {
-  constexpr int e = 2, n = 3, k = 256;
+  constexpr int e = 2, k = 256;
   struct Case { int dtype, file_row, device_row; bool packed, scale; };
   for (const auto& c : {
            Case{FLYX_DT_GGML_Q4_K, 144, 148, true, false}, Case{FLYX_DT_GGML_Q4_K, 144, 148, true, true},
            Case{FLYX_DT_GGML_Q4_K, 144, 512, false, true}, Case{FLYX_DT_GGML_Q8_0, 272, 272, true, false},
            Case{FLYX_DT_GGML_NVFP4, 144, 144, true, false}, Case{FLYX_DT_GGML_NVFP4, 144, 144, false, true},
            Case{FLYX_DT_F32, 1024, 512, true, true}, Case{FLYX_DT_BF16, 512, 512, true, false}}) {
-    std::vector<uint8_t> data(e * n * c.file_row);
+    std::vector<uint8_t> data(e * 2 * k * c.file_row);
+    for (size_t i = 0; i < data.size(); ++i) data[i] = uint8_t(i % 31);
     float scales[e] = {1.f, 2.f};
-    flyx_tensor_view v{"experts", c.dtype, 3, {e, n, k}, data.data(), data.size()};
+    flyx_tensor_view gu{"gate_up", c.dtype, 3, {e, 2 * k, k}, data.data(), data.size()};
+    flyx_tensor_view down{"down", c.dtype, 3, {e, k, k}, data.data(), data.size() / 2};
+    flyx_tensor_view router{"router", FLYX_DT_BF16, 2, {e, k}, data.data(), e * k * 2};
     flyx_tensor_view s{"scales", FLYX_DT_F32, 1, {e}, scales, sizeof(scales)};
-    flyx_weight w{&v, nullptr, c.scale ? &s : nullptr};
+    flyx_weight weights[] = {
+        {&gu, nullptr, c.scale ? &s : nullptr}, {&down, nullptr, c.scale ? &s : nullptr}, {&router}};
+    if (c.dtype == FLYX_DT_GGML_Q8_0) weights[0].activations = weights[1].activations = FLYX_ACT_Q8;
     flyx_block b{};
     b.kind = FLYX_BLOCK_MOE;
-    b.moe.gate_up = b.moe.down = 0;
-    b.moe.router = -1;
+    b.moe.hidden = b.moe.inter = k;
+    b.moe.n_experts = e;
+    b.moe.top_k = 2;
+    b.moe.router = 2;
+    b.moe.router_bias = -1;
+    b.moe.down = 1;
     flyx_model_desc d{};
-    d.weights = &w;
-    d.n_weights = 1;
+    d.weights = weights;
+    d.n_weights = 3;
     d.blocks = &b;
     d.n_blocks = 1;
     flyx_open_options opts{};
     opts.options = c.packed ? "blocks=packed" : "blocks=bf16";
-    flyx_load_estimate est{};
-    const size_t expected = e * n * c.device_row + (c.scale || c.dtype == FLYX_DT_GGML_NVFP4 ? e * sizeof(float) : 0);
-    require(estimate_load(&d, &opts, 0, 0, &est) == 0 && est.weights_bytes == expected, "exact expert estimate");
-    flyx_bmodel m;
-    m.opt.packed_blocks = c.packed;
-    WeightLoader loader(&m, d);
-    loader.expert_mat(0);
-    loader.finish();
-    require(m.bytes == expected, "actual expert upload matches estimate");
+    opts.gpu_experts_plus_one = flyx_encode_cap(0);
+    auto rejected = [&](auto& field, auto bad) {
+      auto original = field;
+      field = bad;
+      flyx_load_estimate invalid{};
+      require(estimate_load(&d, &opts, 0, 0, &invalid) != 0, "malformed all-cold descriptor must fail estimation");
+      field = original;
+    };
+    rejected(b.moe.top_k, e + 1);
+    rejected(b.moe.down, -1);
+    rejected(gu.shape[1], int64_t(k));
+    rejected(down.shape[2], int64_t(k - 1));
+    rejected(router.shape[0], int64_t(e + 1));
+    rejected(gu.dtype, -123);
+    rejected(gu.nbytes, gu.nbytes - 1);
+    rejected(gu.data, nullptr);
+    if (c.scale) rejected(s.ndim, 5);
+    for (int hot : {e, 1, 0}) {
+      opts.gpu_experts_plus_one = flyx_encode_cap(hot);
+      flyx_load_estimate est{};
+      require(estimate_load(&d, &opts, 0, 0, &est) == 0, "estimate complete expert pair");
+      BackendOptions options;
+      options.packed_blocks = c.packed;
+      options.gpu_experts = hot;
+      flyx_bmodel m(options);
+      m.packing = true;
+      auto plan = plan_offload(d, m.opt);
+      WeightLoader loader(&m, d);
+      MoeBlock f{};
+      f.hidden = f.inter = k;
+      f.n_experts = e;
+      f.top_k = 2;
+      f.gate_up = loader.expert_mat(0, plan.hot[0], plan.direct, f.cold_gu);
+      f.down = loader.expert_mat(1, plan.hot[1], plan.direct, f.cold_down);
+      std::shared_ptr<ColdMatrix> shared;
+      loader.expert_mat(0, plan.hot[0], plan.direct, shared);
+      require(shared == f.cold_gu, "same weight has a single archive");
+      loader.lin(2);
+      loader.finish();
+      m.packing = false;
+      m.blocks.emplace_back(f);
+      if (plan.cold.pairs) {
+        m.offload = std::make_unique<OffloadRuntime>();
+        m.offload->init_experts(&m, plan);
+      }
+      require(m.bytes == est.weights_bytes && m.pinned_bytes == est.offload_pinned_bytes &&
+                  m.host_bytes - m.pinned_bytes == est.offload_pageable_bytes,
+              "resident planes, adaptive placement and split host scratch match estimate");
+      if (hot == 1) {
+        if (shared->q8) {
+          std::vector<float> row(k, -1.f);
+          row[0] = INFINITY;
+          row[32] = -INFINITY;
+          row[64] = std::nanf("");
+          shared->prepare(row.data(), false);
+          require(std::all_of(row.begin(), row.begin() + 65, [](float x) { return x == 0.f; }) &&
+                      std::isfinite(row[65]) && row[65] < 0.f,
+                  "prepared nonfinite Q8 groups and elements");
+        }
+        for (const auto& matrix : {f.cold_gu, f.cold_down}) {
+          const auto raw = matrix->data, packed = matrix->archive;
+          const auto gains = matrix->scales;
+          const auto& bank = matrix->bank;
+          auto resident = [&] {
+            std::vector<uint8_t> image(bank.bytes(1));
+            auto copy = [&](const void* plane, size_t bytes, size_t offset) {
+              if (bytes) CK(cudaMemcpy(image.data() + offset, plane, bytes, cudaMemcpyDeviceToHost));
+            };
+            copy(matrix->resident.payload, bank.payload, 0);
+            copy(matrix->resident.scale, bank.scale, bank.scale_offset(1));
+            copy(matrix->resident.gains, bank.gains, bank.gain_offset(1));
+            return image;
+          };
+          const auto gpu = resident();
+          std::vector<uint8_t> bounce(bank.bytes(1));
+          matrix->exchange(0, 1, e, bounce.data());
+          matrix->exchange(0, 1, e, bounce.data());
+          require(raw == matrix->data && packed == matrix->archive && gains == matrix->scales && gpu == resident(),
+                  "exchanging the same expert twice restores the CPU rows, archive and device planes");
+        }
+        auto& ws = *m.offload->experts();
+        auto& place = ws.placements.at(shared.get());
+        const uint32_t hits[e] = {0, 256};
+        // Routes counted before any request (the load's calibration passes) move no expert: they are dropped.
+        CK(cudaMemcpy(place.counts, hits, sizeof(hits), cudaMemcpyHostToDevice));
+        ws.pending_counts = true;
+        m.offload->maintain(&m);
+        {
+          uint32_t dropped[e];
+          CK(cudaMemcpy(dropped, place.counts, sizeof(dropped), cudaMemcpyDeviceToHost));
+          require(place.order.slot[1] == 1 && !ws.pending_counts && !dropped[1],
+                  "routes counted before any request move no expert");
+        }
+        m.offload->request_boundary(true, nullptr);  // a user's request: its passes' routes move experts
+        m.offload->on_session_open(&m);
+        m.offload->on_session_open(&m);
+        CK(cudaMemcpy(place.counts, hits, sizeof(hits), cudaMemcpyHostToDevice));
+        ws.pending_counts = true;
+        m.offload->maintain(&m);
+        m.offload->on_session_close(&m);
+        m.offload->maintain(&m);
+        require(place.order.slot[1] == 1 && ws.pending_counts, "active session defers promotion");
+        m.offload->on_session_close(&m);
+        m.offload->on_session_open(&m);
+        int slots[e];
+        uint32_t counts[e];
+        CudaStream consumer;
+        consumer.create();
+        CK(cudaStreamWaitEvent(consumer, ws.ready, 0));
+        CK(cudaMemcpyAsync(slots, place.slots, sizeof(slots), cudaMemcpyDeviceToHost, consumer));
+        CK(cudaMemcpyAsync(counts, place.counts, sizeof(counts), cudaMemcpyDeviceToHost, consumer));
+        CK(cudaStreamSynchronize(consumer));
+        require(slots[1] == 0 && !counts[0] && !counts[1] && !ws.pending_counts,
+                "independent stream observes published slots and cleared histogram");
+        m.offload->on_session_close(&m);
+      }
+    }
   }
+}
+
+// A PLE table beside cold experts: on the host it takes the room the experts' host storage leaves, and it counts in
+// the host storage the estimate reports (the caller's host check sees both).
+void ple_beside_offload() {
+  constexpr int e = 2, k = 256, rows = 64, row_bytes = 34;
+  std::vector<uint8_t> data(e * 2 * k * 272), table(rows * row_bytes);
+  flyx_tensor_view gu{"gate_up", FLYX_DT_GGML_Q8_0, 3, {e, 2 * k, k}, data.data(), data.size()};
+  flyx_tensor_view down{"down", FLYX_DT_GGML_Q8_0, 3, {e, k, k}, data.data(), data.size() / 2};
+  flyx_tensor_view router{"router", FLYX_DT_BF16, 2, {e, k}, data.data(), e * k * 2};
+  flyx_tensor_view ple{"ple", FLYX_DT_GGML_Q8_0, 2, {rows, row_bytes}, table.data(), table.size()};
+  ple.read_at = [](const void*, uint64_t, void*, size_t) { return 0; };
+  flyx_weight weights[] = {{&gu}, {&down}, {&router}, {&ple}};
+  weights[0].activations = weights[1].activations = FLYX_ACT_Q8;
+  flyx_block blocks[2]{};
+  blocks[0].kind = FLYX_BLOCK_PLE;
+  blocks[0].ple.hidden = k;
+  blocks[0].ple.ngram = 2;
+  blocks[0].ple.heads_per_order = 1;
+  blocks[0].ple.table = 3;
+  auto& b = blocks[1];
+  b.kind = FLYX_BLOCK_MOE;
+  b.moe.hidden = b.moe.inter = k;
+  b.moe.n_experts = e;
+  b.moe.top_k = 2;
+  b.moe.router = 2;
+  b.moe.router_bias = -1;
+  b.moe.down = 1;
+  flyx_model_desc d{};
+  d.weights = weights;
+  d.n_weights = 4;
+  d.blocks = blocks;
+  d.n_blocks = 2;
+  flyx_open_options opts{};
+  opts.options = "blocks=packed";
+  opts.gpu_experts_plus_one = flyx_encode_cap(0);
+  flyx_load_estimate cold{};
+  opts.ple_placement = FLYX_PLE_DISK;
+  require(estimate_load(&d, &opts, 0, 0, &cold) == 0 && cold.ple_placement == FLYX_PLE_DISK,
+          "estimate cold experts beside a PLE table on disk");
+  const uint64_t offloaded = cold.offload_pinned_bytes + cold.offload_pageable_bytes;
+  require(offloaded > 0, "cold experts take host storage");
+  opts.ple_placement = FLYX_PLE_AUTO;
+  for (const auto& [room, placement] : {std::pair{offloaded + table.size(), int(FLYX_PLE_HOST)},
+                                        std::pair{offloaded + table.size() - 1, int(FLYX_PLE_DISK)},
+                                        std::pair{uint64_t(table.size()), int(FLYX_PLE_DISK)}}) {
+    opts.ple_host_room = room;
+    flyx_load_estimate est{};
+    require(estimate_load(&d, &opts, 0, 0, &est) == 0 && est.ple_placement == placement,
+            "a PLE table on the host takes the room the cold experts leave");
+    require(est.offload_pinned_bytes == cold.offload_pinned_bytes &&
+                est.offload_pageable_bytes == cold.offload_pageable_bytes +
+                                                  (placement == FLYX_PLE_HOST ? table.size() : 0),
+            "a PLE table on the host counts in the host storage the load needs");
+  }
+  opts.ple_host_room = table.size();
+  opts.ple_hot_bytes = 1000;
+  flyx_load_estimate hybrid{};
+  require(estimate_load(&d, &opts, 0, 0, &hybrid) == 0 && hybrid.ple_placement == FLYX_PLE_HYBRID &&
+              hybrid.offload_pageable_bytes == cold.offload_pageable_bytes + 1000,
+          "a hybrid PLE table counts its row cache in the host storage");
+}
+
+void staging_rollover() {
+  constexpr int passes = 5, width = (1 << 20) + 17;
+  for (bool bounce : {false, true}) {
+    flyx_bmodel m;
+    RowPool pool(3);
+    StagingRing<2> ring;
+    ring.allocate(&m, {width, width}, bounce, &pool);
+    std::array<CudaStream, 2> readers;
+    for (auto& stream : readers) stream.create();
+    auto* output = m.alloc<uint8_t>(passes * width);
+    std::vector<uint8_t> expected(passes * width);
+    std::iota(expected.begin(), expected.end(), uint8_t(0));
+    const uint8_t* source = expected.data();
+    if (!bounce) {
+      auto* pinned = m.host_pinned<uint8_t>(expected.size());
+      std::copy(expected.begin(), expected.end(), pinned);
+      source = pinned;
+    }
+    for (int pass = 0; pass < passes; ++pass) {
+      auto& stream = readers[(pass / 2) % 2];
+      const size_t offset = size_t(pass) * width;
+      StagingRing<2>::Lease lease(ring, pass % 2, source + offset, width, stream);
+      lease.wait();
+      CK(cudaMemcpyAsync(output + offset, lease.device(), width, cudaMemcpyDeviceToDevice, stream));
+      lease.release();
+    }
+    for (auto& stream : readers) CK(cudaStreamSynchronize(stream));
+    std::vector<uint8_t> actual(expected.size());
+    CK(cudaMemcpy(actual.data(), output, actual.size(), cudaMemcpyDeviceToHost));
+    require(actual == expected, "two staging slots preserve five images across independent sequence streams");
+  }
+}
+
+void layer_estimates() {
+  constexpr int h = 64;
+  std::vector<uint16_t> values(h * h, 0x3f80);
+  const flyx_tensor_view view{"dense", FLYX_DT_BF16, 2, {h, h}, values.data(), values.size() * 2};
+  std::vector<uint8_t> quant(h * (h / 32) * 34);
+  flyx_tensor_view q8{"packed", FLYX_DT_GGML_Q8_0, 2, {h, h}, quant.data(), quant.size()};
+  std::vector<flyx_weight> weights(14, flyx_weight{&view});
+  weights[0].t = &q8;   // mixed linear stack, mostly BF16: all of it in BF16
+  weights[7].t = weights[8].t = &q8;  // mostly packed: q|k as stored, v quantized into a Q8_0 run (lin_stack, #96)
+  weights[10].t = &q8;  // homogeneous single projection retains its packed planes
+  std::vector<flyx_block> blocks(4);
+  for (int i = 0; i < 2; ++i) {
+    const int w = 7 * i;
+    auto& a = blocks[2 * i];
+    a.kind = FLYX_BLOCK_ATTN;
+    a.attn.q = w;
+    a.attn.k = w + 1;
+    a.attn.v = w + 2;
+    a.attn.o = w + 3;
+    a.attn.hidden = a.attn.head_dim = h;
+    a.attn.n_heads = a.attn.n_kv = 1;
+    auto& f = blocks[2 * i + 1];
+    f.kind = FLYX_BLOCK_MLP;
+    f.mlp.gate = w + 4;
+    f.mlp.up = w + 5;
+    f.mlp.down = w + 6;
+    f.mlp.hidden = f.mlp.inter = h;
+  }
+  flyx_model_desc d{};
+  d.blocks = blocks.data();
+  d.n_blocks = int(blocks.size());
+  d.weights = weights.data();
+  d.n_weights = int(weights.size());
+  for (bool bounce : {false, true}) {
+    BackendOptions options;
+    options.gpu_layers = 0;
+    flyx_bmodel m(options);
+    auto plan = plan_offload(d, m.opt);
+    plan.fit_pinned(bounce ? plan.stream.ring_bytes : UINT64_MAX);
+    require(plan.bounce_layers == bounce && plan.stream.ring_bytes > 0, "dense archive pinned budget fallback");
+    m.offload = std::make_unique<OffloadRuntime>();
+    auto& ring = m.offload->init_layers(blocks.size(), bounce);
+    m.blocks.reserve(blocks.size());
+    WeightLoader loader(&m, d);
+    for (size_t i = 0; i < blocks.size(); ++i) {
+      if (i % 2 == 0) {
+        AttnBlock a;
+        a.hidden = a.hd = h;
+        a.nh = a.nkv = 1;
+        const auto& b = blocks[i].attn;
+        a.w_in = loader.lin_stack({b.q, b.k, b.v});
+        a.w_out = loader.lin(b.o);
+        m.blocks.emplace_back(a);
+      } else {
+        MlpBlock f;
+        f.hidden = f.inter = h;
+        const auto& b = blocks[i].mlp;
+        f.w_gu = loader.lin_stack({b.gate, b.up});
+        f.w_down = loader.lin(b.down);
+        m.blocks.emplace_back(f);
+      }
+      loader.finish_stream_block();
+      ring.archive(&m, int(i));
+    }
+    ring.allocate(&m);
+    require(m.bytes == plan.workspace_bytes && m.pinned_bytes == plan.pinned_bytes &&
+                m.host_bytes - m.pinned_bytes == plan.pageable_bytes,
+            "dense device and host allocation parity");
+  }
+  flyx_block dv{};
+  dv.kind = FLYX_BLOCK_DV_LAYER;
+  dv.dv_layer.attn = 2;
+  dv.dv_layer.mlp = 3;
+  blocks.push_back(dv);
+  d.blocks = blocks.data();
+  ++d.n_blocks;
+  BackendOptions options;
+  options.gpu_layers = 0;
+  auto plan = plan_offload(d, options);
+  require(plan.stream.blocks == std::vector<char>({1, 1, 0, 0, 0}), "DV context projections stay resident");
 }
 
 void packed_drafter(bool compact) {
@@ -654,8 +2549,9 @@ void packed_drafter(bool compact) {
   flyx_model_desc desc{};
   desc.n_weights = 1;
   desc.weights = &weight;
-  flyx_bmodel m;
-  m.opt.draft_weights = compact ? interfaces::DraftWeightsMode::kNvfp4 : interfaces::DraftWeightsMode::kAuto;
+  BackendOptions options;
+  options.draft_weights = compact ? interfaces::DraftWeightsMode::kNvfp4 : interfaces::DraftWeightsMode::kAuto;
+  flyx_bmodel m(options);
   WeightLoader loader(&m, desc);
   const Lin lin = loader.lin_quant(0, DraftQuant::kNvfp4);  // DFlash2 beside an NVFP4 target
   loader.finish();
@@ -754,12 +2650,38 @@ void env_aliases() {
   const KernelOptions given = resolved("sc_cluster=1,warm=0,side_companion=0", empty).kernels;
   require(given.sc_cluster == 1 && given.warm == 0 && !given.side_companion, "options beside empty variables");
 
+  // expert_hybrid is a strict 0/1 flag as docs/server.md documents.
+  for (const auto& [text, want] : {std::pair{"expert_hybrid=0", false}, std::pair{"expert_hybrid=1", true}}) {
+    BackendOptions o;
+    o.expert_hybrid = !want;
+    std::string err;
+    require(parse_options(text, &o, &err) && o.expert_hybrid == want, text);
+  }
+
+  // expert_hybrid_share as docs/server.md has it: -1 (the online share, the default), -2 (the measured take) or a
+  // percent from 0 to 100.
+  for (const auto& [text, want] : {std::pair{"expert_hybrid_share=-1", -1}, std::pair{"expert_hybrid_share=-2", -2},
+                                   std::pair{"expert_hybrid_share=0", 0},
+                                   std::pair{"expert_hybrid_share=100", 100}}) {
+    BackendOptions o;
+    o.expert_hybrid_share = 7;
+    std::string err;
+    require(parse_options(text, &o, &err) && o.expert_hybrid_share == want, text);
+  }
+
   // The options' own values: strict.
   for (const char* bad : {"sc_cluster=2", "moe_vec=2", "warm=8", "warm=-1", "expert_prefetch=3", "guess=16",
-                          "guess_k=-1", "side_kv=yes", "warm="}) {
+                          "guess_k=-1", "side_kv=yes", "warm=", "expert_hybrid=2", "expert_hybrid_share=101",
+                          "expert_hybrid_share=-3", "expert_hybrid_share="}) {
     BackendOptions o;
     std::string err;
     require(!parse_options(bad, &o, &err) && !err.empty(), bad);
+  }
+  // Test-only knobs and removed ablations keep no public option key.
+  for (const char* removed : {"expert_global=1", "vmm_faults=1:2", "expert_move_pairs=1"}) {
+    BackendOptions o;
+    std::string err;
+    require(!parse_options(removed, &o, &err) && !err.empty(), removed);
   }
 
   // The process environment (no lookup given: std::getenv), read again at each load.
@@ -781,6 +2703,178 @@ void env_aliases() {
   }
   put("FLYX_WARM", "");
 }
+
+// Stream and event creation OOM in open_model, seq_new / seq_new_in, and warm_rounds must return FLYX_ERR_OOM with
+// partial resources torn down cleanly so the elastic load ladder can retry, while a broken CUDA context takes
+// precedence and returns FLYX_ERR_DEVICE.
+void resource_oom_and_retry() {
+  struct Guard {
+    ~Guard() {
+      reset_resource_faults();
+      device_lost_for_test(-1);
+    }
+  } guard;
+
+  // ck() classifies host pinned-memory OOM separately from device OOM so elastic loading does not offload more to RAM.
+  {
+    bool host_oom = false;
+    try {
+      ck(cudaErrorMemoryAllocation, "cudaHostAlloc(&p, bytes, cudaHostAllocMapped)");
+    } catch (const OutOfDeviceMemory&) {
+      require(false, "cudaHostAlloc OOM must not be classified as OutOfDeviceMemory");
+    } catch (const OutOfHostMemory& e) {
+      host_oom = fail_exception(e, "test: ") == -1;
+    }
+    require(host_oom, "cudaHostAlloc OOM throws OutOfHostMemory and returns -1");
+  }
+
+  // Build a minimal valid embed + head model so open_model, lower, seq_new, and warm_rounds all exercise real paths.
+  constexpr int H = 256, V = 64;
+  std::vector<uint16_t> embed_w(size_t(V) * H, 0x3C00u);
+  std::vector<uint16_t> norm_w(H, 0x3F80u);
+  std::vector<uint16_t> head_w(size_t(V) * H, 0x3C00u);
+  flyx_tensor_view tv_embed{"embed", FLYX_DT_BF16, 2, {V, H}, embed_w.data(), embed_w.size() * 2};
+  flyx_tensor_view tv_norm{"norm", FLYX_DT_BF16, 1, {H}, norm_w.data(), norm_w.size() * 2};
+  flyx_tensor_view tv_head{"head", FLYX_DT_BF16, 2, {V, H}, head_w.data(), head_w.size() * 2};
+  flyx_weight weights[] = {{&tv_embed}, {&tv_norm}, {&tv_head}};
+
+  flyx_block blocks[2]{};
+  blocks[0].kind = FLYX_BLOCK_EMBED;
+  blocks[0].embed = {H, V, 0, 0, {-1, 0, 0.0, 1e-6}};
+  blocks[1].kind = FLYX_BLOCK_HEAD;
+  blocks[1].head = {H, V, {1, 0, 0.0, 1e-6}, 2, V, 0.f, 0};
+
+  flyx_model_desc desc{};
+  desc.hidden = H;
+  desc.vocab = V;
+  desc.weights = weights;
+  desc.n_weights = 3;
+  desc.blocks = blocks;
+  desc.n_blocks = 2;
+
+  flyx_open_options opts{};
+  opts.options = "head_cert=0,blocks=bf16";
+  const flyx_backend_api* api = flyx_backend_get_api();
+
+  // Baseline open_model: count how many stream and event creations occur during a clean open.
+  const uint64_t pinned_before = open_models_pinned();
+  reset_resource_faults();
+  flyx_bmodel* m = nullptr;
+  require(api->open(&desc, &opts, &m) == 0 && m != nullptr, "baseline open for resource_oom_and_retry");
+  const int open_streams = stream_calls;
+  const int open_events = event_calls;
+  require(open_streams >= 2 && open_events >= 4, "open_model creates batch and prefill streams/events");
+  api->close(m);
+  m = nullptr;
+  require(open_models_pinned() == pinned_before, "clean close restores pinned accounting");
+
+  // Inject OOM at every stream creation point inside open_model; each must return FLYX_ERR_OOM and leave *out null.
+  for (int fail_at = 1; fail_at <= open_streams; ++fail_at) {
+    reset_resource_faults();
+    stream_fail_at = fail_at;
+    stream_error = cudaErrorMemoryAllocation;
+    flyx_bmodel* bad = reinterpret_cast<flyx_bmodel*>(uintptr_t(0x1));
+    const int rc = api->open(&desc, &opts, &bad);
+    require(rc == FLYX_ERR_OOM && bad == nullptr, "open_model stream OOM returns FLYX_ERR_OOM and null model");
+    require(open_models_pinned() == pinned_before, "failed open_model leaves no pinned accounting behind");
+  }
+
+  // Inject OOM at every event creation point inside open_model.
+  for (int fail_at = 1; fail_at <= open_events; ++fail_at) {
+    reset_resource_faults();
+    event_fail_at = fail_at;
+    event_error = cudaErrorMemoryAllocation;
+    flyx_bmodel* bad = reinterpret_cast<flyx_bmodel*>(uintptr_t(0x1));
+    const int rc = api->open(&desc, &opts, &bad);
+    require(rc == FLYX_ERR_OOM && bad == nullptr, "open_model event OOM returns FLYX_ERR_OOM and null model");
+    require(open_models_pinned() == pinned_before, "failed open_model on event OOM cleans up cleanly");
+  }
+
+  // Retry open_model cleanly after faults clear.
+  reset_resource_faults();
+  require(api->open(&desc, &opts, &m) == 0 && m != nullptr, "open_model succeeds on retry after OOM");
+
+  // Baseline seq_new_in: count stream and event creations during sequence construction.
+  const flyx_seq_layout layout{64, INT32_MAX, FLYX_KV_READ_ALL, 0, 0, FLYX_STRATA_INHERIT};
+  flyx_seq* seq = nullptr;
+  reset_resource_faults();
+  require(api->seq_new_in(m, &layout, &seq) == 0 && seq != nullptr, "baseline seq_new_in");
+  const int seq_streams = stream_calls;
+  const int seq_events = event_calls;
+  require(seq_streams >= 2 && seq_events >= 3, "seq_new_in creates main/side streams and events");
+  api->seq_free(seq);
+  seq = nullptr;
+
+  // Inject OOM at every stream creation point inside seq_new_in (including s->st and s->side.st).
+  for (int fail_at = 1; fail_at <= seq_streams; ++fail_at) {
+    reset_resource_faults();
+    stream_fail_at = fail_at;
+    stream_error = cudaErrorMemoryAllocation;
+    flyx_seq* bad = reinterpret_cast<flyx_seq*>(uintptr_t(0x1));
+    const int rc = api->seq_new_in(m, &layout, &bad);
+    require(rc == FLYX_ERR_OOM && bad == nullptr, "seq_new_in stream OOM returns FLYX_ERR_OOM and null sequence");
+  }
+
+  // Inject OOM at every event creation point inside seq_new_in (including s->side.fork/join and s->ev).
+  for (int fail_at = 1; fail_at <= seq_events; ++fail_at) {
+    reset_resource_faults();
+    event_fail_at = fail_at;
+    event_error = cudaErrorMemoryAllocation;
+    flyx_seq* bad = reinterpret_cast<flyx_seq*>(uintptr_t(0x1));
+    const int rc = api->seq_new_in(m, &layout, &bad);
+    require(rc == FLYX_ERR_OOM && bad == nullptr, "seq_new_in event OOM returns FLYX_ERR_OOM and null sequence");
+  }
+
+  // Retry seq_new cleanly after faults clear.
+  reset_resource_faults();
+  require(api->seq_new(m, 64, &seq) == 0 && seq != nullptr, "seq_new succeeds on retry after OOM");
+  api->seq_free(seq);
+  seq = nullptr;
+
+  // Exercise the calibration retry path (spec::warm_rounds -> seq_new): a 1-shot stream OOM must surface as
+  // FLYX_ERR_OOM (so Engine::round_refused triggers elastic retry) and the immediate retry must succeed.
+  const flyx_node pf_nodes[] = {{FLYX_NODE_RUN, 0, 0, 0}, {FLYX_NODE_RUN, 1, 1, 0}};
+  const flyx_program pf_prog{FLYX_PHASE_PREFILL, 0, 16, 2, pf_nodes, 0, nullptr, 0};
+  const flyx_node rd_nodes[] = {{FLYX_NODE_RUN, 0, 0, 0}, {FLYX_NODE_RUN, 1, 0, 0},
+                                {FLYX_NODE_ACCEPT, -1, 0, 0}, {FLYX_NODE_COMMIT, -1, 0, 0}};
+  const flyx_program rd_prog{FLYX_PHASE_ROUND, 0, 1, 4, rd_nodes, 0, nullptr, 0};
+  flyx_plan *pf = nullptr, *rd = nullptr;
+  require(api->lower(m, &pf_prog, &pf) == 0 && api->lower(m, &rd_prog, &rd) == 0, "lower plans for warm_rounds retry");
+  const std::vector<int32_t> prompt = {1, 2, 3, 4};
+  const std::vector<flyx_plan*> rounds = {rd};
+  reset_resource_faults();
+  stream_fail_at = 1;
+  stream_error = cudaErrorMemoryAllocation;
+  const int warm_rc = spec::warm_rounds(api, m, pf, 16, rounds, prompt, 0);
+  require(warm_rc == FLYX_ERR_OOM, "warm_rounds propagates seq_new stream OOM as FLYX_ERR_OOM");
+  reset_resource_faults();
+  require(spec::warm_rounds(api, m, pf, 16, rounds, prompt, 0) == 0, "warm_rounds succeeds on retry");
+  api->plan_free(rd);
+  api->plan_free(pf);
+
+  // Broken CUDA context takes precedence over OOM in both seq_new_in and open_model.
+  reset_resource_faults();
+  device_lost_for_test(1);
+  stream_fail_at = 1;
+  stream_error = cudaErrorMemoryAllocation;
+  flyx_seq* lost_seq = nullptr;
+  require(api->seq_new_in(m, &layout, &lost_seq) == FLYX_ERR_DEVICE && lost_seq == nullptr,
+          "broken context overrides seq_new_in stream OOM with FLYX_ERR_DEVICE");
+  device_lost_for_test(-1);
+
+  api->close(m);
+  m = nullptr;
+
+  reset_resource_faults();
+  device_lost_for_test(1);
+  stream_fail_at = 1;
+  stream_error = cudaErrorMemoryAllocation;
+  flyx_bmodel* lost_m = nullptr;
+  require(api->open(&desc, &opts, &lost_m) == FLYX_ERR_DEVICE && lost_m == nullptr,
+          "broken context overrides open_model stream OOM with FLYX_ERR_DEVICE");
+  device_lost_for_test(-1);
+  reset_resource_faults();
+}
 }  // namespace
 
 void test_device_room(size_t) {
@@ -791,28 +2885,65 @@ void test_device_room(size_t) {
 cudaError_t test_cuda_malloc(void** ptr, size_t bytes) {
   return allocation_error == cudaSuccess ? cudaMalloc(ptr, bytes) : allocation_error;
 }
+
+cudaError_t test_cuda_stream_create(cudaStream_t* out, unsigned flags, int priority, bool with_priority) {
+  ++stream_calls;
+  if (stream_fail_at > 0 && stream_calls == stream_fail_at) return stream_error;
+  return with_priority ? cudaStreamCreateWithPriority(out, flags, priority) : cudaStreamCreateWithFlags(out, flags);
+}
+
+cudaError_t test_cuda_event_create(cudaEvent_t* out, unsigned flags) {
+  ++event_calls;
+  if (event_fail_at > 0 && event_calls == event_fail_at) return event_error;
+  return cudaEventCreateWithFlags(out, flags);
+}
 }  // namespace flyx::cuda
 
-int main() {
+int main(int argc, char** argv) {
   using namespace flyx::cuda;
   try {
+    if (argc > 1 && std::string(argv[1]) == "sticky") return sticky_main();
+    if (argc > 1 && std::string(argv[1]) == "probe-refused") return probe_refused_main();
+    if (argc > 1 && std::string(argv[1]) == "probe-retry") return probe_retry_main();
+    {
+      flyx_device_info dev{};
+      require(flyx_backend_get_api()->probe(&dev) == 0 && dev.max_prefill_rows == kMaxPrefillRows,
+              "CUDA probe reports max_prefill_rows == kMaxPrefillRows");
+    }
+    expert_page_refusals();
     vision_estimates();
     companion_estimates();
+    route_budget_and_ticket();
     kv_estimates();
     copy_layout();
     expert_estimates();
+    router_f32_estimates();
+    ple_beside_offload();
+    layer_estimates();
+    staging_rollover();
     residual_query_extent();
     drafter_dimensions();
     staging_width();
+    certified_head_capability();
+    trimmable_and_granularity();
     strata_scratch_rows();
     copy_chunk_plans();
     copy_ring_shapes();
     copy_ring_auto();
     graph_room_hosted();
+    estimate_load_wide_rows();
     graph_host_copies();
+    mapped_plane_alignment();
+    single_row_bank_and_gather();
     oom_paths();
+    resource_oom_and_retry();
     memory_figures();
     pieces_and_alias();
+    arena_packing();
+    hybrid_share_accounting();
+    generic_expert_prior();
+    page_move_faults();
+    refused_page_moves();
     quantized_bytes(DraftQuant::kQ8);
     quantized_bytes(DraftQuant::kNvfp4);
     packed_drafter(false);

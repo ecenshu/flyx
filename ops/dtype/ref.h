@@ -113,14 +113,12 @@ inline std::vector<double> to_vec(const flyx_tensor_view* t) {
 }
 
 // Round to bfloat16, nearest even (NVFP4 linears' inputs in rounds, and in every pass with exact activations).
-inline double round_bf16(double v) {
-  float f = static_cast<float>(v);
+inline uint16_t bf16_bits(float f) {
   uint32_t u;
   std::memcpy(&u, &f, 4);
-  u = (u + 0x7FFF + ((u >> 16) & 1)) & 0xFFFF0000u;
-  std::memcpy(&f, &u, 4);
-  return f;
+  return uint16_t((u + 0x7FFF + ((u >> 16) & 1)) >> 16);
 }
+inline double round_bf16(double v) { return bf16_to_double(bf16_bits(float(v))); }
 
 // Round to binary16, nearest even: 11 significant bits down to 2^-14, multiples of 2^-24 below.
 inline double round_f16(double v) {
@@ -145,10 +143,11 @@ inline double round_kv16(double v) {
 // is lost of a value within 2^-32 of the largest; smaller ones round to the
 // binary16 subnormals.  A row of zeros, or one with an infinity, keeps the
 // scale 1.
-inline void round_a16h(double* row, int K) {
+template <typename T>
+inline void round_a16h(T* row, int K) {
   double m = 0;
   for (int k = 0; k < K; ++k) {
-    row[k] = round_bf16(row[k]);
+    row[k] = T(round_bf16(row[k]));
     if (std::fabs(row[k]) > m) m = std::fabs(row[k]);
   }
   double scale = 1;
@@ -157,7 +156,7 @@ inline void round_a16h(double* row, int K) {
     std::frexp(m, &e);  // m in [2^(e-1), 2^e)
     scale = std::ldexp(1.0, std::max(e - 1, -111) - 15);
   }
-  for (int k = 0; k < K; ++k) row[k] = round_f16(row[k] / scale) * scale;
+  for (int k = 0; k < K; ++k) row[k] = T(round_f16(row[k] / scale) * scale);
 }
 
 // The nearest e2m1 code of x (ties to the even code): magnitudes 0, .5, 1, 1.5, 2, 3, 4, 6, bit 3 the sign.
@@ -202,23 +201,62 @@ inline void round_nvfp4(double* row, int K) {
   }
 }
 
+// Round a row as NVFP4 experts hold their inputs in prompt passes with NVFP4 inputs (moe_quant_a4): round_nvfp4's
+// first term, and with terms 2 also what it leaves, x g - c s in float32, rounded under the same row scale (per 16
+// values an e4m3 scale s2 = nearest(r / 6), r their largest magnitude, and the nearest e2m1 code of value * (1 / s2)):
+// the value is then (c s + c2 s2) * (1 / g).  Every step in float32 as the kernel computes it.
+inline void round_nvfp4_terms(double* row, int K, int terms) {
+  std::vector<float> a(static_cast<size_t>(K));
+  float m = 0.f;
+  for (int k = 0; k < K; ++k) {
+    a[size_t(k)] = static_cast<float>(row[k]);
+    m = std::max(m, std::fabs(a[size_t(k)]));
+  }
+  const float g = m > 0.f ? (6.f * 448.f) / m : 1.f, inv = 1.f / g;
+  for (int b = 0; b < K / 16; ++b) {
+    float bm = 0.f;
+    for (int e = 0; e < 16; ++e) bm = std::max(bm, std::fabs(a[size_t(16 * b + e)]));
+    const float s = static_cast<float>(e4m3_to_double(e4m3_nearest((bm / 6.f) * g))), f = s > 0.f ? g / s : 0.f;
+    float t[16], rest[16], rm = 0.f;
+    for (int e = 0; e < 16; ++e) {
+      const float v = a[size_t(16 * b + e)];
+      t[e] = static_cast<float>(e2m1_to_double(e2m1_nearest(v * f))) * s;  // exact: 2 significant bits times 4
+      // float32 products and differences, each rounded once (exact in double first: no contraction into an FMA)
+      const float vg = static_cast<float>(double(v) * double(g));
+      rest[e] = static_cast<float>(double(vg) - double(t[e]));
+      rm = std::max(rm, std::fabs(rest[e]));
+    }
+    const float s2 = terms == 2 ? static_cast<float>(e4m3_to_double(e4m3_nearest((rm / 6.f) * 1.f))) : 0.f;
+    const float f2 = s2 > 0.f ? 1.f / s2 : 0.f;
+    for (int e = 0; e < 16; ++e) {
+      double v = double(t[e]);
+      if (terms == 2) v += e2m1_to_double(e2m1_nearest(rest[e] * f2)) * double(s2);
+      row[16 * b + e] = v * double(inv);
+    }
+  }
+}
+
 // Round a row to 8-bit integers with a scale per 32 values: how GGML block linears hold their inputs
 // (FLYX_ACT_Q8). From the float32 values the kernels hold (one rounding, as llama.cpp's): per 32
 // values d = m / 127 (m their largest magnitude) and p = the nearest integer of value / d (ties to even), both in
 // float32 as the kernels compute them; the value is d p.  p: K integers, d: K / 32 scales; a group with nothing finite
 // to scale is all zeros.
-inline void round_q8(const double* x, int K, int8_t* p, float* d) {
-  for (int g = 0; g < K / 32; ++g) {
-    float a[32], m = 0.f;
-    for (int i = 0; i < 32; ++i) {
-      a[i] = static_cast<float>(x[32 * g + i]);
-      m = std::max(m, std::fabs(a[i]));
-    }
-    const float dg = m / 127.f;
-    d[g] = dg;
-    const bool scaled = dg > 0.f && std::isfinite(dg);
-    for (int i = 0; i < 32; ++i) p[32 * g + i] = scaled ? static_cast<int8_t>(std::nearbyint(a[i] / dg)) : int8_t(0);
+template <class T>
+inline void round_q8_group(const T* x, int count, int8_t* p, float& scale) {
+  float maximum = 0;
+  for (int i = 0; i < count; ++i) maximum = std::max(maximum, std::fabs(float(x[i])));
+  const float d = maximum / 127.f;
+  scale = std::isfinite(d) ? d : 0.f;
+  for (int i = 0; i < count; ++i) {
+    const float value = float(x[i]);
+    const float rounded = scale > 0 && std::isfinite(value) ? std::nearbyint(value / scale) : 0.f;
+    p[i] = static_cast<int8_t>(std::clamp(rounded, -127.f, 127.f));
   }
+}
+
+template <class T>
+inline void round_q8(const T* x, int K, int8_t* p, float* d) {
+  for (int i = 0; i < K; i += 32) round_q8_group(x + i, std::min(32, K - i), p + i, d[i / 32]);
 }
 
 // IEEE-754 binary16 bit encoding of a float32 (round to nearest even, matching CUDA __float2half_rn).

@@ -161,6 +161,7 @@ else()
 endif()
 add_library(flyx_core STATIC
   ${FLYX_OS_SOURCE}
+  core/os/cgroup_memory.cpp
   core/os/http.cpp
   core/os/log.cpp
   core/hub/hub_names.cpp
@@ -188,11 +189,16 @@ add_library(flyx_core STATIC
   core/vision/image.cpp
   core/plan/plans.cpp
   core/plan/budget.cpp
+  core/plan/host_keep.cpp
+  core/plan/joint_fit.cpp
+  core/plan/pass_width.cpp
+  core/plan/request_plan.cpp
   core/session/session.cpp
   core/session/prefix_cache.cpp
   core/session/store.cpp
   core/exec/engine.cpp
   core/exec/generation.cpp
+  core/exec/request_plans.cpp
   core/exec/request.cpp
   core/exec/reply_text.cpp
   core/exec/thinking_budget.cpp
@@ -210,6 +216,9 @@ target_include_directories(flyx_core PUBLIC ${CMAKE_SOURCE_DIR} ${CMAKE_SOURCE_D
                            ${CMAKE_SOURCE_DIR}/third_party)
 target_link_libraries(flyx_core PUBLIC flyx_utf8proc ${CMAKE_DL_LIBS} Threads::Threads)
 target_link_libraries(flyx_core PRIVATE flyx_jinja flyx_xgrammar)
+if(WIN32)
+  target_link_libraries(flyx_core PRIVATE version)
+endif()
 
 # ---- model definitions and chat formats: core reaches them only through core/interfaces/
 # (interfaces::open_model, interfaces::open_chat); their objects go into the core library, so whatever links

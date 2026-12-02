@@ -47,6 +47,7 @@
 #include <array>
 #include <cctype>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -286,6 +287,174 @@ void bench_moe() {
   for (int dtype : kMoeDp4aTypes) bench_moe_projection(dtype, false);
   bench_moe_projection(FLYX_DT_GGML_NVFP4, true);
   bench_moe_projection(FLYX_DT_GGML_Q4_K, true);
+}
+
+// Inkling-2-Mini's prefill MoE projections on GGML block experts and NVFP4 ones (GGML NVFP4's planes, random codes):
+// cuda_bench moepf [TYPE|all] [ROWS] [gu|down|both] [mmq|mma16|fp4] (mmq: the prompt passes' kernels; mma16: options
+// moe_mmq=0 and moe_nvfp4=0, the 16-row kernels with the rounds' bits; fp4: NVFP4 experts with NVFP4 inputs).
+// A bank of 128 experts, 8 a row, rows routed with a fixed skew (Zipf 0.8 over a shuffled bank, as real routers
+// favour some experts); gate|up K = 2304 with fused SiTU in float32, down K = 1152 into its slots and the weighted
+// sum.  3 warm-up and 10 timed calls, and the FNV-1a hash of the outputs (a kernel change that keeps the bits keeps
+// it).
+void bench_moe_prefill(int argc, char** argv) {
+  constexpr int H = 2304, I = 1152, E = kMoeExperts, top = kMoeTopK;
+  const std::string type = argc > 2 ? argv[2] : "all";
+  const int rows = argc > 3 ? std::atoi(argv[3]) : 1024;
+  const std::string which = argc > 4 ? argv[4] : "both";
+  const std::string kernel = argc > 5 ? argv[5] : "mmq";
+  if (rows < 17 || rows > 4096 || (kernel != "mmq" && kernel != "mma16" && kernel != "fp4")) {
+    std::printf("usage: cuda_bench moepf [TYPE|all] [ROWS 17..4096] [gu|down|both] [mmq|mma16|fp4]\n");
+    std::exit(2);
+  }
+  struct Case {
+    int dtype;
+    const char* name;
+    bool down;
+  };
+  const Case cases[] = {{FLYX_DT_GGML_IQ2_S, "IQ2_S", false},     {FLYX_DT_GGML_IQ2_XXS, "IQ2_XXS", false},
+                        {FLYX_DT_GGML_IQ1_S, "IQ1_S", false},     {FLYX_DT_GGML_IQ2_XS, "IQ2_XS", false},
+                        {FLYX_DT_GGML_IQ3_XXS, "IQ3_XXS", false}, {FLYX_DT_GGML_Q4_K, "Q4_K", false},
+                        {FLYX_DT_GGML_Q2_0, "Q2_0", true},        {FLYX_DT_GGML_MXFP4, "MXFP4", true},
+                        {FLYX_DT_GGML_IQ4_NL, "IQ4_NL", true},    {FLYX_DT_GGML_Q8_0, "Q8_0", false},
+                        {FLYX_DT_GGML_Q8_0, "Q8_0", true},        {FLYX_DT_GGML_NVFP4, "NVFP4", false},
+                        {FLYX_DT_GGML_NVFP4, "NVFP4", true}};
+  header();
+  std::printf("Inkling-2-Mini prefill experts, E=%d top=%d, %d rows, Zipf 0.8 routes\n"
+              "op      format    rows       us   eff_TOPS  checksum\n", E, top, rows);
+  blocks_init();
+  // Routes: each row takes `top` distinct experts drawn with weights 1 / (rank + 1)^0.8 of a shuffled bank.
+  std::vector<int> routes(size_t(rows) * top);
+  {
+    uint64_t seed = 0x9e3779b97f4a7c15ull;
+    auto next = [&] {
+      seed ^= seed << 13, seed ^= seed >> 7, seed ^= seed << 17;
+      return seed;
+    };
+    std::vector<int> bank(E);
+    std::iota(bank.begin(), bank.end(), 0);
+    for (int i = E - 1; i > 0; --i) std::swap(bank[size_t(i)], bank[size_t(next() % uint64_t(i + 1))]);
+    std::vector<double> cdf(E);
+    double total = 0;
+    for (int i = 0; i < E; ++i) cdf[size_t(i)] = total += 1.0 / std::pow(double(i + 1), 0.8);
+    for (int r = 0; r < rows; ++r)
+      for (int k = 0; k < top; ++k) {
+        int e;
+        do {
+          const double u = double(next() >> 11) * (1.0 / 9007199254740992.0) * total;
+          e = bank[size_t(std::lower_bound(cdf.begin(), cdf.end(), u) - cdf.begin())];
+        } while (std::find(routes.begin() + ptrdiff_t(r) * top, routes.begin() + ptrdiff_t(r) * top + k, e) !=
+                 routes.begin() + ptrdiff_t(r) * top + k);
+        routes[size_t(r) * top + size_t(k)] = e;
+      }
+  }
+  MoeBenchBuffers mem;
+  const size_t pairs = size_t(rows) * top;
+  int* eidx = mem.alloc<int>(pairs);
+  CK(cudaMemcpy(eidx, routes.data(), pairs * sizeof(int), cudaMemcpyHostToDevice));
+  float* ew = mem.alloc<float>(pairs);
+  k_fill_f<<<64, 256>>>(ew, pairs, 23u, 0.05f, 0.1f);
+  float* rs = mem.alloc<float>(E);
+  k_fill_f<<<1, 256>>>(rs, E, 7u, 0.5f, 0.5f);
+  MoeScratch sc{};
+  sc.chunk_rows = rows;
+  sc.max_experts = E;
+  sc.max_top_k = top;
+  sc.pairs = mem.alloc<int>(pairs);
+  sc.tasks = mem.alloc<MoeTask>(pairs + E);
+  sc.n_tasks = mem.alloc<int>(1);
+  sc.stage_elems = pairs * std::max(H, I);
+  sc.q8_a = mem.alloc<int8_t>(sc.stage_elems * sizeof(bf16));
+  sc.q8_d = mem.alloc<float>(sc.stage_elems / 32);
+  sc.q8_s = mem.alloc<float>(sc.stage_elems / 16);
+  sc.down_buf = mem.alloc<float>(pairs * H);
+  float* x = mem.alloc<float>(size_t(rows) * H);
+  k_fill_f<<<256, 256>>>(x, size_t(rows) * H, 31u, -1.f, 2.f);
+  float* act = mem.alloc<float>(pairs * I);
+  k_fill_f<<<256, 256>>>(act, pairs * I, 37u, -1.f, 2.f);
+  float* gu_out = mem.alloc<float>(pairs * I);
+  float* y = mem.alloc<float>(size_t(rows) * H);
+  cudaStream_t st;
+  CK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
+  KernelOptions options = g_bench_opts;
+  options.moe_mmq = kernel == "mmq";
+  options.moe_nvfp4 = kernel == "fp4" ? 2 : kernel == "mmq" ? 1 : 0;  // NVFP4: FP4 or bf16 inputs, or the 16-row
+  const Launch launch{st, nullptr, &options};
+  auto hash_of = [&](const float* p, size_t n) {
+    std::vector<float> host(n);
+    CK(cudaMemcpy(host.data(), p, n * sizeof(float), cudaMemcpyDeviceToHost));
+    const auto* b = reinterpret_cast<const uint8_t*>(host.data());
+    uint64_t h = 14695981039346656037ull;
+    for (size_t j = 0; j < n * sizeof(float); ++j) h = (h ^ b[j]) * 1099511628211ull;
+    return h;
+  };
+  for (const Case& c : cases) {
+    if (type != "all" && type != c.name) continue;
+    const bool down = c.down;
+    if ((which == "gu" && down) || (which == "down" && !down)) continue;
+    const int N = down ? H : 2 * I, K = down ? I : H;
+    const bool nvfp4 = c.dtype == FLYX_DT_GGML_NVFP4;  // the planes NVFP4 experts load into, random codes and scales
+    const BlockLayout l = blocks_layout(c.dtype);
+    if (!nvfp4 && K % l.values) continue;
+    std::vector<BlockMat> packed;
+    ExpertMat W{};
+    W.n_experts = E;
+    W.N = N;
+    W.rs = rs;
+    uint8_t *fp4_q = nullptr, *fp4_s = nullptr;
+    if (nvfp4) {
+      const size_t values = size_t(E) * N * K;
+      CK(cudaMalloc(&fp4_q, values / 2));
+      CK(cudaMalloc(&fp4_s, values / 16));
+      k_fill<<<1024, 256>>>(fp4_q, values / 2, 101u, 0, 0);
+      k_fill<<<1024, 256>>>(fp4_s, values / 16, 103u, 16, 32);
+      W.q = fp4_q;
+      W.s = fp4_s;
+      sc.bf16_a = reinterpret_cast<bf16*>(sc.q8_a);  // the 16-row kernel's staged rows (stage_elems * 2 bytes)
+      if (kernel == "fp4" && !sc.a4 && moe_w4a4_supported()) {  // the FP4 inputs' planes (moe_quant_a4)
+        sc.a4_bytes = std::max(moe_a4_bytes(rows, H), moe_a4_bytes(int(pairs), I));
+        sc.a4 = mem.alloc<uint8_t>(sc.a4_bytes);
+      }
+    } else {
+      packed = block_copies(c.dtype, E * N, K);
+      W.blk = packed.front();
+      W.blk.q8 = true;
+    }
+    const double macs = double(pairs) * N * K;
+    {
+      auto call = [&] {
+        if (down) moe_down(act, I, W, eidx, ew, rows, top, H, K, y, H, false, &sc, launch);
+        else moe_gate_up(x, H, W, eidx, rows, top, I, K, 6.f, 8.f, true, gu_out, I, &sc, launch);
+      };
+      CK(cudaStreamSynchronize(st));
+      double ms = 0;
+      {
+        for (int i = 0; i < 3; ++i) call();
+        cudaEvent_t a, b;
+        CK(cudaEventCreate(&a));
+        CK(cudaEventCreate(&b));
+        CK(cudaEventRecord(a, st));
+        for (int i = 0; i < 10; ++i) call();
+        CK(cudaEventRecord(b, st));
+        CK(cudaEventSynchronize(b));
+        float t = 0;
+        CK(cudaEventElapsedTime(&t, a, b));
+        ms = t / 10;
+        cudaEventDestroy(a);
+        cudaEventDestroy(b);
+      }
+      const uint64_t h = down ? hash_of(y, size_t(rows) * H) : hash_of(gu_out, pairs * I);
+      std::printf("%-7s %-8s %5d %8.1f %9.2f  %016llx\n", down ? "down" : "gate|up", c.name, rows, ms * 1e3,
+                  2 * macs / (ms * 1e9), static_cast<unsigned long long>(h));
+      std::fflush(stdout);
+    }
+    if (nvfp4) {
+      CK(cudaFree(fp4_q));
+      CK(cudaFree(fp4_s));
+    } else {
+      free_copies(packed);
+    }
+  }
+  CK(cudaStreamDestroy(st));
 }
 
 // NVFP4 weights: bytes streamed are K/2 + K/16 (+4) per output column.
@@ -1160,6 +1329,92 @@ void bench_flash(int argc, char** argv) {
                   (void*)P})
     cudaFree(p);
 }
+// Index keys as write_index keeps them: `dim` raw values and the three rotary coordinates of the position.
+__global__ void k_fill_index_keys(float* keys, int positions, int dim, uint32_t seed) {
+  const size_t width = size_t(dim) + 3, n = size_t(positions) * width;
+  for (size_t i = blockIdx.x * size_t(blockDim.x) + threadIdx.x; i < n; i += size_t(gridDim.x) * blockDim.x) {
+    const size_t pos = i / width, d = i % width;
+    keys[i] = d < size_t(dim) ? float(weight_hash(i, seed) >> 8) * (2.f / 16777216.f) - 1.f : __int_as_float(int(pos));
+  }
+}
+
+// cuda_bench qsa [ROWS...]: QSA (indexed attention, kernels/indexed_attention.cu) at Qwen4-35B-A3B's shape per layer
+// (16 query heads over 2 KV heads of 256 dims, partial rotary 64 interleaved over [11, 11, 10]; the indexer's 4 heads
+// of 128 dims scoring groups of 4 keys, its 2048 tokens: 512 groups) at 8K, 32K, 128K and 256K positions: us a layer
+// for a pass of ROWS rows ending there (1: decoding; 8: a round of drafts; 1024: a prompt pass's chunk), binary16
+// K/V, and the bytes a position takes (K/V and the indexer's raw keys).
+void bench_qsa(int argc, char** argv) {
+  header();
+  const int nh = 16, nkv = 2, hd = 256, dim = 128, heads = 4, group = 4, keep = 2048 / group;
+  std::vector<int> row_counts;
+  for (int i = 2; i < argc; ++i) row_counts.push_back(std::atoi(argv[i]));
+  if (row_counts.empty()) row_counts = {1, 8, 1024};
+  cudaStream_t st = nullptr;  // time_ms's events are on the default stream
+  const int max_rows = *std::max_element(row_counts.begin(), row_counts.end());
+  float* ones;
+  CK(cudaMalloc(&ones, dim * 4));
+  k_fill_f<<<1, 128>>>(ones, dim, 1u, 1.f, 0.f);
+  SparseIndex ix{dim, heads, group, keep, 64, 10000000.0, MRoPE{{11, 11, 10}, 1, nullptr}, ones, ones, 1e-6f, 0.f};
+  float *proj, *q, *gate, *out;
+  CK(cudaMalloc(&proj, size_t(max_rows) * (heads + 1) * dim * 4));
+  CK(cudaMalloc(&q, size_t(max_rows) * nh * hd * 4));
+  CK(cudaMalloc(&gate, size_t(max_rows) * nh * hd * 4));
+  CK(cudaMalloc(&out, size_t(max_rows) * nh * hd * 4));
+  k_fill_f<<<256, 256>>>(q, size_t(max_rows) * nh * hd, 41u, -1.f, 2.f);
+  k_fill_f<<<256, 256>>>(gate, size_t(max_rows) * nh * hd, 43u, -1.f, 2.f);
+  DevParams* P;
+  CK(cudaMalloc(&P, sizeof(DevParams)));
+  const size_t kv_bytes = size_t(2) * nkv * hd * 2, index_bytes = size_t(dim + 3) * 4;
+  std::printf("QSA layer (16 x 256 heads over 2, indexer 4 x 128, groups of 4, top 2048): us a layer; a position "
+              "keeps %zu B (K/V binary16 %zu, index keys float32 %zu)\n",
+              kv_bytes + index_bytes, kv_bytes, index_bytes);
+  for (int ctx : {8192, 32768, 131072, 262144}) {
+    const size_t cells = size_t(ctx) * nkv * hd;
+    kv16 *K, *V;
+    float *keys, *scores;
+    int* selected;
+    CK(cudaMalloc(&K, cells * 2));
+    CK(cudaMalloc(&V, cells * 2));
+    CK(cudaMalloc(&keys, size_t(ctx) * (dim + 3) * 4));
+    const int stride = ctx / group + 1;
+    CK(cudaMalloc(&scores, size_t(kIndexTile) * stride * 4));
+    CK(cudaMalloc(&selected, size_t(kIndexTile) * keep * 4));
+    k_fill_kv<<<1024, 256>>>(K, cells, 31u, -1.f, 2.f);
+    k_fill_kv<<<1024, 256>>>(V, cells, 37u, -1.f, 2.f);
+    k_fill_index_keys<<<1024, 256>>>(keys, ctx, dim, 53u);
+    KvRef kv{};
+    kv.k = K;
+    kv.v = V;
+    std::printf("  ctx %6d |", ctx);
+    for (int rows : row_counts) {
+      DevParams hp{};
+      hp.position = ctx - rows;  // the pass's last row sees ctx positions
+      CK(cudaMemcpy(P, &hp, sizeof(hp), cudaMemcpyHostToDevice));
+      // write_index rewrites the pass's rows of proj (its queries rotated in place) and keys: fresh ones each call.
+      const double us = 1e3 * time_ms(
+                                  [&] {
+                                    k_fill_f<<<64, 256, 0, st>>>(proj, size_t(rows) * (heads + 1) * dim, 47u, -1.f, 2.f);
+                                    indexed_attention(ix, proj, keys, scores, stride, selected, q, kv, nh, nkv, hd, gate,
+                                                      nh * hd, out, rows, P, nullptr, st);
+                                  },
+                                  rows > 64 ? 3 : 20);
+      const double fill = 1e3 * time_ms(
+                                    [&] {
+                                      k_fill_f<<<64, 256, 0, st>>>(proj, size_t(rows) * (heads + 1) * dim, 47u, -1.f,
+                                                                   2.f);
+                                    },
+                                    20);
+      std::printf(" rows %4d %10.1f us |", rows, us - fill);
+    }
+    std::printf("\n");
+    cudaFree(K);
+    cudaFree(V);
+    cudaFree(keys);
+    cudaFree(scores);
+    cudaFree(selected);
+  }
+}
+
 // A round's exact attention over an FP8 cache in page-locked host memory: `cuda_bench attnhost
 // NH NKV CTX` (by default the 27B: 24 query heads over 4 KV heads, head dim 256, 116,999 positions).  For 1 to 16
 // rows: the attention reading the cache from device memory, reading it from host memory over the bus, and the copy
@@ -2243,6 +2498,38 @@ __global__ void k_sum_words(const uint32_t* p, size_t n, unsigned long long* out
   atomicAdd(out, s);
 }
 
+// Transfer ceiling for the layer ring. Allocate and touch pinned memory before the timed interval.
+void bench_h2d() {
+  cudaStream_t stream;
+  cudaEvent_t begin, end;
+  CK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
+  CK(cudaEventCreate(&begin));
+  CK(cudaEventCreate(&end));
+  constexpr size_t capacity = size_t(256) << 20;
+  uint8_t *host, *device;
+  CK(cudaMallocHost(&host, capacity));
+  CK(cudaMalloc(&device, capacity));
+  std::memset(host, 0x5a, capacity);
+  for (size_t bytes : {size_t(4) << 20, size_t(32) << 20, capacity}) {
+    const int repetitions = int(4 * capacity / bytes);
+    CK(cudaMemcpyAsync(device, host, bytes, cudaMemcpyHostToDevice, stream));
+    CK(cudaEventRecord(begin, stream));
+    for (int i = 0; i < repetitions; ++i)
+      CK(cudaMemcpyAsync(device, host, bytes, cudaMemcpyHostToDevice, stream));
+    CK(cudaEventRecord(end, stream));
+    CK(cudaEventSynchronize(end));
+    float ms;
+    CK(cudaEventElapsedTime(&ms, begin, end));
+    std::printf("pinned H2D %zu MiB x %d: %.3f GB/s (%.2f ms)\n", bytes >> 20, repetitions,
+                bytes * double(repetitions) / (ms * 1e6), ms);
+  }
+  CK(cudaFree(device));
+  CK(cudaFreeHost(host));
+  CK(cudaEventDestroy(begin));
+  CK(cudaEventDestroy(end));
+  CK(cudaStreamDestroy(stream));
+}
+
 void bench_host_read() {
   unsigned long long* out = nullptr;
   CK(cudaMalloc(&out, 8));
@@ -2420,9 +2707,14 @@ void bench_mt(int argc, char** argv) {
 
 }  // namespace
 
+namespace flyx::bench {
+int cold_dot_bench(int argc, char** argv);
+}
+
 int main(int argc, char** argv) {
   std::string what = argc > 1 ? argv[1] : "gemm";
   // This tuning family uses the recorded decode timings from real model runs.
+  if (what == "cold_dot") return flyx::bench::cold_dot_bench(argc - 2, argv + 2);
   if (what == "tune" && argc > 2 && std::string(argv[2]) == "strata_placement") return tune(argc - 2, argv + 2);
 #if !FLYX_TUNE_CANDIDATES
   if (what == "skinny" || what == "fp4" || what == "fp4cfgs" || what == "fp4rows" || what == "tune" ||
@@ -2441,8 +2733,16 @@ int main(int argc, char** argv) {
     g_bench_opts.pdl = gemm_tuning_pdl(g_bench_opts.tuning);
     if (const char* e = std::getenv("FLYX_BENCH_PDL")) g_bench_opts.pdl = std::string(e) == "1";
   }
+  if (what == "h2d") {
+    bench_h2d();
+    return 0;
+  }
   if (what == "moe") {  // uses its own routing and staging scratch
     bench_moe();
+    return 0;
+  }
+  if (what == "moepf") {  // likewise, prefill row counts
+    bench_moe_prefill(argc, argv);
     return 0;
   }
   if (what == "paging") return bench_paging(argc, argv);  // the device's memory as it is, no scratch beside it
@@ -2469,6 +2769,7 @@ int main(int argc, char** argv) {
   else if (what == "flash") bench_flash(argc, argv);
   else if (what == "strata") bench_strata(argc, argv);
   else if (what == "attnhost") bench_attn_host(argc, argv);
+  else if (what == "qsa") bench_qsa(argc, argv);
   else if (what == "w12") bench_w12();
   else if (what == "pick") bench_pick();
   else if (what == "dots") bench_dots();
@@ -2485,8 +2786,10 @@ int main(int argc, char** argv) {
   else if (what == "graphs") bench_graphs(argc, argv);
   else if (what == "mt") bench_mt(argc, argv);
   else {
-    std::printf("usage: cuda_bench gemm|skinny|fp4|fp4cfgs|fp4rows|tune|gdn|decode|tc|attn|flash|strata|mlp|w4a4|w12|pick|dots|blocks|q8runs|rounds|"
-                "round|moe|glu|pass|stack|mma|host_read|stream|graphs|paging|mt\n");
+    std::printf("usage: cuda_bench "
+                "gemm|skinny|fp4|fp4cfgs|fp4rows|tune|gdn|decode|tc|attn|flash|strata|mlp|w4a4|w12|pick|dots|blocks|"
+                "q8runs|rounds|"
+                "round|moe|moepf|cold_dot|glu|pass|stack|mma|host_read|stream|graphs|paging|mt|qsa\n");
     return 2;
   }
   return 0;

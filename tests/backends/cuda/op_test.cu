@@ -37,10 +37,14 @@ int main(int argc, char** argv) {
     if (std::strcmp(argv[2], "shortconv_res_mix_norm") == 0) filtered_test = test_inkling2_sublayer_fusion;
     if (std::strcmp(argv[2], "inkling2_rel_attn") == 0) filtered_test = test_rel_attention;
     if (std::strcmp(argv[2], "inkling2_moe") == 0) filtered_test = test_inkling2_moe;
+    if (std::strcmp(argv[2], "separate_gate_up") == 0) filtered_test = test_moe_separate_gate_up;
+    if (std::strcmp(argv[2], "hybrid_gate_up") == 0) filtered_test = test_hybrid_gate_up;
+    if (std::strcmp(argv[2], "hc") == 0) filtered_test = test_hc;
   }
   if (argc != 1 && !filtered_test) {
     std::fprintf(stderr,
-                 "usage: cuda_op_test [--filter ple|attn_res_mix|shortconv_res_mix_norm|inkling2_rel_attn|inkling2_moe]\n");
+                 "usage: cuda_op_test [--filter ple|attn_res_mix|shortconv_res_mix_norm|inkling2_rel_attn|inkling2_moe|"
+                 "separate_gate_up|hybrid_gate_up|hc]\n");
     return 2;
   }
   // A nonfinite element between two matching ones must not disappear in the max-error reduction.
@@ -105,6 +109,8 @@ int main(int argc, char** argv) {
   test_attention(128, 64, 48, 8, 9, 700, true, 1e6);     // G = 6 at head dim 128, rows not a multiple of two
   test_attention(128, 64, 64, 8, 16, 300, true, 1e6);    // G = 8
   test_attention(256, 64, 32, 4, 3, 300, true, 1e6);     // G = 8 at head dim 256
+  // Qwen4's heads (16 over 2, 256 dims): a QSA prompt pass's dense rows on tensor cores, 1 to 16 of them
+  for (int rows : {1, 2, 3, 7, 15, 16}) test_attention(256, 64, 16, 2, rows, 2048, true, 1e7);
   // No q/k norms (Llama) in MiniCPM5-1B's layer: 16 query heads on 2 KV heads of 128, the whole head
   // rotated.  100 rows give a block three heads, which the barrier standing in for the norm's sum keeps apart.
   test_attention(128, 128, 16, 2, 16, 300, true, 5e6, 0, false);   // verify rows
@@ -123,6 +129,7 @@ int main(int argc, char** argv) {
   test_attention_fp8(128, 64, 48, 8, 9, 700, 1e6);   // G = 6 at head dim 128: the grouped kernel, 3 heads a block
   test_attention_fp8(128, 64, 16, 8, 37, 300, 1e6);  // G = 2 at head dim 128 (Qwen3-0.6B, 1.7B): a block a head
   test_attention_fp8(256, 64, 8, 4, 37, 300, 1e7);   // G = 2 at head dim 256: a block a head
+  test_attention_fp8(256, 64, 16, 2, 7, 2048, 1e7);  // Qwen4's heads, a few dense rows of a prompt pass
   test_attention_fp8(128, 128, 16, 2, 100, 50, 5e6, false);  // MiniCPM5-1B's layer, no q/k norms: a prefill chunk
   test_attention_fp8(128, 128, 16, 2, 1, 1000, 5e6, false);  // ... decode
   // A tree round of more than 16 rows: MiniCPM5-1B's layer, then about rows_attention_from (some rows on tensor
@@ -167,6 +174,10 @@ int main(int argc, char** argv) {
   test_lora_kernels();
   test_hc();
   test_sparse_index();
+  for (bool rotary : {false, true}) {
+    test_sparse_index_wide(false, rotary);
+    test_sparse_index_wide(true, rotary);
+  }
   test_ple();
   test_gdn(GdnDims{2,4,16,16,4,0,true}, 7, 1e-5);
   test_gdn(GdnDims{2, 4, 16, 16, 4}, 7, 1e-5);     // tiny model
@@ -176,6 +187,7 @@ int main(int argc, char** argv) {
   test_gdn(GdnDims{2, 4, 64, 48, 4}, 4, 1e-5);     // one-kernel round path: a partial block of state rows
   test_gdn(GdnDims{4, 8, 128, 128, 4}, 4, 1e-5);   // one-kernel round path, Qwen3.5 head dims
   test_gdn(GdnDims{4, 8, 128, 128, 4}, 8, 1e-5);   // one-kernel round path at its most rows
+  test_gdn(GdnDims{4, 8, 128, 128, 4, 0, true}, 4, 1e-5);  // one-kernel round path, Qwen4 sigmoid output gate
   test_gdn(GdnDims{2, 4, 64, 48, 4}, 6, 1e-5);     // one-kernel round path, 6 rows, a partial block
   test_gdn(GdnDims{2, 4, 32, 32, 2}, 3, 1e-5);     // one-kernel round path, ck 2
   test_gdn_chunk(GdnDims{1, 2, 128, 128, 4}, 300, 0, 1e-2);   // bf16 products (8 bits) into float32, as FLA's
@@ -228,6 +240,8 @@ int main(int argc, char** argv) {
   test_rel_attention();
   test_inkling2_rel_strata();
   test_inkling2_moe();
+  test_moe_separate_gate_up();
+  test_hybrid_gate_up();
   test_dspark();
   return report_result();
 }

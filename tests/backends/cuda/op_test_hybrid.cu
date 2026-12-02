@@ -1,0 +1,604 @@
+// Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
+// The hybrid cold experts' CPU gate|up (backends/cuda/runtime/offload/cpu_gate_up.cpp) against the rounds' GPU
+// kernel: the same bits, for every block type it takes, every instruction set this CPU has, and shapes at the
+// lanes' edges (fewer groups than the warp's 32 lanes, a last round of them partly filled, odd columns).
+#include "tests/backends/cuda/op_test.cuh"
+
+#include "backends/cuda/runtime/offload/cpu_gate_up.h"
+#include "backends/cuda/runtime/offload/hybrid_pool.h"
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <cstring>
+#include <new>
+#include <system_error>
+#include <thread>
+
+namespace flyx::optest {
+namespace {
+
+template <class T>
+std::vector<T> fetch(const T* p, size_t n) {
+  std::vector<T> v(n);
+  CK(cudaMemcpy(v.data(), p, n * sizeof(T), cudaMemcpyDeviceToHost));
+  return v;
+}
+
+void check(bool ok, const std::string& what) {
+  std::printf("  %-4s %s\n", ok ? "ok" : "FAIL", what.c_str());
+  if (!ok) ++g_fail;
+}
+
+void hybrid_case(int dtype, int K, int I, int R, bool gains) {
+  constexpr int E = 5, top_k = 2;
+  const int N = 2 * I, ldx = K + 7, ld = N + 3, M = R * top_k, units = K / 32;
+  const BlockType& bt = block_type(dtype);
+  seed("hybrid_gate_up", dtype * 131 + K + 7 * I + R);
+  std::vector<int> ids(static_cast<size_t>(M), 0);
+  for (int p = 0; p < M; ++p) ids[size_t(p)] = int(rng() % E);
+  int* eidx = dev<int>(ids.size());
+  CK(cudaMemcpy(eidx, ids.data(), ids.size() * sizeof(int), cudaMemcpyHostToDevice));
+  Vec xs = randv(size_t(R) * ldx, 0.25);
+  for (int i = 0; i < 32 && i < K; ++i) xs[size_t(i)] = 0.0;  // a group of zeros: its scale is 0
+  float* x = up(xs);
+  float* rs = gains ? up({0.75, 1.125, 0.5, 1.5, 0.625}) : nullptr;
+  ExpertMat w{};
+  w.n_experts = E;
+  w.N = N;
+  w.rs = rs;
+  w.blk = up_blocks(dtype, random_blocks(bt, size_t(E) * N * (K / 256)), E * N);
+  w.blk.q8 = true;
+  MoeScratch sc{};
+  sc.chunk_rows = R;
+  sc.max_experts = E;
+  sc.max_top_k = top_k;
+  sc.pairs = dev<int>(ids.size());
+  sc.tasks = dev<MoeTask>(ids.size());
+  sc.n_tasks = dev<int>(1);
+  sc.stage_elems = size_t(M) * K;
+  sc.q8_a = dev<int8_t>(sc.stage_elems);
+  sc.q8_d = dev<float>(sc.stage_elems / 32);
+  sc.q8_s = dev<float>(sc.stage_elems / 16);
+  float* out = dev<float>(size_t(M) * ld);
+  CK(cudaMemset(out, 0xff, size_t(M) * ld * sizeof(float)));
+  moe_gate_up(x, ldx, w, eidx, R, top_k, I, K, 6.f, 8.f, false, out, ld, &sc, TL);
+  CK(cudaDeviceSynchronize());
+
+  const auto gpu = fetch(out, size_t(M) * ld);
+  const auto q8 = fetch(sc.q8_a, size_t(R) * K);
+  const auto q8d = fetch(sc.q8_d, size_t(R) * units);
+  const int stride = cpu_gate_up_stride(dtype), blocks = K / 256;
+  const auto payload = fetch(w.blk.data, size_t(E) * N * blocks * stride);
+  const auto scales = fetch(w.blk.scales, size_t(E) * N * blocks);
+  const std::vector<float> gain = gains ? fetch(rs, E) : std::vector<float>(E, 1.f);
+
+  for (CpuIsa isa : {CpuIsa::scalar, CpuIsa::avx2, CpuIsa::avx512}) {
+    if (isa > cpu_gate_up_isa()) continue;
+    std::vector<float> cpu(size_t(M) * ld, -1.f);
+    for (int e = 0; e < E; ++e) {
+      // An expert's pairs as one job (its rows' inputs and outputs by index), the way a round's are.
+      std::vector<int> x_rows, out_rows;
+      for (int p = 0; p < M; ++p)
+        if (ids[size_t(p)] == e) x_rows.push_back(p / top_k), out_rows.push_back(p);
+      if (x_rows.empty()) continue;
+      CpuGateUpJob job;
+      job.dtype = dtype;
+      job.K = K;
+      job.payload = payload.data() + size_t(e) * N * blocks * stride;
+      job.scales = scales.data() + size_t(e) * N * blocks;
+      job.gain = gain[size_t(e)];
+      job.x = q8.data();
+      job.dx = q8d.data();
+      job.rows = int(x_rows.size());
+      job.x_rows = x_rows.data();
+      job.out_rows = out_rows.data();
+      job.out = cpu.data();
+      job.ld_out = size_t(ld);
+      // Two column ranges, as two workers take them.
+      cpu_gate_up(job, 0, N / 3, isa);
+      cpu_gate_up(job, N / 3, N, isa);
+    }
+    size_t same = 0, total = 0;
+    for (int p = 0; p < M; ++p)
+      for (int n = 0; n < N; ++n, ++total)
+        same += std::memcmp(&cpu[size_t(p) * ld + n], &gpu[size_t(p) * ld + n], sizeof(float)) == 0;
+    const char* name = isa == CpuIsa::avx512 ? "AVX-512" : isa == CpuIsa::avx2 ? "AVX2" : "scalar";
+    const std::string label = std::string("hybrid gate|up ") + bt.name + " K=" + std::to_string(K) +
+                              " N=" + std::to_string(N) + " R=" + std::to_string(R) + (gains ? " gains " : " ") +
+                              name + ": the GPU's bits";
+    check(same == total, label + " (" + std::to_string(same) + " / " + std::to_string(total) + ")");
+  }
+  for (void* p : std::initializer_list<void*>{eidx, x, rs, sc.pairs, sc.tasks, sc.n_tasks, sc.q8_a, sc.q8_d, sc.q8_s,
+                                              out, const_cast<uint8_t*>(w.blk.data),
+                                              const_cast<uint16_t*>(w.blk.scales)})
+    if (p) CK(cudaFree(p));
+}
+
+// A round's GPU side with the CPU's workers (hybrid.cu, hybrid_pool.cpp) against the round's own gate|up GEMM: the
+// experts' pages are host memory, hybrid_publish hands the workers half the candidates, the GEMM takes the other
+// pairs, and hybrid_wait and hybrid_finish land the CPU's; the activations (fused) or the raw rows bit for bit, for
+// every way the CPU's part can end: answered in time; refused (pages not marked readable); late (no worker serves the
+// mailbox: the wait runs out and the GPU computes them); busy (a generation still unanswered: the GPU takes them all);
+// and two mailboxes on two streams the same workers serve at once.  Wrap and wrap refused: answered and refused at the
+// generation after 0x7fffffff (a sequence's 2^31st visit), which wraps to 1: unmasked it was 0x80000000, its own refusal
+// (gen | kHybridRefused), and a refused visit then read as answered and landed the mailbox's old sums.
+// Held: the online bias at -kHybridMaxJobs, so the CPU takes none of the visit (the GPU computes every pair).
+enum class HybridMode { in_time, refused, late, busy, two, wrap, wrap_refused, held };
+
+struct HybridBox {
+  HybridMailbox* box = nullptr;
+  HybridVisit* visit = nullptr;
+  int* ids = nullptr;
+  float* out = nullptr;
+  MoeScratch sc{};  // the staged inputs shared, the grouping its own (two streams at once)
+};
+
+// A round's visit of R rows over E experts (top_k a row, K inputs, I SiTU columns): by default a small one; the
+// Inkling-2 shape (K = 2304, I = 1152, top-8) too, whose GEMMs take the variants that shape takes.
+struct HybridRoundShape {
+  int E = 8, top_k = 2, K = 512, I = 64;
+  int threads = 2, rounds = 1;  // the pool's workers; the rounds run one after the other, each checked
+};
+
+void hybrid_round_case(int dtype, int R, bool fused, HybridMode mode, HybridRoundShape shape = {}) {
+  const int E = shape.E, top_k = shape.top_k, K = shape.K, I = shape.I, N = 2 * I;
+  const int M = R * top_k, ldx = K, ld = fused ? I : N, N_work = fused ? I : N;
+  const BlockType& bt = block_type(dtype);
+  seed("hybrid_round", dtype, R, int(fused), int(mode), K);
+  std::vector<int> ids(static_cast<size_t>(M), 0);
+  for (int r = 0; r < R; ++r) {  // top_k distinct experts a row
+    std::vector<int> pick;
+    while (int(pick.size()) < top_k) {
+      const int e = int(rng() % E);
+      if (std::find(pick.begin(), pick.end(), e) == pick.end()) pick.push_back(e);
+    }
+    for (int k = 0; k < top_k; ++k) ids[size_t(r) * top_k + k] = pick[size_t(k)];
+  }
+  int* eidx = dev<int>(ids.size());
+  CK(cudaMemcpy(eidx, ids.data(), ids.size() * sizeof(int), cudaMemcpyHostToDevice));
+  float* x = up(randv(size_t(R) * ldx, 0.25));
+  Vec gains(static_cast<size_t>(E));
+  for (int e = 0; e < E; ++e) gains[size_t(e)] = 0.5 + 0.125 * (e % 9);
+  float* rs = up(gains);
+  ExpertMat w{};
+  w.n_experts = E;
+  w.N = N;
+  w.rs = rs;
+  w.blk = up_blocks(dtype, random_blocks(bt, size_t(E) * N * (K / 256)), E * N, true);  // host pages
+  w.blk.q8 = true;
+  MoeScratch sc{};
+  sc.chunk_rows = R;
+  sc.max_experts = E;
+  sc.max_top_k = top_k;
+  sc.pairs = dev<int>(ids.size());
+  sc.tasks = dev<MoeTask>(ids.size());
+  sc.n_tasks = dev<int>(1);
+  sc.stage_elems = size_t(M) * K;
+  sc.q8_a = dev<int8_t>(sc.stage_elems);
+  sc.q8_d = dev<float>(sc.stage_elems / 32);
+  sc.q8_s = dev<float>(sc.stage_elems / 16);
+  const float beta = 6.f, lb = 8.f;
+  float* want_d = dev<float>(size_t(M) * ld);
+  moe_stage_q8(x, ldx, K, R, sc, false, TL.st);
+  moe_gate_up(x, ldx, w, eidx, R, top_k, I, K, beta, lb, fused, want_d, ld, &sc, TL, true);
+  CK(cudaDeviceSynchronize());
+  const auto want = fetch(want_d, size_t(M) * ld);
+
+  const int stride = cpu_gate_up_stride(dtype), blocks = K / 256;
+  const size_t payload_bytes = size_t(E) * N * blocks * stride, scale_bytes = size_t(E) * N * blocks * 2;
+  HybridPool pool(shape.threads, cpu_gate_up_isa());
+  uint8_t* held_host = nullptr;  // held: the online share, in mapped host memory as the pool keeps it
+  const volatile uint8_t* held_share = nullptr;
+  if (mode == HybridMode::held) {
+    CK(cudaHostAlloc(reinterpret_cast<void**>(&held_host), kHybridSlots, cudaHostAllocMapped));
+    std::memset(held_host, 255, kHybridSlots);
+    held_host[3] = 0;
+    void* device = nullptr;
+    CK(cudaHostGetDevicePointer(&device, held_host, 0));
+    held_share = static_cast<const volatile uint8_t*>(device);
+  }
+  constexpr size_t kPage = 4096;
+  for (auto [base, bytes] : {std::pair{static_cast<const uint8_t*>(w.blk.data), payload_bytes},
+                             std::pair{reinterpret_cast<const uint8_t*>(w.blk.scales), scale_bytes}}) {
+    const size_t pages = (bytes + kPage - 1) / kPage;
+    pool.add_plane(base, pages, kPage);
+    for (size_t p = 0; p < pages; ++p)
+      pool.set_readable(base, p, mode != HybridMode::refused && mode != HybridMode::wrap_refused);
+  }
+  uint8_t* cpu_ok = dev<uint8_t>(E);
+  CK(cudaMemset(cpu_ok, 1, E));
+  HybridMailbox layout{};
+  const size_t box_bytes = hybrid_mailbox_layout(K, N, &layout);
+  const int boxes = mode == HybridMode::two ? 2 : 1;
+  std::vector<HybridBox> hb(static_cast<size_t>(boxes));
+  std::vector<cudaStream_t> streams(size_t(boxes), TL.st);
+  for (int i = 0; i < boxes; ++i) {
+    void* p = nullptr;
+    CK(cudaHostAlloc(&p, box_bytes, cudaHostAllocMapped));
+    std::memset(p, 0, box_bytes);
+    auto* box = static_cast<HybridMailbox*>(p);
+    box->x_at = layout.x_at, box->dx_at = layout.dx_at, box->out_at = layout.out_at, box->ld_out = layout.ld_out;
+    box->rows = layout.rows, box->K_max = layout.K_max, box->N_max = layout.N_max;
+    hb[size_t(i)].box = box;
+    hb[size_t(i)].visit = dev<HybridVisit>(1);
+    CK(cudaMemset(hb[size_t(i)].visit, 0, sizeof(HybridVisit)));
+    hb[size_t(i)].ids = dev<int>(ids.size());
+    hb[size_t(i)].out = dev<float>(size_t(M) * ld);
+    hb[size_t(i)].sc = sc;
+    hb[size_t(i)].sc.pairs = dev<int>(ids.size());
+    hb[size_t(i)].sc.tasks = dev<MoeTask>(ids.size());
+    hb[size_t(i)].sc.n_tasks = dev<int>(1);
+    CK(cudaMemset(hb[size_t(i)].out, 0xff, size_t(M) * ld * sizeof(float)));
+    const bool wraps = mode == HybridMode::wrap || mode == HybridMode::wrap_refused;
+    if (wraps) {  // the last 31-bit generation rung and answered
+      constexpr uint32_t last = 0x7fffffffu;
+      box->doorbell = box->ticket = last;
+      CK(cudaMemcpy(&hb[size_t(i)].visit->gen, &last, sizeof(last), cudaMemcpyHostToDevice));
+    }
+    if (mode != HybridMode::late) pool.add(box);
+    if (mode == HybridMode::busy) {
+      const uint32_t gen = 5;
+      CK(cudaMemcpy(&hb[size_t(i)].visit->gen, &gen, sizeof(gen), cudaMemcpyHostToDevice));
+    }
+    if (mode == HybridMode::two) CK(cudaStreamCreateWithFlags(&streams[size_t(i)], cudaStreamNonBlocking));
+  }
+  // The setup's memsets and copies ran on the legacy stream, which two mailboxes' non-blocking streams do not wait
+  // for: a busy device could otherwise clear a visit's count or its outputs after the round wrote them.
+  CK(cudaDeviceSynchronize());
+  for (int round = 0; round < shape.rounds; ++round) {
+  if (round)
+    for (int i = 0; i < boxes; ++i) CK(cudaMemset(hb[size_t(i)].out, 0xff, size_t(M) * ld * sizeof(float)));
+  CK(cudaDeviceSynchronize());
+  pool.wake();
+  const int wait_us = mode == HybridMode::late ? 300 : 200000;
+  for (int i = 0; i < boxes; ++i) {
+    const HybridBox& b = hb[size_t(i)];
+    Launch L = TL;
+    L.st = streams[size_t(i)];
+    HybridPublish a;
+    a.slots = eidx;
+    a.ids = eidx;
+    a.rows = R;
+    a.top_k = top_k;
+    a.experts = E;
+    a.cpu_ok = cpu_ok;
+    a.take = hybrid_share_take(500);
+    if (mode == HybridMode::held) {
+      a.share = held_share;
+      a.slot = 3;
+    }
+    a.q8_a = sc.q8_a;
+    a.q8_d = sc.q8_d;
+    a.K = K;
+    a.N = N;
+    a.dtype = dtype;
+    a.payload = w.blk.data;
+    a.scales = w.blk.scales;
+    a.expert_payload = size_t(N) * blocks * stride;
+    a.expert_scales = size_t(N) * blocks;
+    a.gains = rs;
+    a.box = b.box;
+    a.box_K = layout.K_max;
+    a.box_N = layout.N_max;
+    a.visit = b.visit;
+    a.ids_out = b.ids;
+    hybrid_publish(a, L.st);
+    moe_bank_gate_up(x, ldx, w, b.ids, R, top_k, I, K, beta, lb, fused, b.out, ld, &b.sc, L, true, nullptr,
+                     R > 1 ? BankRange{0, E} : BankRange{});
+    hybrid_wait(b.box, b.visit, wait_us, L.st);
+    HybridFinish f;
+    f.box = b.box;
+    f.visit = b.visit;
+    f.q8_a = sc.q8_a;
+    f.q8_d = sc.q8_d;
+    f.q8_s = sc.q8_s;
+    f.W = w.blk.data;
+    f.D = w.blk.scales;
+    f.RS = rs;
+    f.N = N;
+    f.I = I;
+    f.K = K;
+    f.top_k = top_k;
+    f.situ_beta = beta;
+    f.situ_linear_beta = lb;
+    f.out = b.out;
+    f.ld_out = ld;
+    hybrid_finish(f, dtype, fused, M, L.st);
+  }
+  CK(cudaDeviceSynchronize());
+  const char* names[] = {"in time", "refused", "late", "busy", "two mailboxes", "wrap", "wrap refused", "held"};
+  for (int i = 0; i < boxes; ++i) {
+    const auto got = fetch(hb[size_t(i)].out, size_t(M) * ld);
+    HybridVisit v{};
+    CK(cudaMemcpy(&v, hb[size_t(i)].visit, sizeof(v), cudaMemcpyDeviceToHost));
+    bool same = true;
+    for (int p = 0; p < M; ++p)
+      same &= std::memcmp(&got[size_t(p) * ld], &want[size_t(p) * ld], size_t(N_work) * sizeof(float)) == 0;
+    const bool handed = v.count > 0;
+    const bool answered = mode == HybridMode::in_time || mode == HybridMode::two || mode == HybridMode::wrap;
+    const bool state = (mode == HybridMode::busy || mode == HybridMode::held ? !handed
+                        : answered                                         ? handed && !v.late
+                                                                           : handed && v.late) &&
+                       (!(mode == HybridMode::wrap || mode == HybridMode::wrap_refused) || v.gen == 1) &&
+                       // the wait recorded for the CPU's online take: this generation, waited for or not
+                       (!handed || hb[size_t(i)].box->waited_gen == v.gen) &&
+                       (!handed || v.late == (hb[size_t(i)].box->waited_ns == kHybridWaitedLate));
+    if (shape.rounds > 1 && same && state && round + 1 < shape.rounds) continue;  // one line for the rounds
+    check(same && state, std::string("hybrid round ") + bt.name + " K=" + std::to_string(K) +
+                             " R=" + std::to_string(R) +
+                             (fused ? " fused " : " raw ") + names[int(mode)] +
+                             (shape.rounds > 1 ? ", " + std::to_string(shape.threads) + " workers, round " +
+                                                     std::to_string(round + 1) + " of " + std::to_string(shape.rounds)
+                                               : std::string()) +
+                             ": the round's bits (CPU pairs " + std::to_string(v.count) + ", late " +
+                             std::to_string(v.late) + ")");
+    if (!(same && state)) round = shape.rounds;
+  }
+  }
+  for (int i = 0; i < boxes; ++i) {
+    pool.remove(hb[size_t(i)].box);
+    CK(cudaFreeHost(hb[size_t(i)].box));
+    const HybridBox& b = hb[size_t(i)];
+    for (void* p : std::initializer_list<void*>{b.visit, b.ids, b.out, b.sc.pairs, b.sc.tasks, b.sc.n_tasks})
+      CK(cudaFree(p));
+    if (mode == HybridMode::two) CK(cudaStreamDestroy(streams[size_t(i)]));
+  }
+  for (void* p : std::initializer_list<void*>{eidx, x, rs, sc.pairs, sc.tasks, sc.n_tasks, sc.q8_a, sc.q8_d, sc.q8_s,
+                                              want_d, cpu_ok})
+    if (p) CK(cudaFree(p));
+  if (held_host) CK(cudaFreeHost(held_host));
+  CK(cudaFreeHost(const_cast<uint8_t*>(w.blk.data)));
+  CK(cudaFreeHost(const_cast<uint16_t*>(w.blk.scales)));
+}
+
+// The workers stay awake kAwakeMs past the last visit they started, not only past the round's launch: visits rung
+// every 15 ms for longer than that (a round of a narrow link's: 130 ms at width 3) are each answered at once.  With
+// the window from the launch alone the workers slept from 50 ms on, and a visit then waited for the workers' next
+// look (200 ms) while the GPU gave up on it (a session's last visits of every round, late).
+void hybrid_awake_case() {
+  constexpr int K = 256, N = 64, dtype = FLYX_DT_GGML_IQ2_XXS;
+  const int stride = cpu_gate_up_stride(dtype);
+  std::vector<uint8_t> payload(size_t(N) * (K / 256) * stride, 0x11);
+  std::vector<uint16_t> scales(size_t(N) * (K / 256), 0);
+  HybridPool pool(2, cpu_gate_up_isa());
+  for (auto [base, size] : {std::pair{static_cast<const uint8_t*>(payload.data()), payload.size()},
+                            std::pair{reinterpret_cast<const uint8_t*>(scales.data()), scales.size() * 2}}) {
+    const size_t pages = (size + 4095) / 4096;
+    pool.add_plane(base, pages, 4096);
+    for (size_t p = 0; p < pages; ++p) pool.set_readable(base, p, true);
+  }
+  HybridMailbox layout{};
+  const size_t bytes = hybrid_mailbox_layout(K, N, &layout);
+  void* mem = ::operator new(bytes, std::align_val_t(64));
+  std::memset(mem, 0, bytes);
+  auto* box = static_cast<HybridMailbox*>(mem);
+  box->x_at = layout.x_at, box->dx_at = layout.dx_at, box->out_at = layout.out_at, box->ld_out = layout.ld_out;
+  box->rows = layout.rows, box->K_max = layout.K_max, box->N_max = layout.N_max;
+  box->dtype = dtype, box->K = K, box->N = N, box->jobs = 1;
+  box->job[0].payload = uint64_t(uintptr_t(payload.data()));
+  box->job[0].scales = uint64_t(uintptr_t(scales.data()));
+  box->job[0].rows = 1;
+  pool.add(box);
+  using clock = std::chrono::steady_clock;
+  const auto t0 = clock::now();
+  pool.wake();
+  double worst_ms = 0;
+  bool answered = true;
+  for (uint32_t gen = 1; gen <= 8; ++gen) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(15));
+    std::atomic_thread_fence(std::memory_order_release);
+    const auto rung = clock::now();
+    box->doorbell = gen;
+    while ((box->ticket & ~kHybridRefused) != gen && clock::now() - rung < std::chrono::milliseconds(100))
+      std::this_thread::yield();
+    answered &= box->ticket == gen;
+    worst_ms = std::max(worst_ms, std::chrono::duration<double, std::milli>(clock::now() - rung).count());
+  }
+  const double span_ms = std::chrono::duration<double, std::milli>(clock::now() - t0).count();
+  pool.remove(box);
+  ::operator delete(mem, std::align_val_t(64));
+  check(answered && worst_ms < 40 && span_ms > 2 * HybridPool::kAwakeMs,
+        "hybrid workers: visits every 15 ms over " + std::to_string(int(span_ms)) +
+            " ms answered, the slowest in " + std::to_string(worst_ms) + " ms (awake past the last visit)");
+}
+
+// Rounds longer than kAwakeMs (a narrow link's): launches 120 ms apart, then one visit 100 ms after the last launch,
+// past kAwakeMs from it and from any visit, is answered at once: the launch keeps the workers watching for twice the
+// rounds' length.  Before, the lead was asleep by then and answered only at its sleep's end, 150 ms later.
+void hybrid_long_round_case() {
+  constexpr int K = 256, N = 64, dtype = FLYX_DT_GGML_IQ2_XXS;
+  const int stride = cpu_gate_up_stride(dtype);
+  std::vector<uint8_t> payload(size_t(N) * (K / 256) * stride, 0x11);
+  std::vector<uint16_t> scales(size_t(N) * (K / 256), 0);
+  HybridPool pool(2, cpu_gate_up_isa());
+  for (auto [base, size] : {std::pair{static_cast<const uint8_t*>(payload.data()), payload.size()},
+                            std::pair{reinterpret_cast<const uint8_t*>(scales.data()), scales.size() * 2}}) {
+    const size_t pages = (size + 4095) / 4096;
+    pool.add_plane(base, pages, 4096);
+    for (size_t p = 0; p < pages; ++p) pool.set_readable(base, p, true);
+  }
+  HybridMailbox layout{};
+  const size_t bytes = hybrid_mailbox_layout(K, N, &layout);
+  void* mem = ::operator new(bytes, std::align_val_t(64));
+  std::memset(mem, 0, bytes);
+  auto* box = static_cast<HybridMailbox*>(mem);
+  box->x_at = layout.x_at, box->dx_at = layout.dx_at, box->out_at = layout.out_at, box->ld_out = layout.ld_out;
+  box->rows = layout.rows, box->K_max = layout.K_max, box->N_max = layout.N_max;
+  box->dtype = dtype, box->K = K, box->N = N, box->jobs = 1;
+  box->job[0].payload = uint64_t(uintptr_t(payload.data()));
+  box->job[0].scales = uint64_t(uintptr_t(scales.data()));
+  box->job[0].rows = 1;
+  pool.add(box);
+  using clock = std::chrono::steady_clock;
+  for (int launch = 0; launch < 3; ++launch) {
+    if (launch) std::this_thread::sleep_for(std::chrono::milliseconds(120));
+    pool.wake();
+  }
+  std::this_thread::sleep_for(std::chrono::milliseconds(100));
+  std::atomic_thread_fence(std::memory_order_release);
+  const auto rung = clock::now();
+  box->doorbell = 1;
+  while ((box->ticket & ~kHybridRefused) != 1 && clock::now() - rung < std::chrono::milliseconds(400))
+    std::this_thread::yield();
+  const double ms = std::chrono::duration<double, std::milli>(clock::now() - rung).count();
+  const bool answered = box->ticket == 1;
+  pool.remove(box);
+  ::operator delete(mem, std::align_val_t(64));
+  check(answered && ms < 40, "hybrid workers: rounds of 120 ms, a visit 100 ms after a launch answered in " +
+                                 std::to_string(ms) + " ms (awake for the rounds' length)");
+}
+
+}  // namespace
+
+void test_hybrid_gate_up() {
+  // The online take's controller: kEarlyVisits answers in time raise a slot's share by kStep, a slow one lowers it by
+  // kStep, a late one by a quarter (and doubles its probe interval); a share with no answer for its interval is tried
+  // kStep higher; shares stay within 0 and 255; other slots untouched.
+  {
+    HybridTuner t(128);
+    constexpr int64_t ms = 1000000;
+    constexpr int step = HybridTuner::kStep;
+    int share = 0, raised = 0;
+    for (int i = 0; i < HybridTuner::kEarlyVisits; ++i) raised += t.measured(5, 0, i * ms, &share);
+    const bool up = raised == 1 && t.share(5) == 128 + step && share == 128 + step;  // the CPU kept ahead: more
+    const bool slow = t.measured(5, HybridTuner::kSlowNs + 1, 10 * ms, &share) && t.share(5) == 128;
+    const bool late = t.measured(5, kHybridWaitedLate, 11 * ms, &share) && t.share(5) == 128 - 32;
+    for (int i = 0; i < HybridTuner::kEarlyVisits - 1; ++i) raised += t.measured(5, 0, (12 + i) * ms, &share);
+    const bool streak = raised == 1 && t.share(5) == 96;  // a slow or late answer restarts the streak
+    const bool wait = t.probe(60 * ms).empty();  // the late answer doubled its interval to 100 ms
+    const auto probed = t.probe(120 * ms);
+    const bool probe = probed.size() == 1 && probed[0] == std::pair{5, 96 + step} && t.share(4) == 128;
+    for (int i = 0; i < 40; ++i) t.measured(6, kHybridWaitedLate, (200 + i) * ms, &share);
+    for (int i = 0; i < 40 * HybridTuner::kEarlyVisits; ++i) t.measured(7, 0, (300 + i) * ms, &share);
+    const bool bounded = t.share(6) == 0 && t.share(7) == 255;
+    check(up && slow && late && streak && wait && probe && bounded && t.stats().late == 41 && t.stats().slow == 1 &&
+              t.stats().low == 0 && t.stats().high == 255,
+          "HybridTuner: answers in time raise a slot's share, slow and late ones lower it, an idle one is probed");
+  }
+  // The cap, tuned by the rounds' length: 24 slots whose answers are always in time, rounds of modelled length with
+  // 3% noise (a fixed generator).  Where a larger share costs the rounds what the GPU's wait does not show (shortest at
+  // 128, 8% longer at 255) the cap comes down near 128 from 255; where any share costs them (off is best: 3% at 128),
+  // to off; where more is always better (a narrow link) it never moves; rounds of no known length decide nothing.
+  {
+    struct Sim {
+      HybridTuner t;
+      uint64_t rng = 1;
+      int below = 0;
+      explicit Sim(int start) : t(start) {}
+      void run(int rounds, double (*cost)(double)) {
+        int64_t now = 0, last = 0;
+        for (int r = 0; r < rounds; ++r) {
+          t.round(last);
+          double e = 0;
+          for (int s = 0; s < 24; ++s) {
+            int share = 0;
+            e += t.share(2 * s);
+            t.measured(2 * s, 0, now, &share);
+          }
+          below += t.cap() < 255;
+          rng = rng * 6364136223846793005ull + 1442695040888963407ull;
+          const double noise = 0.03 * (double(rng >> 11) / double(1ull << 52) - 1.0);
+          last = int64_t(cost(e / 24) * (1 + noise));
+          now += last;
+        }
+      }
+    };
+    Sim contention(255);
+    contention.run(1024, [](double e) { return 1e7 * (1 + 0.08 * std::fabs(e - 128) / 127 - 0.03 * std::min(e, 128.0) / 128); });
+    const int cap = contention.t.stats().cap;
+    const bool down = cap >= 96 && cap <= 160 && contention.t.stats().moves >= 3;
+    Sim busy(128);
+    busy.run(1024, [](double e) { return 1e7 * (1 + 0.03 * e / 128); });
+    const bool off = busy.t.stats().cap <= 16;
+    Sim narrow(128);
+    narrow.run(1024, [](double e) { return 1e8 * (1 - 0.16 * e / 255); });
+    const bool kept = narrow.t.stats().cap == 255 && narrow.t.stats().moves == 0 && narrow.below <= 96 &&
+                      narrow.t.share(0) == narrow.t.cap();
+    HybridTuner unknown(255);
+    int share = 0;
+    for (int i = 0; i < 24; ++i) unknown.measured(0, 0, 0, &share);
+    for (int r = 0; r < 4096; ++r) unknown.round(0);
+    const bool none = unknown.stats().trials > 0 && unknown.stats().moves == 0 && unknown.cap() == 255;
+    // A slow answer at a share above the cap lowers it from the cap it came at.
+    const int at = contention.t.cap();
+    contention.t.measured(0, HybridTuner::kSlowNs + 1, 0, &share);
+    const bool from_cap = contention.t.share(0) == at - HybridTuner::kStep && share == at - HybridTuner::kStep;
+    check(down && off && kept && none && from_cap,
+          "HybridTuner: the cap comes down to " + std::to_string(cap * 100 / 255) + "% where rounds grow with the share "
+          "the GPU's wait misses, to " + std::to_string(busy.t.stats().cap * 100 / 255) + "% where any share costs, "
+          "stays at 100% on a narrow link (" + std::to_string(narrow.below) + " rounds of 1024 tried lower), never "
+          "moves without round lengths");
+  }
+  // A visit's generation: 31 bits from 1, wrapping past 0x7fffffff to 1; its refusal never equals it.
+  {
+    bool apart = true;
+    for (uint32_t g : {0u, 1u, 0x7ffffffeu, 0x7fffffffu, 0x80000000u, 0xffffffffu}) {
+      const uint32_t n = hybrid_next_gen(g);
+      apart &= n != 0 && !(n & kHybridRefused) && (n | kHybridRefused) != n;
+    }
+    check(apart && hybrid_next_gen(0) == 1 && hybrid_next_gen(41) == 42 && hybrid_next_gen(0x7ffffffeu) == 0x7fffffffu &&
+              hybrid_next_gen(0x7fffffffu) == 1,
+          "hybrid_next_gen: 31-bit generations from 1, past 0x7fffffff back to 1, never their own refusal");
+  }
+  hybrid_awake_case();
+  hybrid_long_round_case();
+  // How many candidates the CPU takes: a table by their count (a share's, or as measured), at most kHybridMaxJobs; a
+  // round is recorded with the hybrid only where its table hands the CPU any.
+  {
+    const HybridTake half = hybrid_share_take(500), none = hybrid_share_take(0), all = hybrid_share_take(1000);
+    check(hybrid_take(8, half) == 4 && hybrid_take(3, hybrid_share_take(250)) == 1 && hybrid_take(64, all) == kHybridMaxJobs &&
+              hybrid_take(8, none) == 0 && hybrid_take(1000, half) == kHybridMaxJobs && hybrid_take(-1, half) == 0,
+          "hybrid_take: a share of the candidates, at most kHybridMaxJobs");
+    HybridTake measured;
+    measured.k[6] = 1;
+    measured.k[12] = 2;
+    check(hybrid_take(6, measured) == 1 && hybrid_take(7, measured) == 0 && hybrid_take(12, measured) == 2 &&
+              !hybrid_takes_any(measured, 5) && hybrid_takes_any(measured, 6) && hybrid_takes_any(measured, 200) &&
+              !hybrid_takes_any(none, 128) && hybrid_takes_any(half, 1),
+          "hybrid_take: a measured table, and whether a round can hand over any");
+  }
+  for (int dtype : {FLYX_DT_GGML_IQ1_S, FLYX_DT_GGML_IQ2_XXS, FLYX_DT_GGML_IQ2_XS, FLYX_DT_GGML_IQ2_S,
+                    FLYX_DT_GGML_IQ3_XXS}) {
+    // K=256: 8 groups, 24 lanes idle; 2304: 72 groups (a last round of 8); 4352: 136 (two rounds and 8).
+    hybrid_case(dtype, 256, 5, 1, true);
+    hybrid_case(dtype, 512, 17, 2, false);
+    hybrid_case(dtype, 2304, 35, 4, true);
+    hybrid_case(dtype, 4352, 9, 16, true);
+  }
+  for (int dtype : {FLYX_DT_GGML_IQ2_XXS, FLYX_DT_GGML_IQ3_XXS})
+    for (int R : {1, 4})
+      for (bool fused : {true, false})
+        for (HybridMode mode : {HybridMode::in_time, HybridMode::refused, HybridMode::late, HybridMode::busy,
+                                HybridMode::two, HybridMode::wrap, HybridMode::wrap_refused, HybridMode::held})
+          hybrid_round_case(dtype, R, fused, mode);
+  // Every gate|up type the CPU takes at Inkling-2's shape, rounds of 1 and 4 rows: the CPU's answer in time, and the
+  // GPU's own pairs where it is late, both the bits of the GEMM the round runs.
+  for (int dtype : {FLYX_DT_GGML_IQ1_S, FLYX_DT_GGML_IQ2_XXS, FLYX_DT_GGML_IQ2_XS, FLYX_DT_GGML_IQ2_S,
+                    FLYX_DT_GGML_IQ3_XXS})
+    for (int R : {1, 4})
+      for (bool fused : {true, false})
+        for (HybridMode mode : {HybridMode::in_time, HybridMode::late})
+          hybrid_round_case(dtype, R, fused, mode, HybridRoundShape{16, 8, 2304, 1152});
+  // A worker the system cannot start: the pool's constructor throws after joining the workers it started (before, their
+  // threads, still joinable, terminated the process), and a pool after it starts all of its own.
+  {
+    HybridPool::fail_worker_for_test = 3;
+    bool thrown = false;
+    try {
+      HybridPool pool(8, cpu_gate_up_isa());
+    } catch (const std::system_error&) {
+      thrown = true;
+    }
+    HybridPool::fail_worker_for_test = -1;
+    HybridPool again(8, cpu_gate_up_isa());
+    check(thrown && again.threads() == 8, "a hybrid worker refused its thread: the pool throws, the process lives");
+  }
+  // 64 workers, more than the machine's CPUs, and 48 rounds of two mailboxes one after the other, so visits alternate
+  // slots and workers are preempted mid-visit: one preempted as its chunk counts as done must not take the count of a
+  // later visit that reused the slot and answer that visit early (each round's bits checked).
+  hybrid_round_case(FLYX_DT_GGML_IQ2_XXS, 4, true, HybridMode::two, HybridRoundShape{8, 2, 512, 64, 64, 48});
+}
+
+}  // namespace flyx::optest

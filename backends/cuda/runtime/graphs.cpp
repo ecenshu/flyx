@@ -10,9 +10,11 @@
 #include <stdexcept>
 #include <type_traits>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "backends/cuda/backend.h"
+#include "backends/cuda/runtime/offload/mapped_experts.h"
 
 namespace flyx::cuda {
 
@@ -22,11 +24,16 @@ namespace {
 // runtime/tiers.cpp takes the driver's functions); -1 where the driver has no answer.  Cached per function pointer:
 // a kernel's parameter layout is fixed at compile time, avoiding thousands of driver queries per graph capture.
 long long kernel_param_bytes(void* func) {
+  thread_local std::unordered_map<void*, long long> tls_cache;
+  if (const auto it = tls_cache.find(func); it != tls_cache.end()) return it->second;
   static std::mutex mu;
   static std::unordered_map<void*, long long> cache;
   {
     std::lock_guard<std::mutex> lock(mu);
-    if (const auto it = cache.find(func); it != cache.end()) return it->second;
+    if (const auto it = cache.find(func); it != cache.end()) {
+      tls_cache.emplace(func, it->second);
+      return it->second;
+    }
   }
   using ParamInfo = CUresult (*)(CUfunction, size_t, size_t*, size_t*);
   static const ParamInfo info = [] {
@@ -52,8 +59,11 @@ long long kernel_param_bytes(void* func) {
   } else {
     cudaGetLastError();
   }
-  std::lock_guard<std::mutex> lock(mu);
-  cache.emplace(func, bytes);
+  {
+    std::lock_guard<std::mutex> lock(mu);
+    cache.emplace(func, bytes);
+  }
+  tls_cache.emplace(func, bytes);
   return bytes;
 }
 
@@ -193,6 +203,45 @@ GraphSize graph_size(cudaGraph_t g, const GraphPrices& price) {
   return out;
 }
 
+void load_graph_kernels(cudaGraph_t g) {
+  static std::mutex mu;
+  static std::unordered_set<void*> loaded;  // a module loads once a process: each kernel asked once
+  size_t n = 0;
+  if (cudaGraphGetNodes(g, nullptr, &n) != cudaSuccess || !n) {
+    cudaGetLastError();
+    return;
+  }
+  std::vector<cudaGraphNode_t> nodes(n);
+  if (cudaGraphGetNodes(g, nodes.data(), &n) != cudaSuccess) {
+    cudaGetLastError();
+    return;
+  }
+  for (cudaGraphNode_t node : nodes) {
+    cudaGraphNodeType type{};
+    if (cudaGraphNodeGetType(node, &type) != cudaSuccess) continue;
+    if (type == cudaGraphNodeTypeKernel) {
+      cudaKernelNodeParams p{};
+      if (cudaGraphKernelNodeGetParams(node, &p) != cudaSuccess || !p.func) continue;
+      {
+        std::lock_guard<std::mutex> lock(mu);
+        if (!loaded.insert(p.func).second) continue;
+      }
+      // Its attributes come from its module: asking loads it (CUDA's lazy loading), and runs nothing.
+      cudaFuncAttributes attributes{};
+      if (cudaFuncGetAttributes(&attributes, p.func) != cudaSuccess) cudaGetLastError();
+    } else if (type == cudaGraphNodeTypeConditional) {
+      unsigned count = 0;
+      cudaGraph_t* bodies = nullptr;
+      if (conditional_bodies(node, &count, &bodies))
+        for (unsigned b = 0; b < count; ++b) load_graph_kernels(bodies[b]);
+    } else if (type == cudaGraphNodeTypeGraph) {
+      cudaGraph_t child = nullptr;
+      if (cudaGraphChildGraphNodeGetGraph(node, &child) == cudaSuccess) load_graph_kernels(child);
+    }
+  }
+  cudaGetLastError();
+}
+
 void plan_lowered(flyx_bmodel* m, const flyx_plan* p) {
   PlanGraph g;
   for (size_t i = 0; i < p->nodes.size(); ++i)
@@ -200,6 +249,7 @@ void plan_lowered(flyx_bmodel* m, const flyx_plan* p) {
       g.mtp_steps += std::max(0, p->nodes[i].arg0);
   std::lock_guard<std::mutex> lock(m->graph_mu);
   m->round_graphs[p] = g;
+  if (m->offload && m->offload->maps_experts()) m->offload->mapped_experts().note_rows(p->width + 1);
 }
 
 void plan_counted(flyx_bmodel* m, const flyx_plan* p, size_t bytes) {
@@ -338,7 +388,7 @@ bool make_room(flyx_seq* s, size_t bytes, BatchRounds* B) {
     if (shared) {
       drop_batch_graph(*B, batch, &synced);
     } else if (own != s->graph.end()) {
-      CK(cudaGraphExecDestroy(own->second.exec));
+      if (own->second.exec) CK(cudaGraphExecDestroy(own->second.exec));
       s->graph_held -= own->second.bytes;
       s->graph.erase(own);
     } else {

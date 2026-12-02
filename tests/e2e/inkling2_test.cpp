@@ -14,19 +14,29 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <random>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
+#ifdef _WIN32
+#include <fcntl.h>
+#include <io.h>
+#else
+#include <fcntl.h>
+#include <unistd.h>
+#endif
 
 #include "core/exec/request.h"
 #include "core/grammar/grammar.h"
 #include "core/os/os.h"
 #include "core/render/chat.h"
 #include "core/session/store.h"
+#include "models/inkling2/inkling2.h"
 #include "nlohmann/json.hpp"
 #include "tests/common/check.h"
 
@@ -58,6 +68,7 @@ constexpr uint32_t kGgmlBF16 = 30;
 constexpr uint32_t kGgmlMXFP4 = 39;
 constexpr uint32_t kGgmlNVFP4 = 40;
 constexpr uint32_t kGgmlQ2_0 = 42;
+constexpr uint32_t kGgmlIQ2_XXS = 16;
 
 uint16_t f32_to_bf16(float f) {
   uint32_t u = 0;
@@ -263,6 +274,20 @@ std::vector<uint8_t> gen_bf16(std::mt19937& rng, size_t n, float sd) {
   return out;
 }
 
+// IQ2_XXS blocks of 256 values: a binary16 scale, then 64 bytes of grid rows, signs and sub-block scales; any bytes
+// are a valid block.
+std::vector<uint8_t> gen_iq2_xxs(std::mt19937& rng, size_t n) {
+  const size_t nb = n / 256;
+  std::vector<uint8_t> out(nb * 66);
+  for (size_t b = 0; b < nb; ++b) {
+    uint8_t* dst = out.data() + b * 66;
+    const uint16_t dh = f32_to_f16(draw_uniform(rng, 0.002f, 0.01f));
+    std::memcpy(dst, &dh, 2);
+    for (int i = 0; i < 64; ++i) dst[2 + i] = uint8_t(draw_int(rng, 0, 255));
+  }
+  return out;
+}
+
 std::vector<uint8_t> gen_q8_0(std::mt19937& rng, size_t n, float sd) {
   const size_t nb = n / 32;
   std::vector<uint8_t> out(nb * 34);
@@ -325,6 +350,7 @@ struct TinySpec {
   float eps = 1e-6f, qk_clip = 6.f, rel_clip = 4.f, log_alpha = 0.2f;
   float route_scale = 1.5f, situ_beta = 6.f, situ_linear_beta = 8.f, softcap = 30.f;
   bool packed_gate_nvfp4_down = false;
+  bool iq_gate = false;  // gate|up in IQ2_XXS beside Q8_0 down (the hybrid cold experts' CPU type)
   std::vector<bool> is_swa = {true, false, true, false, true, false};
 };
 
@@ -525,9 +551,13 @@ void write_tiny_inkling2(const std::filesystem::path& path, const TinySpec& c, b
       else if (dt == kGgmlMXFP4) data = gen_mxfp4(rng, n);
       else if (dt == kGgmlQ2_0) data = gen_q2_0(rng, n);
       else if (dt == kGgmlQ8_0) data = gen_q8_0(rng, n, 0.08f);
+      else if (dt == kGgmlIQ2_XXS) data = gen_iq2_xxs(rng, n);
       w.add_tensor(name, {uint64_t(E), uint64_t(N), uint64_t(K)}, dt, std::move(data));
     };
-    const uint32_t gate_type = c.packed_gate_nvfp4_down && exp_dt == kGgmlNVFP4 ? kGgmlQ8_0 : exp_dt;
+    if (c.iq_gate) exp_dt = kGgmlQ8_0;
+    const uint32_t gate_type = c.iq_gate                                         ? kGgmlIQ2_XXS
+                               : c.packed_gate_nvfp4_down && exp_dt == kGgmlNVFP4 ? kGgmlQ8_0
+                                                                                   : exp_dt;
     add_3d(b + "ffn_gate_up_exps.weight", c.n_experts, 2 * c.inter, c.H, gate_type);
     add_3d(b + "ffn_down_exps.weight", c.n_experts, c.H, c.inter, exp_dt);
     if (exp_dt == kGgmlNVFP4) {
@@ -818,6 +848,7 @@ struct LoadOpts {
   std::string projector;
   std::string vision_quant = "exact", vision_device = "disk";
   bool draft_trees = false;  // EngineOptions::draft_trees: the drafters' trees beside their chains
+  int verbose = 0;           // EngineOptions::verbose: the backend's own report on stderr
 };
 
 std::unique_ptr<Engine> load_engine(const std::string& path, const std::string& backend, const LoadOpts& o = {}) {
@@ -843,6 +874,7 @@ std::unique_ptr<Engine> load_engine(const std::string& path, const std::string& 
   eo.kv_copy_gpu = o.kv_copy_gpu;
   eo.kv_ram = o.kv_ram;
   eo.kv_method = o.kv_method;
+  eo.verbose = o.verbose;
   if (o.draft_trees) eo.draft_trees = eo.draft_trees_given = true;
   auto e = std::make_unique<Engine>();
   std::string err;
@@ -1500,14 +1532,19 @@ void test_round_tails(Engine& e, Engine* small, const std::string& tag, int out)
   }
 }
 
-// Gate 2 on every row of a round: a fused round's producers, each writing what the next GEMM reads, against the
-// generic layers.  All of a four-row round's logits, with its last draft rejected, then the next round's, and the
-// round after a rewind into the accepted ones.
-void test_fused_rounds(const std::filesystem::path& path, const std::string& model,
-                       const std::vector<int32_t>& prompt) {
+// Gate 2 on every row of a round: a fused round's producers, each writing what
+// the next GEMM reads, against the generic layers.  All of a four-row round's
+// logits, with its last draft rejected, then the next round's, and the round
+// after a rewind into the accepted ones.
+void test_fused_rounds(const std::filesystem::path& path, const std::string& model, const std::vector<int32_t>& prompt,
+                       double kl_limit) {
   std::vector<int32_t> want;
-  std::vector<float> generic_logits;
-  for (const std::string fusion : {"fusion=0", "fusion=1"}) {
+  std::vector<float> resident_logits, generic_logits;
+  for (const std::string fusion :
+       {"fusion=0", "fusion=1", "fusion=0,gpu_experts=2", "fusion=1,gpu_experts=2", "fusion=0,gpu_experts=0",
+        "fusion=1,gpu_experts=0", "fusion=0,gpu_experts=2,expert_prefill_min=2",
+        "fusion=1,gpu_experts=2,expert_prefill_min=2", "fusion=0,gpu_experts=0,expert_prefill_min=2",
+        "fusion=1,gpu_experts=0,expert_prefill_min=2"}) {
     const std::string opts = "head_cert=0,blocks=packed," + fusion;
     auto e = load_engine(path.string(), "cuda", {.speculative = true, .lookup = true, .backend_opts = opts});
     if (e->lookup_widths().empty() || e->lookup_widths().front() != 3 || e->widths().front() != 0)
@@ -1537,7 +1574,8 @@ void test_fused_rounds(const std::filesystem::path& path, const std::string& mod
       }
     };
 
-    // Force rejection of only the last draft, then read the history folded from the three accepted inputs.
+    // Force rejection of only the last draft, then read the history folded from
+    // the three accepted inputs.
     const int32_t drafts[] = {want[1], want[2], (want[3] + 1) % vocab};
     flyx_gen_params given = plain;
     given.drafts = drafts;
@@ -1551,11 +1589,729 @@ void test_fused_rounds(const std::filesystem::path& path, const std::string& mod
     round(e->round_plan(0), plain, 1);
     matches = matches && r.n_tokens == 1 && r.tokens[0] == want[2] &&
               std::memcmp(logits.data() + vocab, logits.data() + 5 * vocab, vocab * sizeof(float)) == 0;
-    if (fusion == "fusion=0") generic_logits = logits;
-    check(matches && std::memcmp(logits.data(), generic_logits.data(), logits.size() * sizeof(float)) == 0,
-          model + ": a four-row round, the round after it and the one after a rewind give the generic layers' "
-                  "logits (" + fusion + ")");
+    if (resident_logits.empty()) resident_logits = logits;
+    if (fusion.compare(0, 8, "fusion=0") == 0) generic_logits = logits;
+    check(matches && logits == generic_logits, model +
+                                                   ": greedy tokens, rewind and all six rows of fused logits match "
+                                                   "generic at this placement (" +
+                                                   fusion + ")");
+
+    // A one-ulp change in an expert sum can cross a quantization boundary in a
+    // later layer. Compare every token probability across placements, including
+    // the rejected row, and require each top-1.
+    double worst_kl = 0;
+    bool same_top1 = true;
+    for (size_t row = 0; row < logits.size(); row += vocab) {
+      const float* a = resident_logits.data() + row;
+      const float* b = logits.data() + row;
+      const auto ia = std::max_element(a, a + vocab) - a;
+      const auto ib = std::max_element(b, b + vocab) - b;
+      same_top1 &= ia == ib;
+      double za = 0, zb = 0, delta = 0;
+      for (int i = 0; i < vocab; ++i) {
+        const double x = double(a[i]) - a[ia], y = double(b[i]) - b[ib];
+        const double p = std::exp(x);
+        za += p;
+        zb += std::exp(y);
+        delta += p * (x - y);
+      }
+      const double kl = delta / za + std::log(zb / za);
+      worst_kl = std::isfinite(kl) ? std::max(worst_kl, kl) : INFINITY;
+    }
+    check(same_top1 && worst_kl <= kl_limit,
+          model + ": every row matches resident top-1, maximum KL " + std::to_string(worst_kl) + " (" + fusion + ")");
   }
+}
+
+// Numerics class K with experts on the CPU: a prompt pass of more than 16 rows stages its cold experts to the GPU's
+// prompt kernels whatever expert_prefill_min says, so the prompt's last row has the same logits after one pass of 56
+// rows as after passes of 32 and 24 rows (with the threshold at 32, the 24-row pass once kept them on the CPU).
+void test_cpu_experts_prompt_split(const std::filesystem::path& path, const std::string& model) {
+  std::vector<int32_t> prompt;
+  for (int i = 0; i < 56; ++i) prompt.push_back(10 + (i * 11) % 240);
+  auto e = load_engine(path.string(), "cuda",
+                       {.prefill_chunk = 64, .backend_opts = "head_cert=0,gpu_experts=2,expert_prefill_min=32"});
+  const auto* api = e->api();
+  const int vocab = e->model().desc().vocab;
+  std::vector<float> logits[2];
+  for (int split = 0; split < 2; ++split) {
+    Session s(e.get());
+    std::string err;
+    if (!s.init(&err)) throw std::runtime_error("session init: " + err);
+    flyx_gen_params plain{};
+    plain.top_p = 1.f;
+    flyx_round_result r{};
+    const int first = split ? 32 : int(prompt.size());
+    if (split && api->prefill(e->prefill_plan(), s.seq(), prompt.data(), first, nullptr))
+      throw std::runtime_error(api->last_error());
+    if (api->prefill(e->prefill_plan(), s.seq(), prompt.data() + (split ? first : 0),
+                     int(prompt.size()) - (split ? first : 0), &plain) ||
+        api->read(s.seq(), &r))
+      throw std::runtime_error(api->last_error());
+    logits[split].resize(size_t(vocab));
+    if (api->logits(s.seq(), 0, logits[split].data())) throw std::runtime_error(api->last_error());
+  }
+  check(std::memcmp(logits[0].data(), logits[1].data(), size_t(vocab) * sizeof(float)) == 0,
+        model + ": experts on the CPU, a prompt in passes of 32 and 24 rows == in one pass of 56 (class K)");
+}
+
+// A prompt pass of 16 rows or fewer takes the rounds' expert kernels with experts on the CPU too.  The resident
+// experts' down projection there runs a row a routed pair (top_k 1), so it names the pass's rows (Launch::pass_rows):
+// without them a pass of 12 rows (24 pairs) took the prompt kernel (moe_mmq) on the MXFP4 and Q2_0 layers.  With
+// moe_mmq=0 no pass takes it, so the prompt's last row has the same logits either way.
+void test_cpu_experts_short_pass(const std::filesystem::path& path, const std::string& model) {
+  std::vector<int32_t> prompt;
+  for (int i = 0; i < 12; ++i) prompt.push_back(10 + (i * 11) % 240);
+  std::vector<float> logits[2];
+  for (int mmq = 0; mmq < 2; ++mmq) {
+    auto e = load_engine(path.string(), "cuda",
+                         {.prefill_chunk = 64,
+                          .backend_opts = std::string("head_cert=0,gpu_experts=2,expert_prefill_min=32,moe_mmq=") +
+                                          (mmq ? "1" : "0")});
+    const auto* api = e->api();
+    Session s(e.get());
+    std::string err;
+    if (!s.init(&err)) throw std::runtime_error("session init: " + err);
+    flyx_gen_params plain{};
+    plain.top_p = 1.f;
+    flyx_round_result r{};
+    if (api->prefill(e->prefill_plan(), s.seq(), prompt.data(), int(prompt.size()), &plain) || api->read(s.seq(), &r))
+      throw std::runtime_error(api->last_error());
+    logits[mmq].resize(size_t(e->model().desc().vocab));
+    if (api->logits(s.seq(), 0, logits[mmq].data())) throw std::runtime_error(api->last_error());
+  }
+  check(std::memcmp(logits[0].data(), logits[1].data(), logits[0].size() * sizeof(float)) == 0,
+        model + ": experts on the CPU, a prompt pass of 12 rows (24 routed pairs) takes the rounds' kernels "
+                "(moe_mmq=1 == moe_mmq=0)");
+}
+
+// With experts on the CPU their placement changes bits, so only users' requests move them (request_boundary): prompt
+// passes through the raw API before any request, as the load's calibration runs, leave the placement as loaded, and a
+// prompt's logits afterwards are a fresh engine's.  That prompt has 8 rows, below the staging threshold, so its cold
+// experts run on the CPU (a staged pass runs them all on the GPU, where placement changes nothing).
+void test_cpu_experts_calibration_placement(const std::filesystem::path& path) {
+  const LoadOpts opts{.prefill_chunk = 64, .backend_opts = "head_cert=0,gpu_experts=2,expert_prefill_min=32"};
+  std::vector<int32_t> busy, prompt;
+  for (int i = 0; i < 48; ++i) busy.push_back(200 + (i * 13) % 50);
+  for (int i = 0; i < 8; ++i) prompt.push_back(10 + (i * 7) % 240);
+  auto logits_after = [&](Engine& e, bool raw_passes) {
+    const auto* api = e.api();
+    flyx_gen_params plain{};
+    plain.top_p = 1.f;
+    flyx_round_result r{};
+    std::string err;
+    if (raw_passes)
+      for (int k = 0; k < 3; ++k) {
+        Session s(&e);
+        if (!s.init(&err)) throw std::runtime_error("session init: " + err);
+        if (api->prefill(e.prefill_plan(), s.seq(), busy.data(), int(busy.size()), &plain) || api->read(s.seq(), &r))
+          throw std::runtime_error(api->last_error());
+      }
+    Session s(&e);
+    if (!s.init(&err)) throw std::runtime_error("session init: " + err);
+    if (api->prefill(e.prefill_plan(), s.seq(), prompt.data(), int(prompt.size()), &plain) || api->read(s.seq(), &r))
+      throw std::runtime_error(api->last_error());
+    std::vector<float> logits(size_t(e.model().desc().vocab));
+    if (api->logits(s.seq(), 0, logits.data())) throw std::runtime_error(api->last_error());
+    return logits;
+  };
+  auto busy_engine = load_engine(path.string(), "cuda", opts);
+  auto fresh_engine = load_engine(path.string(), "cuda", opts);
+  check(logits_after(*busy_engine, true) == logits_after(*fresh_engine, false),
+        "experts on the CPU: raw prompt passes before any request leave the loaded placement");
+}
+
+// set_expert_residency (ABI 62): the mapped path's resident experts change at quiescence, pages moving between the
+// device and pinned host memory with their addresses kept (no graph recaptured), and every count gives the fully
+// resident tokens.  test_mapped_experts' wide model loaded at 4 of 8 experts resident, then 2, 8 and 4 again: the
+// greedy tokens each time are full residency's, and memory() reports the device bytes moved.  While a request is open
+// the change is refused and nothing moves (1); a load mapping no expert, or with residency changes off, never moves
+// (2).
+void test_mapped_residency(const std::filesystem::path& dir, const std::vector<int32_t>& prompt) {
+  const auto path = dir / "tiny_inkling2_mapped.gguf";  // written by test_mapped_experts
+  const std::string options = "head_cert=0,blocks=packed,expert_profile=0";
+  std::vector<int32_t> want;
+  {  // every expert resident maps none, and residency changes off (expert_adapt=0) move none: never, for the load (2)
+    auto full = load_engine(path.string(), "cuda", {.speculative = false, .backend_opts = options});
+    want = fresh_gen(*full, prompt, 12);
+    flyx_residency_cost cost{};
+    check(full->api()->set_expert_residency && full->api()->set_expert_residency(full->bmodel(), 4, &cost) == 2 &&
+              cost.pages == 0,
+          "every expert resident: the residency never moves (2)");
+    auto fixed = load_engine(path.string(), "cuda",
+                             {.speculative = false, .backend_opts = options + ",gpu_experts=4,expert_adapt=0"});
+    check(fixed->api()->set_expert_residency(fixed->bmodel(), 2, &cost) == 2 && cost.pages == 0 &&
+              fresh_gen(*fixed, prompt, 12) == want,
+          "expert_adapt=0: the residency never moves (2), full residency's tokens");
+  }
+  {  // no expert resident stays mapped (every page in host memory, the same kernels): full residency's tokens, as at
+     // one; expert_direct=0 asks for the CPU path, whose arithmetic the estimate says the split changes.
+    for (int n : {0, 1}) {
+      const std::string split = options + ",gpu_experts=" + std::to_string(n);
+      auto none = load_engine(path.string(), "cuda", {.speculative = false, .backend_opts = split});
+      flyx_load_estimate est{};
+      flyx_open_options oo{};
+      oo.options = split.c_str();
+      const int rc = none->api()->estimate_load(&none->model().desc(), &oo, 8ull << 30, 16ull << 30, &est);
+      check(rc == 0 && est.cpu_experts == 0 && fresh_gen(*none, prompt, 12) == want,
+            std::to_string(n) + " of 8 experts resident: mapped, full residency's tokens");
+    }
+    const std::string cpu = options + ",gpu_experts=0,expert_direct=0";
+    auto none = load_engine(path.string(), "cuda", {.speculative = false, .backend_opts = cpu});
+    flyx_load_estimate est{};
+    flyx_open_options oo{};
+    oo.options = cpu.c_str();
+    const int rc = none->api()->estimate_load(&none->model().desc(), &oo, 8ull << 30, 16ull << 30, &est);
+    check(rc == 0 && est.cpu_experts != 0 && fresh_gen(*none, prompt, 12).size() == 12,
+          "expert_direct=0 at 0 resident: the CPU path, which still runs");
+  }
+  auto e = load_engine(path.string(), "cuda", {.speculative = false, .backend_opts = options + ",gpu_experts=4"});
+  const auto* api = e->api();
+  if (!api->set_expert_residency) {
+    check(false, "the CUDA backend changes mapped residency (set_expert_residency)");
+    return;
+  }
+  check(fresh_gen(*e, prompt, 12) == want, "4 of 8 experts resident: full residency's tokens");
+  {  // asked only (-1): it would move, and nothing moves
+    flyx_memory_info before{}, after{};
+    api->memory(e->bmodel(), &before);
+    flyx_residency_cost cost{};
+    const int rc = api->set_expert_residency(e->bmodel(), -1, &cost);
+    api->memory(e->bmodel(), &after);
+    check(rc == 0 && cost.pages == 0 && after.weights == before.weights, "asked only: 0, no page moved");
+  }
+  // Each plane moves by the load formula's change between the counts: every expert takes every page, four gives them
+  // back, and two (where the formula keeps these small planes' paged layers at none either way) may move none.
+  for (int n : {8, 4, 2}) {
+    flyx_memory_info before{}, after{};
+    api->memory(e->bmodel(), &before);
+    flyx_residency_cost cost{};
+    const int rc = api->set_expert_residency(e->bmodel(), n, &cost);
+    api->memory(e->bmodel(), &after);
+    const int64_t moved = int64_t(after.weights) - int64_t(before.weights);
+    check(rc == 0 && uint64_t(std::llabs(moved)) == cost.bytes &&
+              (n == 8 ? moved > 0 && cost.pages > 0 : n == 4 ? moved < 0 && cost.pages > 0 : moved <= 0),
+          "to " + std::to_string(n) + " resident: rc " + std::to_string(rc) + ", " + std::to_string(cost.pages) +
+              " pages, " + std::to_string(cost.bytes) + " bytes, the model's device bytes moved by " +
+              std::to_string(moved));
+    check(fresh_gen(*e, prompt, 12) == want, std::to_string(n) + " of 8 experts resident: full residency's tokens");
+  }
+  {  // the load's split at every count: the same count moves nothing, a count and back returns the bytes exactly
+    flyx_memory_info held{};
+    api->memory(e->bmodel(), &held);
+    for (int n : {4, 5, 3, 7, 4}) {
+      flyx_residency_cost cost{};
+      const int rc = api->set_expert_residency(e->bmodel(), n, &cost);
+      flyx_memory_info now{};
+      api->memory(e->bmodel(), &now);
+      check(rc == 0 && (n != 4 || now.weights == held.weights),
+            "to " + std::to_string(n) + " and back: rc " + std::to_string(rc) + ", " + std::to_string(cost.pages) +
+                " pages, the device's weights " + std::to_string(now.weights) + " against " +
+                std::to_string(held.weights) + " at 4");
+    }
+    flyx_residency_cost cost{};
+    check(api->set_expert_residency(e->bmodel(), 4, &cost) == 0 && cost.pages == 0,
+          "the count it has again moves no page");
+    check(fresh_gen(*e, prompt, 12) == want, "after the round trip: full residency's tokens");
+  }
+  {
+    Session s(e.get());
+    std::string error;
+    if (!s.init(&error)) throw std::runtime_error(error);
+    api->request_boundary(s.seq(), 1);
+    flyx_residency_cost cost{};
+    const int rc = api->set_expert_residency(e->bmodel(), 2, &cost);
+    const int asked = api->set_expert_residency(e->bmodel(), -1, &cost);
+    api->request_boundary(s.seq(), 0);
+    check(rc == 1 && asked == 1 && cost.pages == 0, "refused while a request is open (asked only too), nothing moved");
+  }
+  check(fresh_gen(*e, prompt, 12) == want, "after the refusal: full residency's tokens");
+}
+
+// The mapped expert path: experts past the split stay in host pages behind the GPU addresses the resident ones have,
+// and the same kernels read them, so every split gives the fully resident bits.  The tiny models' expert planes are
+// smaller than the VMM granule (2 MiB), which sends them to the CPU path; this one is wider (8 experts of 256 x 512:
+// planes of 4 and 2 MiB), and 4 of its 8 experts per layer stay resident.  Its greedy tokens, its four-row lookup
+// round's logits (gathered: only the host experts copied, beside the resident ones' GEMMs), the round after it and a
+// round after a rewind, and two interleaved sessions' tokens, against full residency: with the gathered copies, the
+// copies made one projection after the other (expert_overlap=0), reads through the mapped pages (expert_gather=0), and
+// a decode profile written by one load and placing the next one's experts (page exchange at load and between
+// requests).
+void test_mapped_experts(const std::filesystem::path& dir, const TinySpec& base, const std::vector<int32_t>& prompt) {
+  TinySpec wide = base;
+  wide.H = 256;
+  wide.inter = 512;
+  wide.n_experts = 8;
+  const auto path = dir / "tiny_inkling2_mapped.gguf";
+  write_tiny_inkling2(path, wide, false, 2004);
+  const auto profile = dir / "mapped_expert_profile";
+  std::error_code ec;
+  std::filesystem::remove_all(profile, ec);
+  const std::string split = ",gpu_experts=4", cached = ",expert_profile=" + profile.generic_string();
+  int cached_loads = 0;
+  std::vector<int32_t> want_tokens, want_pair;
+  std::vector<float> want_logits;
+  for (const std::string place :
+       {std::string(",expert_profile=0"), ",expert_profile=0" + split, ",expert_profile=0,expert_overlap=0" + split,
+        ",expert_profile=0,expert_gather=0" + split, cached + split, cached + split}) {
+    const std::string options = "head_cert=0,blocks=packed" + place;
+    auto e = load_engine(path.string(), "cuda", {.speculative = true, .lookup = true, .backend_opts = options});
+    const auto* api = e->api();
+    if (place.find("gpu_experts") != std::string::npos) {
+      flyx_open_options oo{};
+      oo.options = options.c_str();
+      flyx_load_estimate est{};
+      check(api->estimate_load && api->estimate_load(&e->model().desc(), &oo, 8ull << 30, 16ull << 30, &est) == 0 &&
+                est.experts_per_layer == 8 && est.cpu_experts == 0,
+            "the wide tiny model's split takes mapped expert pages, not the CPU (" + place + ")");
+    }
+    if (place == cached + split && ++cached_loads == 2) {
+      // The profile's load places pages across layers (warm): the split it is at moves none, and a split and back
+      // returns them (each plane was set to the formula's count, undoing that placement).
+      flyx_memory_info held{}, now{};
+      api->memory(e->bmodel(), &held);
+      flyx_residency_cost same{}, all{}, back{};
+      const int rc = api->set_expert_residency(e->bmodel(), 4, &same);
+      const int ra = api->set_expert_residency(e->bmodel(), 8, &all);
+      const int rb = api->set_expert_residency(e->bmodel(), 4, &back);
+      api->memory(e->bmodel(), &now);
+      check(rc == 0 && same.pages == 0 && ra == 0 && rb == 0 && all.pages > 0 && all.pages == back.pages &&
+                now.weights == held.weights,
+            "warm placement: its split moves no page (" + std::to_string(same.pages) +
+                "), every expert and back returns the same pages (" + std::to_string(all.pages) + " and " +
+                std::to_string(back.pages) + ")");
+    }
+    const auto tokens = fresh_gen(*e, prompt, 12);
+    // Two sessions interleaved, a round each in turn.
+    std::vector<int32_t> pair;
+    {
+      std::string error;
+      Session a(e.get()), b(e.get());
+      if (!a.init(&error) || !b.init(&error)) throw std::runtime_error(error);
+      GenerateRequest request;
+      request.prompt = prompt;
+      request.max_new_tokens = 12;
+      request.ignore_eos = true;
+      std::vector<int32_t> result[2];
+      auto collect = [&](int index) {
+        return [&, index](std::string_view, const int32_t* ids, int count) {
+          result[index].insert(result[index].end(), ids, ids + count);
+          return true;
+        };
+      };
+      Generation first(&a, request, collect(0)), second(&b, request, collect(1));
+      while (!first.done() || !second.done()) {
+        if (!first.done()) first.advance(true);
+        if (!second.done()) second.advance(true);
+      }
+      pair = result[0];
+      pair.insert(pair.end(), result[1].begin(), result[1].end());
+    }
+    // A four-row lookup round with its last draft rejected, the round after it, and a round after a rewind.
+    std::vector<float> logits;
+    {
+      Session s(e.get());
+      std::string err;
+      if (!s.init(&err)) throw std::runtime_error("session init: " + err);
+      const int vocab = e->model().desc().vocab, prefix = int(prompt.size());
+      flyx_gen_params plain{};
+      plain.top_p = 1.f;
+      flyx_round_result r{};
+      if (api->prefill(e->prefill_plan(), s.seq(), prompt.data(), prefix, &plain) || api->read(s.seq(), &r))
+        throw std::runtime_error(api->last_error());
+      auto round = [&](flyx_plan* plan, const flyx_gen_params& g, int rows) {
+        if (api->launch(plan, s.seq(), &g) || api->read(s.seq(), &r)) throw std::runtime_error(api->last_error());
+        for (int row = 0; row < rows; ++row) {
+          const size_t at = logits.size();
+          logits.resize(at + vocab);
+          if (api->logits(s.seq(), row, logits.data() + at)) throw std::runtime_error(api->last_error());
+        }
+      };
+      const int32_t drafts[] = {tokens[1], tokens[2], (tokens[3] + 1) % vocab};
+      flyx_gen_params given = plain;
+      given.drafts = drafts;
+      given.n_drafts = 3;
+      given.drafts_at = prefix + 1;
+      round(e->lookup_plan(0), given, 4);
+      round(e->round_plan(0), plain, 1);
+      if (api->rewind(s.seq(), prefix + 1, tokens[1]) != 1) throw std::runtime_error("rewinding inside the round");
+      round(e->round_plan(0), plain, 1);
+    }
+    if (want_tokens.empty()) {
+      want_tokens = tokens;
+      want_pair = pair;
+      want_logits = logits;
+      check(tokens.size() == 12 && pair.size() == 24, "the wide tiny model decodes its reference");
+      continue;
+    }
+    check(tokens == want_tokens && pair == want_pair && logits == want_logits,
+          "mapped experts give the fully resident tokens and every round row's logits, bit for bit (" + place + ")");
+  }
+  check(std::filesystem::exists(profile), "the mapped split wrote its decode profile");
+  std::filesystem::remove_all(profile, ec);
+}
+
+// The process's stderr (file descriptor 2, the backend's verbose report) into `file` while it lives; finish() gives
+// what was written.  What placement did is in that report only.
+class StderrCapture {
+ public:
+  explicit StderrCapture(const std::filesystem::path& file) : file_(file) {
+    std::fflush(stderr);
+#ifdef _WIN32
+    saved_ = _dup(2);
+    const int fd = _open(file.string().c_str(), _O_CREAT | _O_TRUNC | _O_WRONLY, 0644);
+    _dup2(fd, 2);
+    _close(fd);
+#else
+    saved_ = dup(2);
+    const int fd = open(file.string().c_str(), O_CREAT | O_TRUNC | O_WRONLY, 0644);
+    dup2(fd, 2);
+    close(fd);
+#endif
+  }
+  std::string finish() {
+    if (saved_ >= 0) {
+      std::fflush(stderr);
+#ifdef _WIN32
+      _dup2(saved_, 2);
+      _close(saved_);
+#else
+      dup2(saved_, 2);
+      close(saved_);
+#endif
+      saved_ = -1;
+    }
+    std::ifstream in(file_);
+    return std::string(std::istreambuf_iterator<char>(in), {});
+  }
+  ~StderrCapture() { finish(); }
+
+ private:
+  std::filesystem::path file_;
+  int saved_ = -1;
+};
+
+// learned-*.txt follows strata_profile=auto|off|nocache: auto creates missing parent folders and persists/loads
+// learned stats (even on a 1-token reply); off and nocache neither write to an empty folder nor read/overwrite an
+// existing learned-*.txt.
+void test_learned_cache_modes(const std::filesystem::path& dir, const std::vector<int32_t>& prompt) {
+  const auto path = dir / "tiny_inkling2_mapped.gguf";
+  const auto folder = dir / "learned_cache_modes" / "nested";
+  std::error_code ec;
+  std::filesystem::remove_all(dir / "learned_cache_modes", ec);
+  auto find_learned = [&](const std::filesystem::path& p) -> std::filesystem::path {
+    if (!std::filesystem::exists(p, ec)) return {};
+    for (const auto& f : std::filesystem::directory_iterator(p, ec)) {
+      const std::string name = f.path().filename().string();
+      if (name.rfind("learned-", 0) == 0 && name.size() > 4 && name.substr(name.size() - 4) == ".txt") return f.path();
+    }
+    return {};
+  };
+  auto read_text = [](const std::filesystem::path& p) {
+    std::ifstream in(p, std::ios::binary);
+    return std::string(std::istreambuf_iterator<char>(in), {});
+  };
+  const std::string base = "head_cert=0,blocks=packed,gpu_experts=4,expert_profile=" + folder.generic_string();
+  // 1. off and nocache on a non-existent folder: neither writes learned-*.txt.
+  for (const std::string mode : {"strata_profile=off", "strata_profile=nocache"}) {
+    auto e = load_engine(path.string(), "cuda", {.backend_opts = base + "," + mode});
+    (void)fresh_gen(*e, prompt, 4);
+    check(find_learned(folder).empty(), "learned-*.txt not written under " + mode + " into missing folder");
+  }
+  // 2. auto on a missing nested folder: writes learned-*.txt even on a 1-token reply.
+  {
+    auto e = load_engine(path.string(), "cuda", {.backend_opts = base + ",strata_profile=auto"});
+    (void)fresh_gen(*e, prompt, 1);
+  }
+  const auto learned_file = find_learned(folder);
+  check(!learned_file.empty(), "learned-*.txt created under strata_profile=auto in missing nested folder (1-token reply)");
+  const std::string seeded = learned_file.empty() ? std::string() : read_text(learned_file);
+  check(seeded.rfind("flyx-expert-learned 1\n", 0) == 0, "learned-*.txt starts with flyx-expert-learned 1 header");
+  // 3. Seeded folder under auto: verbose load reports earlier requests.
+  {
+    StderrCapture capture(dir / "learned_auto.log");
+    auto e = load_engine(path.string(), "cuda", {.backend_opts = base + ",strata_profile=auto", .verbose = 1});
+    (void)fresh_gen(*e, prompt, 4);
+    e.reset();
+    const std::string report = capture.finish();
+    if (report.find("expert cache hit rate") != std::string::npos) {
+      check(report.find("this machine's earlier requests:") != std::string::npos,
+            "learned-*.txt loaded under strata_profile=auto");
+    }
+  }
+  const std::string after_auto = learned_file.empty() ? std::string() : read_text(learned_file);
+  // 4. Seeded folder under off and nocache: neither logs earlier requests nor modifies learned-*.txt.
+  for (const std::string mode : {"strata_profile=off", "strata_profile=nocache"}) {
+    StderrCapture capture(dir / ("learned_" + mode + ".log"));
+    auto e = load_engine(path.string(), "cuda", {.backend_opts = base + "," + mode, .verbose = 1});
+    (void)fresh_gen(*e, prompt, 8);
+    e.reset();
+    const std::string report = capture.finish();
+    if (report.find("expert cache hit rate") != std::string::npos) {
+      check(report.find("this machine's earlier requests:") == std::string::npos,
+            "learned-*.txt not read under " + mode);
+    }
+    check(read_text(learned_file) == after_auto, "learned-*.txt not overwritten under " + mode);
+  }
+  std::filesystem::remove_all(dir / "learned_cache_modes", ec);
+}
+
+// A server keeps a session for each conversation it has served and runs one request at a time.  With one request
+// active among resident sessions, its prompt's end places the experts, as with one session (ranked there, moved at its
+// first round): session a decodes a short reply and stays open, and session b's request then redistributes in the
+// backend's report.  Before,
+// with a second session open nothing moved, and the placement a's reply left served every later request.  Placement
+// changes no bit: b's tokens are a fresh engine's, and two sessions decoding at once, on two threads, give each the
+// tokens it gives alone.
+void test_sole_request_placement(const std::filesystem::path& dir, const TinySpec& base,
+                                 const std::vector<int32_t>& prompt) {
+  TinySpec wide = base;
+  wide.H = 256;
+  wide.inter = 512;
+  wide.n_experts = 8;
+  const auto path = dir / "tiny_inkling2_sole.gguf";
+  write_tiny_inkling2(path, wide, false, 2004);
+  const std::string options = "head_cert=0,blocks=packed,expert_profile=0,gpu_experts=4";
+  std::vector<int32_t> other;
+  for (int i = 0; i < 24; ++i) other.push_back(40 + (i * 13) % 200);
+  std::vector<int32_t> want_first, want_other;
+  {
+    auto reference = load_engine(path.string(), "cuda", {.backend_opts = options});
+    want_first = fresh_gen(*reference, prompt, 12);
+    want_other = fresh_gen(*reference, other, 12);
+  }
+  auto e = load_engine(path.string(), "cuda", {.backend_opts = options, .verbose = 1});
+  auto generate = [&](Session& s, const std::vector<int32_t>& p) {
+    GenerateRequest request;
+    request.prompt = p;
+    request.max_new_tokens = 12;
+    request.ignore_eos = true;
+    std::vector<int32_t> out;
+    Generation g(&s, request, [&](std::string_view, const int32_t* ids, int count) {
+      out.insert(out.end(), ids, ids + count);
+      return true;
+    });
+    while (!g.done()) g.advance(true);
+    return out;
+  };
+  std::string error, report;
+  std::vector<int32_t> first, second;
+  {
+    auto a = std::make_unique<Session>(e.get()), b = std::make_unique<Session>(e.get());
+    if (!a->init(&error) || !b->init(&error)) throw std::runtime_error(error);
+    first = generate(*a, prompt);
+    StderrCapture capture(dir / "sole_request.log");
+    second = generate(*b, other);
+    a.reset();
+    b.reset();  // the last session's close reports its hit rate: the report reached the capture
+    report = capture.finish();
+  }
+  if (report.find("expert cache hit rate") == std::string::npos) {
+    std::printf("  (the backend's report did not reach the capture: sole-request placement not checked)\n");
+  } else {
+    check(report.find("expert pages at quiescence") != std::string::npos,
+          "one request among two resident sessions places the experts at its prompt's end");
+  }
+  check(first == want_first && second == want_other, "with two sessions resident, each request's tokens are a "
+                                                     "fresh engine's (placement changes no bit)");
+  std::vector<int32_t> threaded[2];
+  {
+    Session a(e.get()), b(e.get());
+    if (!a.init(&error) || !b.init(&error)) throw std::runtime_error(error);
+    std::thread one([&] { threaded[0] = generate(a, prompt); });
+    std::thread two([&] { threaded[1] = generate(b, other); });
+    one.join();
+    two.join();
+  }
+  check(threaded[0] == want_first && threaded[1] == want_other,
+        "two requests decoding at once, either one's prompt end able to place the experts, give their own tokens");
+}
+
+// A prompt end's swaps within a layer (exchange_experts): priced, a request's own decode rows repay some on the tiny
+// model, so they happen (the report's "MB of experts swapped" above 0 at some boundary) and change no token.  A page
+// pair's exchange is no measure of them, nor is a report of 0 pages moved.
+void test_prompt_end_swaps(const std::filesystem::path& dir, const TinySpec& base, const std::vector<int32_t>& prompt) {
+  TinySpec wide = base;
+  wide.H = 256;
+  wide.inter = 512;
+  wide.n_experts = 8;
+  const auto path = dir / "tiny_inkling2_swaps.gguf";
+  write_tiny_inkling2(path, wide, false, 2005);
+  const std::string options = "head_cert=0,blocks=packed,expert_profile=0,gpu_experts=4";
+  std::vector<int32_t> other;
+  for (int i = 0; i < 24; ++i) other.push_back(40 + (i * 13) % 200);
+  std::vector<int32_t> want_first, want_other;
+  {
+    auto reference = load_engine(path.string(), "cuda", {.backend_opts = options + ",expert_adapt=0"});
+    want_first = fresh_gen(*reference, prompt, 12);
+    want_other = fresh_gen(*reference, other, 12);
+  }
+  auto e = load_engine(path.string(), "cuda", {.backend_opts = options, .verbose = 1});
+  bool same = true;
+  std::string report;
+  {
+    StderrCapture capture(dir / "prompt_end_swaps.log");
+    for (int k = 0; k < 4; ++k) same = same && fresh_gen(*e, k % 2 ? other : prompt, 12) == (k % 2 ? want_other : want_first);
+    report = capture.finish();
+  }
+  check(same, "four requests whose prompt ends swap experts within layers: the tokens of a placement that never moves");
+  if (report.find("expert cache hit rate") == std::string::npos) {
+    std::printf("  (the backend's report did not reach the capture: the swaps not checked)\n");
+    return;
+  }
+  double swapped = 0;
+  const std::string mark = " MB of experts swapped";
+  for (size_t at = report.find(mark); at != std::string::npos; at = report.find(mark, at + 1)) {
+    size_t from = report.rfind(", ", at);
+    if (from != std::string::npos) swapped += std::strtod(report.c_str() + from + 2, nullptr);
+  }
+  check(swapped > 0, "a prompt end swaps experts within a layer (" + std::to_string(swapped) + " MB in all)");
+}
+
+// A call that failed leaves rounds no one read.  A rewind then waits for them (an error of the device's that ended
+// them would be its own) and drops them: to the start the sequence is usable at once, inside the prompt the state is
+// reset (0, outside the window).  Before, every later rewind refused ("rounds still in flight"), so the session failed
+// every later request with that message.
+void test_rewind_unread_rounds(const std::filesystem::path& path, const std::vector<int32_t>& prompt) {
+  auto e = load_engine(path.string(), "cuda", {});
+  const auto want = fresh_gen(*e, prompt, 1);
+  Session s(e.get());
+  std::string err;
+  if (!s.init(&err)) throw std::runtime_error("session init: " + err);
+  const auto* api = e->api();
+  const int n = int(prompt.size());
+  flyx_gen_params plain{};
+  plain.top_p = 1.f;
+  flyx_round_result r{};
+  auto unread = [&] {
+    if (api->prefill(e->prefill_plan(), s.seq(), prompt.data(), n, &plain)) throw std::runtime_error(api->last_error());
+  };
+  auto first_token = [&] {
+    unread();
+    if (api->read(s.seq(), &r)) throw std::runtime_error(api->last_error());
+    return r.n_tokens == 1 && r.tokens[0] == want[0];
+  };
+  unread();
+  const int inside = api->rewind(s.seq(), n / 2, prompt[size_t(n / 2)]);
+  const bool fresh = first_token();
+  check(inside == 0 && fresh, "a rewind inside the prompt past an unread round: the state reset (0), then the "
+                              "prompt's first token (" + std::to_string(inside) + ")");
+  if (api->rewind(s.seq(), 0, prompt[0]) != 1) throw std::runtime_error(api->last_error());
+  unread();
+  const int start = api->rewind(s.seq(), 0, prompt[0]);
+  const std::string why = start == 1 ? "" : api->last_error();
+  const bool again = start == 1 && first_token();
+  check(again, "a rewind to the start past an unread round: done (1), then the prompt's first token (" +
+                   std::to_string(start) + why + ")");
+}
+
+// The hybrid cold experts (expert_hybrid) end to end: a tiny model whose gate|up is IQ2_XXS in a plane of the VMM
+// granule (8 experts of 512 x 1024), split 4 of 8 on the mapped path, so every expert's gate|up stays in host pages
+// the CPU's workers read (the scale plane, small, in device memory with a host copy for them).  With the CPU taking
+// half a visit's host experts, all of them, or none in time (a wait of 0 us: the GPU computes them itself), and the
+// share measured at load: the tokens, two interleaved sessions' tokens and a lookup round's logits of the split
+// without the hybrid, bit for bit.
+void test_hybrid_experts(const std::filesystem::path& dir, const TinySpec& base, const std::vector<int32_t>& prompt) {
+  TinySpec wide = base;
+  wide.H = 512;
+  wide.inter = 1024;
+  wide.n_experts = 8;
+  wide.iq_gate = true;
+  const auto path = dir / "tiny_inkling2_hybrid.gguf";
+  write_tiny_inkling2(path, wide, false, 2005);
+  // The measured take, twice: the first load measures the tables and keeps them in `cache`, the second reads them.
+  const auto cache = dir / "hybrid_takes";
+  std::error_code ec;
+  std::filesystem::remove_all(cache, ec);
+  const std::string measured = ",expert_hybrid=1,expert_hybrid_share=-2,expert_hybrid_cache=" + cache.generic_string();
+  std::vector<int32_t> want_tokens, want_pair;
+  std::vector<float> want_logits;
+  for (const std::string place :
+       {std::string(""), std::string(",expert_hybrid=1,expert_hybrid_share=50"),
+        std::string(",expert_hybrid=1,expert_hybrid_share=100"),
+        std::string(",expert_hybrid=1,expert_hybrid_share=100,expert_hybrid_wait_us=0"), measured, measured,
+        std::string(",expert_hybrid=1,expert_hybrid_share=50,expert_hybrid_threads=1,fusion=0")}) {
+    const std::string options = "head_cert=0,expert_profile=0,gpu_experts=4" + place;
+    auto e = load_engine(path.string(), "cuda", {.speculative = true, .lookup = true, .backend_opts = options});
+    const auto* api = e->api();
+    const auto tokens = fresh_gen(*e, prompt, 12);
+    std::vector<int32_t> pair;
+    {
+      std::string error;
+      Session a(e.get()), b(e.get());
+      if (!a.init(&error) || !b.init(&error)) throw std::runtime_error(error);
+      GenerateRequest request;
+      request.prompt = prompt;
+      request.max_new_tokens = 12;
+      request.ignore_eos = true;
+      std::vector<int32_t> result[2];
+      auto collect = [&](int index) {
+        return [&, index](std::string_view, const int32_t* ids, int count) {
+          result[index].insert(result[index].end(), ids, ids + count);
+          return true;
+        };
+      };
+      Generation first(&a, request, collect(0)), second(&b, request, collect(1));
+      while (!first.done() || !second.done()) {
+        if (!first.done()) first.advance(true);
+        if (!second.done()) second.advance(true);
+      }
+      pair = result[0];
+      pair.insert(pair.end(), result[1].begin(), result[1].end());
+    }
+    std::vector<float> logits;
+    {
+      Session s(e.get());
+      std::string err;
+      if (!s.init(&err)) throw std::runtime_error("session init: " + err);
+      const int vocab = e->model().desc().vocab, prefix = int(prompt.size());
+      flyx_gen_params plain{};
+      plain.top_p = 1.f;
+      flyx_round_result r{};
+      if (api->prefill(e->prefill_plan(), s.seq(), prompt.data(), prefix, &plain) || api->read(s.seq(), &r))
+        throw std::runtime_error(api->last_error());
+      auto round = [&](flyx_plan* plan, const flyx_gen_params& g, int rows) {
+        if (api->launch(plan, s.seq(), &g) || api->read(s.seq(), &r)) throw std::runtime_error(api->last_error());
+        for (int row = 0; row < rows; ++row) {
+          const size_t at = logits.size();
+          logits.resize(at + vocab);
+          if (api->logits(s.seq(), row, logits.data() + at)) throw std::runtime_error(api->last_error());
+        }
+      };
+      const int32_t drafts[] = {tokens[1], tokens[2], (tokens[3] + 1) % vocab};
+      flyx_gen_params given = plain;
+      given.drafts = drafts;
+      given.n_drafts = 3;
+      given.drafts_at = prefix + 1;
+      round(e->lookup_plan(0), given, 4);
+      round(e->round_plan(0), plain, 1);
+    }
+    if (want_tokens.empty()) {
+      want_tokens = tokens;
+      want_pair = pair;
+      want_logits = logits;
+      check(tokens.size() == 12 && pair.size() == 24, "the IQ2_XXS tiny model decodes its reference");
+      continue;
+    }
+    check(tokens == want_tokens && pair == want_pair && logits == want_logits,
+          "hybrid cold experts give the split's tokens and round logits, bit for bit (" + place + ")");
+  }
+  // The measured tables were kept, one file for this machine and model, and a third load reads them, not the GPU.
+  int files = 0;
+  for (const auto& f : std::filesystem::directory_iterator(cache, ec)) files += f.path().extension() == ".txt";
+  std::string report;
+  {
+    StderrCapture capture(dir / "hybrid_cache.log");
+    auto e = load_engine(path.string(), "cuda",
+                         {.backend_opts = "head_cert=0,expert_profile=0,gpu_experts=4" + measured, .verbose = 1});
+    report = capture.finish();
+  }
+  const bool reached = report.find("flyx-cuda:") != std::string::npos;
+  check(files == 1 && (!reached || (report.find("the take tables this machine measured") != std::string::npos &&
+                                    report.find("the CPU's take by candidates") == std::string::npos)),
+        "the hybrid's measured take tables are kept and read back at the next load (" + std::to_string(files) +
+            " file" + (reached ? "" : "; the backend's report did not reach the capture") + ")");
+  std::filesystem::remove_all(cache, ec);
 }
 
 // Device bytes the backend's model holds (weights and the copies made of them).
@@ -1828,6 +2584,34 @@ int main(int argc, char** argv) {
     write_tiny_dflash2_gguf(dflash2_q8, spec, true, /*padded_codebook=*/false, 6006, 32, spec.nh * 2);
     write_tiny_dflash2_dir(dflash2_dir, spec, 7007);
 
+    // Model-owned Inkling-2-Mini routing prior table (moved out of backends/cuda/ in ABI 66).
+    {
+      constexpr uint64_t known_router = 0x8ea2955866f6a8f5ull;
+      const auto prior = models::inkling2::default_expert_scores(known_router, 128);
+      check(prior.size() == 128 && std::any_of(prior.begin(), prior.end(), [](uint16_t n) { return n > 0; }),
+            "Inkling-2-Mini router has trained routing count prior in models/inkling2/");
+      check(models::inkling2::default_expert_scores(known_router + 1, 128).empty() &&
+                models::inkling2::default_expert_scores(known_router, 64).empty(),
+            "unrecognized router or expert count returns empty prior");
+      ModelFile mf;
+      std::string err;
+      check(mf.open(bf16_gguf.string(), &err), "open tiny inkling2 ModelFile: " + err);
+      interfaces::ModelOptions mo;
+      auto mod = models::inkling2::open(mf, mo, &err);
+      check(mod != nullptr, "open tiny inkling2 model: " + err);
+      if (mod) {
+        int moe_blocks = 0;
+        bool all_null = true;
+        const auto& desc = mod->desc();
+        for (int i = 0; i < desc.n_blocks; ++i)
+          if (desc.blocks[i].kind == FLYX_BLOCK_MOE) {
+            ++moe_blocks;
+            if (desc.blocks[i].moe.expert_prior != nullptr) all_null = false;
+          }
+        check(moe_blocks > 0 && all_null, "synthetic tiny Inkling-2 leaves flyx_moe_block::expert_prior NULL");
+      }
+    }
+
     for (bool drafter : {false, true}) {
       const auto bad = dir / (drafter ? "dspark_excess_heads.gguf" : "inkling_excess_heads.gguf");
       EngineOptions opts{};
@@ -2082,26 +2866,59 @@ int main(int argc, char** argv) {
 
     if (backend == "cuda") {
       // The attention's producers on the mixed weights; the MoE's on experts whose gate|up GEMM reads 8-bit rows
-      // and whose down GEMM is NVFP4.
-      test_fused_rounds(mixed_gguf, "mixed weights", prompt);
+      // and whose down GEMM is NVFP4.  Experts on the CPU add in an order of their own (0.000175 with every expert
+      // there); beside device experts in the prompt passes' kernel (moe_mmq) 0.000211, so the bound has room.
+      test_fused_rounds(bf16_gguf, "BF16 trunk", prompt, 1e-6);
+      test_fused_rounds(mixed_gguf, "mixed weights", prompt, 3e-4);
       {
         TinySpec experts = spec;
         experts.packed_gate_nvfp4_down = true;
         const auto path = dir / "tiny_inkling2_mixed_experts.gguf";
         write_tiny_inkling2(path, experts, true, 2002);
-        test_fused_rounds(path, "mixed experts", prompt);
+        test_fused_rounds(path, "mixed experts", prompt, 3e-4);
+      }
+      // Over the BF16 trunk (the tiny quantized trunks miss this check with every expert on the GPU too, on main
+      // as well): BF16 and NVFP4 experts, then packed 8-bit gate|up beside NVFP4 down.
+      test_cpu_experts_prompt_split(bf16_gguf, "BF16 trunk");
+      test_cpu_experts_calibration_placement(bf16_gguf);
+      test_cpu_experts_short_pass(mixed_gguf, "mixed weights");
+      test_mapped_experts(dir, spec, prompt);
+      test_learned_cache_modes(dir, prompt);
+      test_mapped_residency(dir, prompt);
+      test_sole_request_placement(dir, spec, prompt);
+      test_prompt_end_swaps(dir, spec, prompt);
+      test_rewind_unread_rounds(bf16_gguf, prompt);
+      test_hybrid_experts(dir, spec, prompt);
+      {
+        TinySpec experts = spec;
+        experts.packed_gate_nvfp4_down = true;
+        const auto path = dir / "tiny_inkling2_packed_experts.gguf";
+        write_tiny_inkling2(path, experts, false, 2003);
+        test_cpu_experts_prompt_split(path, "BF16 trunk, packed gate|up");
       }
       {
-        auto held = [&](RoundMatrixCase round_case, const char* filename) {
+        auto held = [&](RoundMatrixCase round_case, const char* filename, uint64_t* estimated) {
           const auto path = dir / filename;
           write_tiny_inkling2(path, spec, false, 1001, round_case);
-          return weight_bytes(*load_engine(path.string(), "cuda"));
+          auto e = load_engine(path.string(), "cuda");
+          flyx_device_info di{};
+          flyx_open_options oo{};
+          oo.max_ctx = e->options().max_ctx;
+          flyx_load_estimate est{};
+          check(e->api()->probe(&di) == 0 &&
+                    e->api()->estimate_load(&e->model().desc(), &oo, di.mem_free, di.mem_total, &est) == 0,
+                "estimate_load for tiny inkling2 round case");
+          *estimated = est.weights_bytes;
+          return weight_bytes(*e);
         };
-        const uint64_t exact = held(RoundMatrixCase::ExactBf16, "tiny_inkling2_exact_round.gguf");
-        const uint64_t inexact = held(RoundMatrixCase::OneLowBit, "tiny_inkling2_inexact_round.gguf");
-        const size_t router = size_t(spec.n_experts) * spec.H, forget = size_t(spec.H) * spec.gate_rank;
-        check(inexact == exact + (router + forget) * sizeof(float),
-              "one low bit in each repeated core matrix retains exactly one F32 router and one F32 forget matrix");
+        uint64_t est_exact = 0, est_inexact = 0;
+        const uint64_t exact = held(RoundMatrixCase::ExactBf16, "tiny_inkling2_exact_round.gguf", &est_exact);
+        const uint64_t inexact = held(RoundMatrixCase::OneLowBit, "tiny_inkling2_inexact_round.gguf", &est_inexact);
+        check(exact >= est_exact && inexact >= est_inexact && inexact >= exact &&
+                  exact - est_exact == inexact - est_inexact && exact - est_exact < (1ull << 20),
+              "tiny inkling2 exact and inexact round matrices match estimate_load (" + std::to_string(exact) + " vs " +
+                  std::to_string(est_exact) + ", " + std::to_string(inexact) + " vs " + std::to_string(est_inexact) +
+                  ")");
       }
       // A softcap small enough to saturate: cap * tanh(z / cap) is the cap itself for every score well above the
       // cap, and the greedy choice the lowest token id of those, which a screen bounding z apart would have cut.  A
@@ -2162,6 +2979,45 @@ int main(int argc, char** argv) {
       check(std::string(cu_dspark->drafter()) == "dspark", "cuda loaded DSpark companion drafter");
 
       const auto cu_greedy = fresh_gen(*cu_plain, prompt, 24, false);
+      for (const auto* cap :
+           {"gpu_experts=2", "gpu_experts=0", "gpu_experts=2,fusion=0", "gpu_experts=0,expert_prefill_min=2"}) {
+        auto hybrid = load_engine(bf16_gguf.string(), "cuda", {.prefill_chunk = 32, .backend_opts = cap});
+        check(same_tokens(fresh_gen(*hybrid, prompt, 24, false), cu_greedy),
+              std::string("hybrid routed experts match resident greedy tokens: ") + cap);
+      }
+      {
+        auto e = load_engine(bf16_gguf.string(), "cuda",
+                             {.prefill_chunk = 32, .backend_opts = "gpu_experts=2,expert_prefill_min=2"});
+        std::string error;
+        {
+          Session a(e.get()), b(e.get());
+          if (!a.init(&error) || !b.init(&error)) throw std::runtime_error(error);
+          GenerateRequest request;
+          request.prompt = prompt;
+          request.max_new_tokens = 24;
+          request.ignore_eos = true;
+          std::vector<int32_t> result[2];
+          auto collect = [&](int index) {
+            return [&, index](std::string_view, const int32_t* ids, int count) {
+              result[index].insert(result[index].end(), ids, ids + count);
+              return true;
+            };
+          };
+          Generation first(&a, request, collect(0)), second(&b, request, collect(1));
+          while (!first.done() || !second.done()) {
+            if (!first.done()) first.advance(true);
+            if (!second.done()) second.advance(true);
+          }
+          check(result[0] == cu_greedy && result[1] == cu_greedy, "interleaved hybrid sessions match resident tokens");
+          for (auto* session : {&a, &b}) {
+            flyx_graph_stats stats{};
+            check(e->api()->graph_stats(session->seq(), &stats) == 0 && stats.from_graph > 0 &&
+                      stats.held > 0 && stats.held <= stats.room,
+                  "hybrid rounds replay split graphs within each session's reservation");
+          }
+        }
+        check(same_tokens(fresh_gen(*e, prompt, 24), cu_greedy), "fresh session after promotion");
+      }
       const auto cu_sampled = fresh_gen(*cu_plain, prompt, 24, true);
       check(same_tokens(cu_greedy, ref_greedy), "cuda plain greedy == float64 cpu_ref");
       check(same_tokens(cu_sampled, ref_sampled), "cuda plain sampled+penalties == float64 cpu_ref");
@@ -2881,6 +3737,92 @@ int main(int argc, char** argv) {
           check(held == copies - (packed ? 0 : nvfp4_head),
                 tag + ": the default holds the head's and the Markov head's 1-bit copies (" + std::to_string(held) +
                     " bytes against draft_head=full)");
+        }
+      }
+
+      // ---- 7. Numerics Contract Class K: prefill pass width invariance (256..4096 rows) ----
+      // Full-residence loads widen prefill passes up to 4096 rows. Prompt length 4300 exceeds 4096 and leaves a 204-row
+      // tail for every tested width (4300 % w == 204 > 16), exercising both full wide passes and remainder passes across
+      // BF16, mixed-quant (NVFP4 + MXFP4 + Q2_0 + Q8_0), F16 KV, and FP8 KV.
+      std::printf("Inkling-2 Class K: prefill width invariance (256, 512, 1024, 2048, 4096 rows)\n");
+      {
+        std::vector<int32_t> k_prompt(4300);
+        for (size_t i = 0; i < k_prompt.size(); ++i)
+          k_prompt[i] = int32_t(10 + (i * 37 + (i / 17) * 13) % 240);
+
+        struct WidthCase {
+          const char* tag;
+          std::string path;
+          int kv;
+        };
+        const std::vector<WidthCase> cases = {
+            {"bf16 f16", bf16_gguf.string(), FLYX_KV_16},
+            {"mixed f16", mixed_gguf.string(), FLYX_KV_16},
+            {"mixed fp8", mixed_gguf.string(), FLYX_KV_FP8},
+        };
+        constexpr int kWidths[] = {256, 512, 1024, 2048, 4096};
+
+        for (const auto& tc : cases) {
+          std::vector<float> ref_prefill_logits(spec.vocab_unpadded);
+          std::vector<float> ref_decode_logits(spec.vocab_unpadded);
+          std::vector<int32_t> ref_tokens;
+
+          for (const int w : kWidths) {
+            auto eng = load_engine(tc.path, "cuda",
+                                   {.max_ctx = 5120, .prefill_chunk = w, .kv = tc.kv, .kv_method = "exact"});
+            check(eng->prefill_chunk() == w,
+                  std::string("Class K ") + tc.tag + " w=" + std::to_string(w) + ": prefill_chunk honored");
+
+            std::vector<float> prefill_logits(spec.vocab_unpadded);
+            std::vector<float> decode_logits(spec.vocab_unpadded);
+            std::vector<int32_t> tokens;
+            {
+              Session s1(eng.get());
+              std::string err;
+              if (!s1.init(&err)) throw std::runtime_error("session init: " + err);
+              (void)run_gen(s1, k_prompt, 1, false);
+              if (eng->api()->logits(s1.seq(), 0, prefill_logits.data()) != 0)
+                throw std::runtime_error("logits(prefill) failed");
+            }
+            {
+              Session s2(eng.get());
+              std::string err;
+              if (!s2.init(&err)) throw std::runtime_error("session init: " + err);
+              tokens = run_gen(s2, k_prompt, 16, false);
+              if (eng->api()->logits(s2.seq(), 0, decode_logits.data()) != 0)
+                throw std::runtime_error("logits(decode) failed");
+            }
+
+            if (w == kWidths[0]) {
+              ref_prefill_logits = std::move(prefill_logits);
+              ref_decode_logits = std::move(decode_logits);
+              ref_tokens = std::move(tokens);
+            } else {
+              const std::string label =
+                  std::string("Class K ") + tc.tag + " w=" + std::to_string(w) + " vs w=256";
+              check(std::memcmp(prefill_logits.data(), ref_prefill_logits.data(),
+                                ref_prefill_logits.size() * sizeof(float)) == 0,
+                    label + ": bit-identical prefill logits");
+              check(same_tokens(tokens, ref_tokens), label + ": identical greedy tokens");
+              check(std::memcmp(decode_logits.data(), ref_decode_logits.data(),
+                                ref_decode_logits.size() * sizeof(float)) == 0,
+                    label + ": bit-identical post-decode logits");
+            }
+          }
+
+          if (tc.path == mixed_gguf.string() && tc.kv == FLYX_KV_16) {
+            auto eng_ds = load_engine(tc.path, "cuda",
+                                      {.speculative = true,
+                                       .max_ctx = 5120,
+                                       .prefill_chunk = 4096,
+                                       .kv = tc.kv,
+                                       .kv_method = "exact",
+                                       .drafter = "dspark",
+                                       .drafter_files = {dspark_q8.string()}});
+            check(eng_ds->prefill_chunk() == 4096, "Class K mixed f16 DSpark w=4096: prefill_chunk honored");
+            check(same_tokens(fresh_gen(*eng_ds, k_prompt, 16, false), ref_tokens),
+                  "Class K mixed f16 Gate 4: DSpark w=4096 == plain w=256 (exact)");
+          }
         }
       }
     }

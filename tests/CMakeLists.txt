@@ -222,6 +222,7 @@ flyx_add_unit_test(qwen35_format_test models/formats/qwen35_test.cpp)
 flyx_add_unit_test(grammar_test models/formats/grammar_test.cpp)
 flyx_add_unit_test(xgrammar_local_changes_test third_party/xgrammar/local_changes_test.cpp flyx_xgrammar)
 flyx_add_unit_test(telemetry_test core/exec/telemetry_test.cpp)
+flyx_add_unit_test(cgroup_memory_test core/os/cgroup_memory_test.cpp)
 flyx_add_unit_test(snapshot_store_test core/session/store_test.cpp)
 flyx_add_unit_test(parked_edit_test core/session/parked_edit_test.cpp)
 flyx_add_unit_test(request_test core/exec/request_test.cpp)
@@ -231,11 +232,16 @@ flyx_add_unit_test(calibrate_test core/speculation/calibrate_test.cpp)
 flyx_add_unit_test(round_costs_test core/speculation/round_costs_test.cpp)
 flyx_add_unit_test(thinking_budget_test core/exec/thinking_budget_test.cpp)
 flyx_add_unit_test(budget_test core/plan/budget_test.cpp)
+flyx_add_unit_test(joint_fit_test core/plan/joint_fit_test.cpp)
+flyx_add_unit_test(request_plan_test core/plan/request_plan_test.cpp)
+flyx_add_unit_test(pass_width_test core/plan/pass_width_test.cpp)
 flyx_add_unit_test(golden_test e2e/golden_test.cpp)
 flyx_add_unit_test(gguf_test core/modelfile/gguf_test.cpp)
 flyx_add_unit_test(ggml_test ops/dtype/ggml_test.cpp)
 flyx_add_unit_test(qwen4exp_ops_test ops/ple/qwen4exp_test.cpp)
 add_test(NAME qwen4exp_ops COMMAND qwen4exp_ops_test)
+flyx_add_unit_test(direct_file_test core/os/direct_file_test.cpp)
+add_test(NAME direct_file COMMAND direct_file_test)
 flyx_add_unit_test(packed_rows_test backends/common/packed_rows_test.cpp)
 add_test(NAME packed_rows COMMAND packed_rows_test)
 flyx_add_unit_test(qwen4exp_e2e_test e2e/qwen4exp_test.cpp)
@@ -245,6 +251,21 @@ add_test(NAME make_qwen4exp COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/te
 set_tests_properties(make_qwen4exp PROPERTIES FIXTURES_SETUP qwen4exp_models LABELS tiny)
 add_test(NAME qwen4exp_cpu_ref COMMAND qwen4exp_e2e_test ${qwen4exp_assets})
 set_tests_properties(qwen4exp_cpu_ref PROPERTIES FIXTURES_REQUIRED qwen4exp_models LABELS golden)
+flyx_add_unit_test(cold_dot_test backends/cuda/cold_dot_test.cpp)
+target_sources(cold_dot_test PRIVATE ${CMAKE_SOURCE_DIR}/backends/cuda/runtime/offload/cold_dot.cpp
+                                     ${CMAKE_SOURCE_DIR}/backends/cuda/runtime/offload/expert_profile.cpp)
+flyx_register_test(cold_expert_dot cold_dot_test)
+flyx_add_unit_test(cpu_gate_up_test backends/cuda/cpu_gate_up_test.cpp)
+target_sources(cpu_gate_up_test PRIVATE ${CMAKE_SOURCE_DIR}/backends/cuda/runtime/offload/cpu_gate_up.cpp)
+if(NOT MSVC)
+  target_compile_options(cpu_gate_up_test PRIVATE -ffp-contract=off)
+endif()
+flyx_register_test(cpu_gate_up_bits cpu_gate_up_test)
+flyx_add_unit_test(cpu_budget_test backends/cuda/cpu_budget_test.cpp)
+target_sources(cpu_budget_test PRIVATE ${CMAKE_SOURCE_DIR}/backends/cuda/runtime/offload/cpu_budget.cpp
+                                       ${CMAKE_SOURCE_DIR}/backends/cuda/runtime/offload/hybrid_cache.cpp
+                                       ${CMAKE_SOURCE_DIR}/backends/cuda/runtime/offload/expert_profile.cpp)
+flyx_register_test(cpu_budget cpu_budget_test)
 flyx_add_unit_test(sums_test ops/sums_test.cpp)
 flyx_add_unit_test(dv_tree_test ops/draft/dv_tree_test.cpp)
 flyx_add_unit_test(canvas_test ops/canvas/canvas_test.cpp)
@@ -260,6 +281,7 @@ if(TARGET flyx-cuda)
 endif()
 flyx_add_unit_test(inkling2_test e2e/inkling2_test.cpp)
 flyx_add_unit_test(strata_copy_bytes_test e2e/strata_copy_bytes_test.cpp)  # strata_copy_bytes_cuda: the GPU's tests
+flyx_add_unit_test(runtime_estimate_test e2e/runtime_estimate_test.cpp)  # runtime_estimate_cuda: the GPU's tests
 add_dependencies(inkling2_test flyx-cpu_ref)
 # Each run writes the models it reads: a directory of its own, so the two can run at once (ctest -j).
 flyx_register_test(inkling2_cpu_ref inkling2_test ${CMAKE_BINARY_DIR}/inkling2_assets/cpu_ref cpu_ref)
@@ -475,6 +497,7 @@ add_test(NAME chat_qwen35 COMMAND qwen35_format_test ${ASSETS}/tiny.flyx
 add_test(NAME reply_grammars COMMAND grammar_test ${ASSETS}/tiny.flyx)
 flyx_register_test(xgrammar_local_changes xgrammar_local_changes_test)
 add_test(NAME telemetry COMMAND telemetry_test)
+add_test(NAME cgroup_memory COMMAND cgroup_memory_test)
 add_test(NAME snapshot_store COMMAND snapshot_store_test)
 add_test(NAME strata_snapshot COMMAND strata_snapshot_test)
 flyx_register_test(draft_ring draft_ring_test)
@@ -497,6 +520,15 @@ add_test(NAME round_costs_learned COMMAND round_costs_test)
 add_test(NAME thinking_budget COMMAND thinking_budget_test)
 # The memory budget: a context the caller did not ask for shrinks to what fits (no model, no GPU).
 add_test(NAME memory_budget COMMAND budget_test)
+# The load's joint fit of expert residency and the session's K/V: copies kept on the GPU where they save the rounds
+# more link bytes than the experts they displace (no model, no GPU).
+add_test(NAME joint_fit COMMAND joint_fit_test)
+# A request's plan: a request priced on two plans by its prefill passes' and decode rounds' link bytes, and the rule
+# that moves to the faster one where it pays for the move (no model, no GPU).
+add_test(NAME request_plan COMMAND request_plan_test)
+# Prefill passes against resident experts: the reference requests (a turn's fresh prompt and reply) priced on each split
+# and pass width the load can take, the cheapest kept (no model, no GPU).
+add_test(NAME pass_width COMMAND pass_width_test)
 # The round plans: a drafter whose state follows its own rounds (DV) beside plain decoding's and lookup's (pinned:
 # alone) where the backend runs them, else as without it.
 add_test(NAME round_plans COMMAND plans_test)
@@ -548,8 +580,8 @@ flyx_add_py_test(bench_prompts_grammar ${CMAKE_SOURCE_DIR}/tests/apps/flyx-cli/b
 # Two builds' flyx bench --prompts records of one command: the same answers and rounds over the prompts both hold, and
 # what fails (bench/ab/same_runs.py; records made up, no model).
 flyx_add_py_test(same_runs ${CMAKE_SOURCE_DIR}/tests/bench/ab/same_runs_test.py)
-# bench/tiers/tiers_table.py's table and --recommended JSON on an output directory made up (no model): a mismatched
-# drafter excluded and refused, a workload timing no decode a failure.
+# bench/tiers/tiers_table.py's table, --recommended JSON and --fit card table on an output directory made up (no
+# model): a mismatched drafter excluded and refused, a workload timing no decode a failure, each card's pick.
 flyx_add_py_test(tiers_table ${CMAKE_SOURCE_DIR}/tests/bench/tiers/tiers_table_test.py)
 flyx_add_py_test(dashboard_syntax ${CMAKE_CURRENT_SOURCE_DIR}/apps/flyx-server/dashboard_syntax.py SKIP_RETURN_CODE 77)
 flyx_add_py_test(layering ${CMAKE_SOURCE_DIR}/tools/check_layering.py ARGS ${CMAKE_SOURCE_DIR})
@@ -590,6 +622,7 @@ add_test(NAME scheduler_queue COMMAND scheduler_test ${ASSETS}/tiny.flyx cpu_ref
 add_test(NAME scheduler_mixed_capacity COMMAND scheduler_test ${ASSETS}/tiny.flyx cpu_ref mixed-capacity)
 add_test(NAME scheduler_session_budget COMMAND scheduler_test ${ASSETS}/tiny.flyx cpu_ref session-budget)
 add_test(NAME scheduler_prewarmed_history COMMAND scheduler_test ${ASSETS}/tiny.flyx cpu_ref history)
+add_test(NAME scheduler_device_failure COMMAND scheduler_test ${ASSETS}/tiny.flyx cpu_ref device-failure)
 # Raw prompts of different clients (the same text, or one extending another's) each run to their own end; a shared
 # conversation id replaces.
 flyx_register_test(scheduler_raw_clients scheduler_test ${ASSETS}/tiny.flyx cpu_ref raw-clients)
@@ -604,6 +637,15 @@ add_test(NAME session_host_budget COMMAND session_budget_test ${ASSETS}/tiny.fly
 flyx_register_test(model_host model_host_test ${ASSETS}/tiny.flyx)
 add_test(NAME generation_edges COMMAND generation_test ${ASSETS}/tiny.flyx)
 flyx_register_test(elastic_load elastic_load_test ${ASSETS}/tiny.flyx)
+# Per-request plans on the tiny Inkling-2 MoE model (core/exec/request_plans.cpp): a long request moves to fewer experts
+# and its K/V on the GPU, a follow-up stays, the tokens are the load's plan's.
+add_test(NAME request_plans
+         COMMAND elastic_load_test --plans ${CMAKE_BINARY_DIR}/inkling2_assets/cpu_ref/tiny_inkling2_bf16.gguf)
+set_tests_properties(request_plans PROPERTIES FIXTURES_REQUIRED inkling2_models)
+# Prefill passes against resident experts on the tiny Qwen4Exp of 32 experts a layer (engine.cpp's price_widths): an
+# expert for 512-row passes at 4,096 tokens and at 32K, one open, the tokens of the least passes'.
+add_test(NAME pass_widths COMMAND elastic_load_test --widths ${qwen4exp_assets}/qwen4exp_wide.gguf)
+set_tests_properties(pass_widths PROPERTIES FIXTURES_REQUIRED qwen4exp_models)
 # The K/V of the context asked for before the copies the backend keeps only for speed (flyx_memory_info::speed).
 flyx_register_test(speed_copies speed_copies_test ${ASSETS}/tiny.flyx)
 # The C API: a chat request with the file's template, and with the one the load options give.
@@ -659,6 +701,7 @@ set_tests_properties(tokenizer tokenizer_minicpm5 chat chat_qwen35 reply_grammar
                      scheduler_cpu_ref scheduler_queue scheduler_prewarmed_history scheduler_raw_clients
                      scheduler_interrupted_prewarm scheduler_session_budget scheduler_mixed_capacity
                      scheduler_reassigned_prewarm scheduler_repeated_prewarm scheduler_marked_system scheduler_session_keys
+                     scheduler_device_failure
                      session_host_budget generation_edges elastic_load speed_copies capi
                      model_host
                      llama_models PROPERTIES FIXTURES_REQUIRED assets)
@@ -677,6 +720,15 @@ if(TARGET flyx-cuda)
   target_compile_definitions(cuda_loader_test PRIVATE FLYX_TEST_DEVICE_ALLOC)
   target_link_libraries(cuda_loader_test PRIVATE flyx_cuda_host flyx_core)
   flyx_register_test(cuda_loader cuda_loader_test)
+  # A sticky CUDA error told by the device and latched (FLYX_ERR_DEVICE): a process of its own, its context broken.
+  # Run serially so the deliberate sticky device fault cannot disrupt concurrent GPU tests under parallel ctest.
+  flyx_register_test(cuda_sticky_error cuda_loader_test sticky)
+  set_tests_properties(cuda_sticky_error PROPERTIES RUN_SERIAL TRUE)
+  set_property(TEST cuda_sticky_error APPEND PROPERTY LABELS gpu_serial)
+  # The driver refusing the host-page probe: no load fails, the CPU path where experts are cold (a process of its own).
+  flyx_register_test(cuda_expert_probe_refused cuda_loader_test probe-refused)
+  # The probe refused once for want of host memory: probed again at the next call (a process of its own).
+  flyx_register_test(cuda_expert_probe_retry cuda_loader_test probe-retry)
   flyx_register_test(elastic_load_cuda elastic_load_test ${ASSETS}/tiny.flyx cuda)
   set_tests_properties(elastic_load_cuda PROPERTIES FIXTURES_REQUIRED "assets;gguf_assets")
   # The low-bit copies AUTO's switch prices against what CUDA sessions of the tiny Qwen3.5, Inkling-2 and Qwen4Exp take.
@@ -685,6 +737,21 @@ if(TARGET flyx-cuda)
                      ${CMAKE_BINARY_DIR}/inkling2_assets/cpu_ref/tiny_inkling2_bf16.gguf
                      ${qwen4exp_assets}/qwen4exp_coder.gguf)
   set_tests_properties(strata_copy_bytes_cuda PROPERTIES FIXTURES_REQUIRED "assets;inkling2_models;qwen4exp_models")
+  # The load estimate's session and prefill buffers (ABI 63) against the opened model's: the tiny Qwen3.5 (gated delta
+  # net layers among attention ones, alone and with its MTP layer), the tiny Llama in NVFP4, Inkling-2 (sliding
+  # windows) and Qwen4Exp (with and without per-layer embeddings; its wide one at 8 of 32 experts, the rest mapped).
+  add_dependencies(runtime_estimate_test flyx-cuda)
+  flyx_register_test(runtime_estimate_cuda runtime_estimate_test cuda ${ASSETS}/tiny.flyx ${ASSETS}/tiny.flyx:mtp
+                     ${ASSETS}/tiny.flyx:dflash2 ${ASSETS}/tiny_dspine.flyx:dspine ${ASSETS}/tiny_eagle4.flyx:eagle4
+                     ${ASSETS}/tiny_llama_nvfp4.flyx
+                     ${CMAKE_BINARY_DIR}/inkling2_assets/cpu_ref/tiny_inkling2_bf16.gguf
+                     ${CMAKE_BINARY_DIR}/inkling2_assets/cpu_ref/tiny_inkling2_bf16.gguf+${CMAKE_BINARY_DIR}/inkling2_assets/cpu_ref/dspark-tiny-q8.gguf:dspark
+                     ${qwen4exp_assets}/qwen4_plain.gguf
+                     ${qwen4exp_assets}/qwen4exp_coder.gguf
+                     ${qwen4exp_assets}/qwen4exp_coder.gguf+${qwen4exp_assets}/qwen4exp_dspark.gguf:dspark
+                     ${qwen4exp_assets}/qwen4exp_parent.gguf
+                     ${qwen4exp_assets}/qwen4exp_wide.gguf@8)
+  set_tests_properties(runtime_estimate_cuda PROPERTIES FIXTURES_REQUIRED "assets;inkling2_models;qwen4exp_models")
 
   # Packed block weights against the float64 backend on the same files; the generic regions too.  Programmatic
   # dependent launch (each kernel starts while the one before finishes) on and off: the same tokens.  Whatever the
@@ -713,10 +780,18 @@ if(TARGET flyx-cuda)
                  backends/cuda/op_test_attention.cu backends/cuda/op_test_gdn.cu backends/cuda/op_test_nvfp4.cu
                  backends/cuda/op_test_head.cu backends/cuda/op_test_sampling.cu backends/cuda/op_test_layers.cu
                  backends/cuda/op_test_dv.cu backends/cuda/op_test_vision.cu
-                 backends/cuda/op_test_inkling2.cu backends/cuda/op_test_dspine.cu)
+                 backends/cuda/op_test_inkling2.cu backends/cuda/op_test_dspine.cu backends/cuda/op_test_separate.cu
+                 backends/cuda/op_test_hybrid.cu
+                 ${CMAKE_SOURCE_DIR}/backends/cuda/runtime/offload/cpu_gate_up.cpp
+                 ${CMAKE_SOURCE_DIR}/backends/cuda/runtime/offload/hybrid_pool.cpp
+                 ${CMAKE_SOURCE_DIR}/backends/cuda/runtime/offload/cpu_budget.cpp)
   if(MSVC)
     # The MSVC INFINITY macro triggers nvcc's overflow warning at every use, as in flyx_cuda_kernels.
     target_compile_options(cuda_op_test PRIVATE --diag-suppress=221)
+  else()
+    # As in backends/cuda: the CPU gate|up's roundings as written.
+    set_source_files_properties(${CMAKE_SOURCE_DIR}/backends/cuda/runtime/offload/cpu_gate_up.cpp
+                                PROPERTIES COMPILE_OPTIONS -ffp-contract=off)
   endif()
   target_link_libraries(cuda_op_test PRIVATE flyx_cuda_kernels)
   add_dependencies(cuda_op_test flyx_gemm_tables)  # op_test_gemm.cu reads the generated tables

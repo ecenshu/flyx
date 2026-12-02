@@ -351,6 +351,7 @@ void test_ring_publish();
 void test_quantize_nvfp4();
 void test_hc();
 void test_sparse_index();
+void test_sparse_index_wide(bool fp8, bool rotary);
 void test_ple();
 void test_gdn(const GdnDims d, const int rows, const double tol);
 void test_gdn_chunk(const GdnDims d, const int rows, const int pos0, const double tol);
@@ -369,6 +370,7 @@ void test_lora();
 void test_lora_kernels();
 void test_grouped_conv();
 void test_fp4();
+void test_hybrid_gate_up();  // op_test_hybrid.cu
 void test_penalize();
 void test_wide_rows_choice();
 void test_sample();
@@ -404,6 +406,7 @@ void test_inkling2_rel_prep_kv_sc();
 void test_inkling2_rel_attn();
 void test_inkling2_rel_strata();
 void test_inkling2_moe();
+void test_moe_separate_gate_up();  // op_test_separate.cu
 void test_dspark();
 
 }  // namespace flyx::optest

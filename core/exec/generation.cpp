@@ -29,6 +29,7 @@ Generation::Generation(Session* s, const GenerateRequest& req, TextSink sink)
 }
 
 Generation::~Generation() {
+  if (request_started_) api_->request_boundary(s_->seq(), 0);
   e_->generation_ended();
   s_->set_in_use(false);
 }
@@ -166,6 +167,19 @@ bool Generation::start() {
   fresh_ = fresh_passes();
   int reused = s_->prepare(prompt, &result_.reuse, &err, media, true, fresh_);
   if (reused < 0) return fail(err, true);
+  // The request's plan (Engine::plan_boundary), its prefix reuse known: before its request boundary opens, as the
+  // backend moves expert residency at quiescence alone.  Its time counts in the request's, the first token's too.
+  if (e_->plan_boundary(*s_, req_, reused, &result_.plan_note)) {
+    if (!s_->seq()) return fail("the request's plan left the session no sequence (" + s_->init_error() + ")", false);
+    reused = s_->prepare(prompt, &result_.reuse, &err, media, true, fresh_);
+    if (reused < 0) return fail(err, true);
+  }
+  result_.plan = e_->plan_facts(s_->plan());
+  // From here prompt passes' routes move experts (request_boundary).
+  if (api_->request_boundary) {
+    if (api_->request_boundary(s_->seq(), 1) != 0) return fail(api_->last_error(), false);
+    request_started_ = true;
+  }
   // Penalties count the reply's tokens, and a reply starts here with none.
   if (!req_.prefill_only && penalized() && api_->set_reply(s_->seq(), nullptr, 0) != 0)
     return fail(std::string("set_reply: ") + api_->last_error(), true);
@@ -235,7 +249,10 @@ FreshPasses Generation::fresh_passes() const {
   FreshPasses fresh;
   for (int32_t at : req_.checkpoints)  // a fresh request's last cut: its passes restart there (prefill())
     if (at > 0 && at < n_ && !vision::inside_media_span(req_.media_spans, at)) fresh.cut = std::max(fresh.cut, int(at));
-  const int chunk = e_->prefill_chunk();
+  // On the load's own grid (prefill_base): passes joined wider keep its last pass of a round's rows or fewer, so a
+  // fresh prefill ends in a long pass, or not, as at the load's size (a 2,049-token prompt in passes of 1,024 joined to
+  // 4,096: a pass of 2,048 rows and the last row's round; on the joined grid it was one pass of 2,049).
+  const int chunk = e_->prefill_base();
   if (e_->prefill_align() == 1 && chunk > FLYX_MAX_ROWS) fresh.last = fresh.cut + (n_ - 1 - fresh.cut) / chunk * chunk;
   return fresh;
 }
@@ -258,7 +275,7 @@ bool Generation::prefill() {
   }
   const int align = e_->prefill_align();
   while (cut_ < cuts_.size() && cuts_[cut_] <= pos_) ++cut_;
-  int end = std::min(pos_ / align * align + e_->prefill_chunk(), n_);
+  int end = e_->prefill_end(pos_, n_, cut_ < cuts_.size() ? cuts_[cut_] : n_);
   // A cut the pass crosses needs no pass of its own: the backend keeps the state there (checkpoint() gives it, the
   // bits a pass ending there gives), and the pass goes on to its end; the last multiple of the alignment it crosses,
   // or any one where the backend takes prefill_snapshot.  A short prompt cut at its last message boundary took two
@@ -522,6 +539,11 @@ bool Generation::finish_prefill() {
   s_->record(r, -2);
   if (rejected(r) >= 0) return fail("the first token does not fit the reply's grammar or thinking budget", true);
   result_.usage.prefill_ms = os::now_ms() - started_ms_;
+  const bool multimodal = !req_.media_spans.empty() || !req_.prompt_embed_rows.empty() || req_.has_mrope;
+  if (!multimodal && result_.usage.reused_tokens == 0 && !replayed_first_ && tail_start_ < 0 &&
+      n_ <= s_->plan().layout.device_positions) {
+    e_->observe_prefill_compute(n_, result_.usage.prefill_ms);
+  }
   // The first token goes out before the checkpoint: nothing is in flight until the rounds below, so the checkpoint
   // takes the same state after it, and its copies (and a slot's first use: pinning its host memory, ~30 ms on the
   // 27B) stay off the time to the first token.
@@ -553,17 +575,40 @@ bool Generation::finish_prefill() {
   return true;
 }
 
+static bool single_allowed_token(const std::vector<uint32_t>& mask, int32_t vocab) {
+  if (vocab <= 0 || mask.empty()) return false;
+  const size_t full = size_t(vocab / 32);
+  const int rem = vocab & 31;
+  const uint32_t tail = rem ? ((1u << rem) - 1u) : 0u;
+  int found = 0;
+  for (size_t i = 0; i < mask.size() && i <= full; ++i) {
+    uint32_t w = mask[i];
+    if (i == full) w &= tail;
+    if (!w) continue;
+    if ((w & (w - 1)) != 0 || ++found > 1) return false;
+  }
+  return found == 1;
+}
+
 void Generation::prepare_round(const RoundChoice& round, bool masked, flyx_gen_params* params, flyx_plan** plan) {
   *params = g_;
   // A token the thinking budget forces is chosen under the mask from the start, not chosen again after: where no round
   // is in flight, so that the budget's state is the reply's.  Behind one in flight it may be stale (that round may
   // write the forced token, or the marker's last), and a mask from it would force the token again: such a round goes
   // unmasked, rejected() checks it when it is read.  No mask once the reply the grammar holds has ended (rejected()):
-  // its matcher has none to give.
+  // its matcher has none to give.  On the reply's opening round with none in flight, also mask when the grammar allows
+  // exactly one token (e.g. a required role/content marker right after prefill), avoiding an unmasked rejection,
+  // rollback, and discarded in-flight round.
   masked = (masked || (thinking_.forced() >= 0 && in_flight_ == 0)) && constrained();
   if (masked) {
     fill_mask();
     params->mask = mask_.data();
+  } else if (result_.usage.rounds == 0 && in_flight_ == 0 && constrained() && req_.grammar) {
+    req_.grammar->allowed(mask_.data());
+    if (single_allowed_token(mask_, e_->model().desc().vocab)) {
+      masked = true;
+      params->mask = mask_.data();
+    }
   }
   if (round.lookup) {
     params->drafts = s_->rounds().drafts().data();
@@ -615,7 +660,8 @@ long Generation::ran_as(const RoundChoice& was, const flyx_round_result& r) cons
 }
 
 bool Generation::round_ready() const {
-  return in_rounds() && !stage_due_ && in_flight_ < (every_ ? 1 : s_->rounds().in_flight_limit());
+  return in_rounds() && !stage_due_ && int64_t(emitted_) + in_flight_ < max_new_ &&
+         in_flight_ < (every_ ? 1 : s_->rounds().in_flight_limit());
 }
 
 bool Generation::next_round(NextRound* out) {
@@ -694,9 +740,12 @@ bool Generation::round(bool wait, bool* busy) {
   const bool unshared = e_->generations() == 1 && e_->generation_epoch() == epoch_at_launch;
   --in_flight_;
   const long ran = was.lookup ? long(was.index) : ran_as(was, r);
-  if (timed && unshared && r.n_tokens > 0 && ran >= 0 && was.measures_fixed_cost(e_->model()))
+  // The clock's time for the round (0: it tells none): the fixed rounds' costs learn it, and the chooser holds a
+  // drafter's adaptive rounds to plain decoding by it (RoundChooser::result).
+  const double took = timed && unshared && r.n_tokens > 0 ? read_at - (behind ? read_ms_ : launched_at) : 0.0;
+  if (took > 0 && ran >= 0 && was.measures_fixed_cost(e_->model()))
     if (RoundCosts* costs = was.lookup ? e_->lookup_costs() : e_->round_costs())
-      costs->observe(size_t(ran), ran_at, read_at - (behind ? read_ms_ : launched_at));
+      costs->observe(size_t(ran), ran_at, took);
   read_ms_ = read_at;
   if (r.n_tokens > 0) {
     s_->record(r, was.lookup ? -1 : static_cast<int>(was.index));
@@ -730,7 +779,7 @@ bool Generation::round(bool wait, bool* busy) {
            r.drafts[trunk_accepted] == r.tokens[trunk_accepted])
       ++trunk_accepted;
   rounds.result(was, r.n_tokens > 0, r.n_accepted, s_->tokens(), in_flight_, !finish_, trunk_accepted,
-                was.adaptive ? r.n_drafts : -1, r.draft_prob, r.draft_margin);
+                was.adaptive ? r.n_drafts : -1, r.draft_prob, r.draft_margin, took);
   if (finish_) return true;  // the reply has ended: the rounds still in flight are read, nothing more is shown
   const int bad = rejected(r);
   if (bad >= 0) return choose_again(r, bad);
@@ -777,6 +826,8 @@ bool Generation::finish_up() {
   u.decode_ms = os::now_ms() - decoding_ms_;
   u.new_tokens = emitted_;
   u.finish_reason = finish_;
+  e_->plan_observe(result_.plan, u.reused_tokens, n_, result_.output_tokens(), u);
+  e_->observe_first_request(s_->snapshot_store_reserved());
   s_->publish(req_.prompt, reply_.tokens(), reply_.published(), result_.stop_token,
               req_.media_spans.empty() ? nullptr : &req_.media_spans,
               req_.rendered_text.empty() ? nullptr : &req_.rendered_text,
