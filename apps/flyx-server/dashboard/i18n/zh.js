@@ -175,7 +175,8 @@ export default {
     "Started: progress shows above.": "已开始，进度显示在上方。", "The server does not answer.": "服务器没有响应。",
     "serving": "服务中", "last loaded": "上次加载", "MTP inside": "自带 MTP", "+ MTP file": "+ MTP 文件", "older revision": "旧版本",
     "The server has not said how much GPU memory a model may take.": "服务器尚未给出模型可用的显存。",
-    "fits": "放得下", "file fits": "文件放得下", "file too big": "文件放不下", "Drafters": "Drafters", "folder": "文件夹", "Nothing matches.": "没有匹配的结果。",
+    "Not known: whether it fits turns on whether one of the file's other parts holds a table the load keeps off the GPU, and that part was not read (the model's architecture is not known here, or the part's header could not be read).": "未知：能否放下取决于文件的其他分片中是否有一个装着加载时放在 GPU 之外的表，而该分片未被读取（此处不知道模型的架构，或无法读取该分片的头部）。",
+    "fits": "放得下", "fits with RAM": "借助内存放得下", "file fits": "文件放得下", "file too big": "文件放不下", "Drafters": "Drafters", "folder": "文件夹", "Nothing matches.": "没有匹配的结果。",
     "Nothing downloaded yet. Fetch a model from Hugging Face, or give a path.": "还没有下载任何模型。从 Hugging Face 下载一个，或者填写路径。",
     "Add to settings": "加入设置",
     // model page: the status bar, the places models come from, the box that loads
@@ -225,7 +226,7 @@ export default {
     "asking Hugging Face which files it needs": "正在向 Hugging Face 查询需要哪些文件",
     // requests
     "Search prompts and answers": "搜索 prompt 和回答", "All": "全部", "Messages": "Messages", "Responses": "Responses", "Time": "时间", "Input": "输入",
-    "Tokens": "Token", "Speed": "速度", "Previous (k or ↑)": "上一条（k 或 ↑）", "Next (j or ↓)": "下一条（j 或 ↓）", "Copy a link to this request": "复制这条请求的链接",
+    "Tokens": "Token", "Speed": "速度", "Image tokens": "图像 Token", "Previous (k or ↑)": "上一条（k 或 ↑）", "Next (j or ↓)": "下一条（j 或 ↓）", "Copy a link to this request": "复制这条请求的链接",
     "Fill the page": "铺满页面", "Close (Esc)": "关闭（Esc）", "Conversation": "对话", "Request JSON": "请求 JSON", "Response JSON": "响应 JSON",
     "No output.": "没有输出。", "Stopped at the token limit.": "已达到 token 上限。",
     "Stopped at the token limit while thinking: no answer yet.": "思考阶段已达到 token 上限：还没有给出回答。",
