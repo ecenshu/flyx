@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -10,14 +11,18 @@
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
 
+#include "backends/common/snapshot_format.h"
 #include "core/exec/generation.h"
 #include "core/exec/request.h"
 #include "core/exec/scheduler.h"
 #include "core/grammar/grammar.h"
 #include "core/modelfile/readers.h"
 #include "core/os/os.h"
+#include "core/plan/joint_fit.h"
+#include "core/plan/plans.h"
 #include "core/session/session.h"
 #include "models/qwen4exp/qwen4exp.h"
 #include "nlohmann/json.hpp"
@@ -168,7 +173,8 @@ void fixture(const std::string& stem, bool parent, const std::string& backend, b
     EngineOptions opt;
     opt.backend = backend;
     if (backend == "cuda")
-      opt.backend_options = std::string(fused ? "head_cert=0" : "head_cert=0,fusion=0") + extra;
+      opt.backend_options =
+          std::string(fused ? "head_cert=0,index_prec=fp32" : "head_cert=0,index_prec=fp32,fusion=0") + extra;
     opt.prefill_chunk = 32;
     opt.max_ctx = 128;
     opt.ple_placement = tier;
@@ -548,7 +554,7 @@ void test_drafters(const std::string& dir, const std::string& backend, bool fuse
         auto opt15 = base_opts(backend, fused);
         opt15.drafter = "mtp";
         opt15.drafter_files = {mfile};
-        if (backend == "cuda") opt15.backend_options += ",draft_weights=exact";
+        if (backend == "cuda") opt15.backend_options += ",draft_weights=exact,index_prec=fp32";
         opt15.lookup = false;
         opt15.lookup_given = true;
         opt15.adaptive = false;
@@ -858,10 +864,55 @@ void test_mapped_separate(const std::string& dir, bool fused) {
     load(full, "");
     want = fresh_generate(full, greedy);
     want_sampled = fresh_generate(full, sampled);
+    // s->oracle lives in mapped host memory rather than GPU VRAM: on qwen4exp_wide (one dense KV layer,
+    // nkv=1, hd=32, bf16 -> 128 B/pos, no QSA indexer), growing max_ctx from 4K to 1M with all KV on GPU
+    // adds 128 MiB of KV to device bytes (2 MiB VMM aligned) and moves the ~4 MiB oracle buffer to host bytes.
+    flyx_seq_layout l4{}, l1m{};
+    l4.max_ctx = 4096;
+    l4.device_positions = INT32_MAX;
+    l1m.max_ctx = 1048576;
+    l1m.device_positions = INT32_MAX;
+    flyx_seq_size sz4{}, sz1m{};
+    require(full.api()->seq_size(full.bmodel(), &l4, &sz4) == 0 &&
+                full.api()->seq_size(full.bmodel(), &l1m, &sz1m) == 0,
+            "seq_size (qwen4exp_wide, 4K vs 1M)");
+    const uint64_t oracle_delta = (1048576ull - 4096ull) * sizeof(int32_t);
+    const uint64_t kv_1m_aligned = 128ull << 20;
+    check(sz1m.device >= sz4.device && (sz1m.device - sz4.device) <= kv_1m_aligned &&
+              sz1m.host >= sz4.host + oracle_delta,
+          "s->oracle in mapped host memory: 1M-4K device delta " +
+              std::to_string(sz1m.device - sz4.device) + " B <= " + std::to_string(kv_1m_aligned) +
+              " B, host delta " + std::to_string(sz1m.host - sz4.host) + " B >= " +
+              std::to_string(oracle_delta) + " B");
     full_weights = weights(full);
     const auto est = estimate(full, "");
     check(est.experts_per_layer == 32 && !est.cpu_experts,
           "the estimate counts the separately stored experts (" + std::to_string(est.experts_per_layer) + " a layer)");
+    // Non-NVFP4 Q8_0-down MoE GGUF (I=256, R=32 > 16): default moe_pairs_f16=auto stays off so prompt-pass logits
+    // match moe_pairs_f16=0 (float32 pairs) bit for bit, while explicit moe_pairs_f16=1 rounds down pairs to binary16.
+    auto pass_logits = [&](Engine& e) {
+      Session s(&e);
+      std::string err;
+      require(s.init(&err), err);
+      const auto* api = e.api();
+      flyx_gen_params gen{};
+      flyx_round_result res{};
+      require(api->prefill(e.prefill_plan(), s.seq(), prompt.data(), 32, &gen) == 0, api->last_error());
+      require(api->read(s.seq(), &res) == 0, api->last_error());
+      std::vector<float> logits(e.model().desc().vocab);
+      require(api->logits(s.seq(), 0, logits.data()) == 0, api->last_error());
+      return logits;
+    };
+    const auto full_logits = pass_logits(full);
+    Engine f32, f16;
+    load(f32, ",moe_pairs_f16=0");
+    load(f16, ",moe_pairs_f16=1");
+    const auto f32_logits = pass_logits(f32);
+    const auto f16_logits = pass_logits(f16);
+    check(same_bits(full_logits, f32_logits),
+          "qwen4exp_wide (Q8_0-down MoE): default moe_pairs_f16=auto == moe_pairs_f16=0 bit for bit");
+    check(!same_bits(full_logits, f16_logits) && f16_logits.size() == full_logits.size(),
+          "qwen4exp_wide (Q8_0-down MoE): explicit moe_pairs_f16=1 exercises binary16 down pairs");
   }
   // At up to 8 of 32 resident the cold experts' pages outweigh the prompt staging slots the split adds (two of 6 and
   // 4 MiB); at 16 and 24 they come to about as much.
@@ -902,14 +953,117 @@ void test_mapped_separate(const std::string& dir, bool fused) {
     }
     check(weights(e) == at_load, "a count and back returns the load's device bytes exactly");
   }
-  {  // off the mapped path: every expert of these layers stays on the device, full residency's tokens and bytes
+  // Hybrid cold experts on qwen4exp_wide (layer 0: Q8_0 gate + Q4_0 up; layer 1: Q8_0 gate + Q8_0 up + Q8_0 down):
+  // layer 1 takes hybrid=1 (and hybrid=2 under moe_situ=exact), matching full residency bit-for-bit.
+  for (const std::string& hopt : std::vector<std::string>{
+           ",gpu_experts=8,expert_hybrid=1,expert_hybrid_share=100",
+           ",gpu_experts=0,expert_hybrid=1,expert_hybrid_share=100,expert_hybrid_wait_us=0",
+           ",gpu_experts=8,expert_hybrid=2,expert_hybrid_share=100,moe_situ=exact"}) {
     Engine e;
-    const std::string cpu = ",gpu_experts=8,expert_direct=0";
-    load(e, cpu);
-    const auto est = estimate(e, cpu);
-    check(!est.cpu_experts && est.experts_per_layer == 0, "expert_direct=0 leaves no cold expert to the CPU");
-    check(weights(e) == full_weights, "expert_direct=0 keeps every separately stored expert on the device");
-    check(fresh_generate(e, greedy) == want, "expert_direct=0: full residency's tokens");
+    load(e, hopt);
+    check(weights(e) < full_weights, "hybrid offloads separate gate/up (" + hopt + ")");
+    if (hopt.find("moe_situ=exact") == std::string::npos) {
+      check(fresh_generate(e, greedy) == want, "hybrid greedy tokens == full residency (" + hopt + ")");
+      check(fresh_generate(e, sampled) == want_sampled, "hybrid sampled tokens == full residency (" + hopt + ")");
+    }
+    check_rounds(e, std::vector<int32_t>(prompt.begin(), prompt.begin() + 24), false, nullptr);
+  }
+  // CPU cold-expert path on qwen4exp_wide (mixed Q8_0+Q4_0 and Q8_0+Q8_0): cold experts actually offload,
+  // AVX-512 == AVX2, and spec == plain (Gate 4).
+  {
+    std::vector<int32_t> cpu8_512;
+    for (const std::string& copt : std::vector<std::string>{
+             ",gpu_experts=8,expert_direct=0,expert_simd=512",
+             ",gpu_experts=8,expert_direct=0,expert_simd=256",
+             ",gpu_experts=8,expert_direct=0,expert_cpu_driver=0",
+             ",gpu_experts=0,expert_direct=0"}) {
+      Engine e;
+      load(e, copt);
+      const auto est = estimate(e, copt);
+      check(est.experts_per_layer == 32 && est.cpu_experts > 0, "CPU path offloads separate gate/up (" + copt + ")");
+      check(weights(e) < full_weights, "CPU path reduces device weights (" + copt + ")");
+      const auto tok = fresh_generate(e, greedy);
+      if (copt == ",gpu_experts=8,expert_direct=0,expert_simd=512") cpu8_512 = tok;
+      if (copt == ",gpu_experts=8,expert_direct=0,expert_simd=256")
+        check(tok == cpu8_512, "qwen4exp_wide CPU path: AVX-512 == AVX2");
+      check_rounds(e, std::vector<int32_t>(prompt.begin(), prompt.begin() + 24), false, nullptr);
+    }
+  }
+  // NVFP4 + Q8_0 separate gate/up (qwen4exp_nvfp4): resolves to q8x automatically, so full residency == mapped ==
+  // hybrid=1 == hybrid=2 == CPU path (expert_cpu_order=gpu) bit-for-bit across splits and SIMD widths, and spec == plain.
+  {
+    const std::string nv_path = dir + "/qwen4exp_nvfp4.gguf";
+    auto load_nv = [&](Engine& e, const std::string& options) {
+      EngineOptions opt;
+      opt.backend = "cuda";
+      opt.backend_options = base + options;
+      opt.prefill_chunk = 32;
+      opt.max_ctx = 128;
+      load_or_throw(e, nv_path, opt, "qwen4exp_nvfp4" + options);
+    };
+    auto est_nv = [&](Engine& e, const std::string& options) {
+      const std::string all = base + options;
+      flyx_open_options oo{};
+      oo.options = all.c_str();
+      flyx_load_estimate est{};
+      require(e.api()->estimate_load && e.api()->estimate_load(&e.model().desc(), &oo, 8ull << 30, 16ull << 30, &est) == 0,
+              "estimate_load nvfp4 (" + options + ")");
+      return est;
+    };
+    std::vector<int32_t> nv_want, nv_want_sampled;
+    uint64_t nv_full_weights = 0;
+    {
+      Engine full;
+      load_nv(full, "");
+      nv_want = fresh_generate(full, greedy);
+      nv_want_sampled = fresh_generate(full, sampled);
+      nv_full_weights = weights(full);
+      const auto est = est_nv(full, "");
+      check(est.experts_per_layer == 64 && !est.cpu_experts, "qwen4exp_nvfp4: 64 separate experts per layer");
+    }
+    for (const auto& [opt, smaller] : std::vector<std::pair<std::string, bool>>{
+             {",gpu_experts=0,expert_path=mapped", true},
+             {",gpu_experts=16,expert_path=mapped", true},
+             {",gpu_experts=32,expert_path=mapped,expert_gather=0", false},
+             {",gpu_experts=0,expert_hybrid=1,expert_hybrid_share=100", true},
+             {",gpu_experts=32,expert_hybrid=1,expert_hybrid_share=100", false},
+             {",gpu_experts=32,expert_hybrid=1,expert_hybrid_share=100,expert_hybrid_wait_us=0", false},
+             {",gpu_experts=0,expert_hybrid=2,expert_hybrid_share=100", true},
+             {",gpu_experts=32,expert_hybrid=2,expert_hybrid_share=100", false},
+             {",gpu_experts=32,expert_hybrid=2,expert_hybrid_share=100,expert_hybrid_wait_us=0", false},
+             {",gpu_experts=0,expert_direct=0,expert_cpu_planes=0,expert_simd=512", true},
+             {",gpu_experts=0,expert_direct=0,expert_cpu_planes=1,expert_simd=512", true},
+             {",gpu_experts=0,expert_direct=0,expert_cpu_planes=1,expert_simd=256", true},
+             {",gpu_experts=16,expert_direct=0,expert_cpu_planes=0,expert_simd=512", true},
+             {",gpu_experts=16,expert_direct=0,expert_cpu_planes=1,expert_simd=512", true},
+             {",gpu_experts=32,expert_direct=0,expert_cpu_planes=1,expert_simd=512", true},
+             {",gpu_experts=32,expert_direct=0,expert_cpu_planes=1,expert_simd=256", true},
+             {",gpu_experts=16,expert_direct=0,expert_cpu_planes=1,expert_cpu_driver=0", true}}) {
+      Engine e;
+      load_nv(e, opt);
+      const auto est = est_nv(e, opt);
+      check(est.experts_per_layer == 64 && !est.cpu_experts, "qwen4exp_nvfp4 q8x gpu-identical (" + opt + ")");
+      if (smaller) check(weights(e) < nv_full_weights, "qwen4exp_nvfp4 cold experts leave device (" + opt + ")");
+      check(fresh_generate(e, greedy) == nv_want, "qwen4exp_nvfp4 q8x greedy == full residency (" + opt + ")");
+      check(fresh_generate(e, sampled) == nv_want_sampled, "qwen4exp_nvfp4 q8x sampled == full residency (" + opt + ")");
+      check_rounds(e, std::vector<int32_t>(prompt.begin(), prompt.begin() + 24), false, nullptr);
+    }
+    // Explicit ggml order on qwen4exp_nvfp4 CPU path: AVX-512 == AVX2 and spec == plain.
+    std::vector<int32_t> ggml_512;
+    for (const std::string& opt : std::vector<std::string>{
+             ",gpu_experts=16,expert_direct=0,expert_cpu_order=ggml,expert_simd=512",
+             ",gpu_experts=16,expert_direct=0,expert_cpu_order=ggml,expert_simd=256"}) {
+      Engine e;
+      load_nv(e, opt);
+      const auto est = est_nv(e, opt);
+      check(est.cpu_experts > 0, "qwen4exp_nvfp4 ggml order reports cpu_experts > 0 (" + opt + ")");
+      const auto tok = fresh_generate(e, greedy);
+      if (ggml_512.empty())
+        ggml_512 = tok;
+      else
+        check(tok == ggml_512, "qwen4exp_nvfp4 CPU ggml order: AVX-512 == AVX2");
+      check_rounds(e, std::vector<int32_t>(prompt.begin(), prompt.begin() + 24), false, nullptr);
+    }
   }
 }
 // Every prompt position's logits, a row a pass, as `backend` gives them for `file` (and `shards` beside it).
@@ -983,9 +1137,17 @@ void test_qwen4(const std::string& dir, const std::string& backend, bool fused) 
   fixture(moe, true, backend, fused, "", {}, "none");
   fixture(moe, true, backend, fused, dir + "/qwen4_exp.gguf", {}, "none");
   fixture(dir + "/qwen4_silu", true, backend, fused, "", {}, "none");
+  fixture(dir + "/qwen4_yarn", true, backend, fused, "", {}, "none");
+  fixture(dir + "/qwen4_yarn_notrunc", true, backend, fused, "", {}, "none");
 
   const auto prompt = nlohmann::json::parse(std::ifstream(moe + ".json")).at("prompt").get<std::vector<int32_t>>();
   const auto whole = trace_of(moe + ".gguf", {}, backend, fused, FLYX_PLE_GPU, prompt);
+  const auto yarn_trunc = trace_of(dir + "/qwen4_yarn.gguf", {}, backend, fused, FLYX_PLE_GPU, prompt);
+  const auto yarn_notrunc = trace_of(dir + "/qwen4_yarn_notrunc.gguf", {}, backend, fused, FLYX_PLE_GPU, prompt);
+  check(!same_bits(yarn_trunc, whole),
+        "YaRN scaling changes the logits relative to unscaled RoPE (" + backend + ")");
+  check(!same_bits(yarn_notrunc, yarn_trunc),
+        "rope.scaling.yarn_truncate=false changes the logits relative to truncated YaRN (" + backend + ")");
   check(same_bits(trace_of(dir + "/qwen4_exp.gguf", {}, backend, fused, FLYX_PLE_GPU, prompt), whole),
         "qwen4moe with merged matrices == qwen4exp with them apart, bit for bit (" + backend + ")");
   for (int tier : {FLYX_PLE_GPU, FLYX_PLE_HOST, FLYX_PLE_DISK, FLYX_PLE_HYBRID}) {
@@ -1005,13 +1167,17 @@ void test_qwen4(const std::string& dir, const std::string& backend, bool fused) 
     for (const auto& [file, why] : std::vector<std::pair<std::string, std::string>>{
              {"qwen4_bad_both", "also holds its parts apart"},
              {"qwen4_bad_rows", "rows"},
-             {"qwen4_yarn", "rotary scaling"},
+             {"qwen4_bad_rope", "rotary scaling"},
+             {"qwen4_bad_yarn_factor", "YaRN requires"},
              {"qwen4_bad_gate", "ssm.output_gate_type"}}) {
       const std::string err = load_error(dir + "/" + file + ".gguf", {}, backend);
       check(err.find(why) != std::string::npos, file + " is refused: " + err);
     }
     const std::string again = load_error(moe + "-no-ple.gguf", {table, table}, backend);
     check(again.find("is in") != std::string::npos, "an extra file's tensor another extra file holds: " + again);
+    const std::string twice_ple = load_error(moe + ".gguf", {table, table}, backend);
+    check(twice_ple.find("is in") != std::string::npos,
+          "a second extra PLE file overriding a built-in table is refused: " + twice_ple);
     {  // a split not named as one: its other files given in order
       const auto tmp =
           std::filesystem::temp_directory_path() / ("flyx-qwen4-split-" + std::to_string(os::process_id()));
@@ -1074,16 +1240,34 @@ void test_qwen4(const std::string& dir, const std::string& backend, bool fused) 
             fresh_generate(beside, make_text_req(prompt, 12, true)) == want_sampled,
         "... the tokens plain decoding gives (Gate 4)");
 
+  // Gate 4 with YaRN enabled on both target attention/QSA and MTP attention.
+  {
+    Engine yplain, ymtp;
+    auto yopt = base_opts(backend, fused);
+    load_or_throw(yplain, dir + "/qwen4_yarn.gguf", yopt, "qwen4_yarn plain");
+    const auto ywant_g = fresh_generate(yplain, make_text_req(prompt, 12, false));
+    const auto ywant_s = fresh_generate(yplain, make_text_req(prompt, 12, true));
+    yopt.drafter = "mtp";
+    load_or_throw(ymtp, dir + "/qwen4_yarn.gguf", yopt, "qwen4_yarn mtp");
+    check(ymtp.model().drafters() == 1, "qwen4_yarn MTP layer drafts");
+    check(fresh_generate(ymtp, make_text_req(prompt, 12, false)) == ywant_g,
+          "qwen4_yarn MTP greedy == plain (Gate 4)");
+    check(fresh_generate(ymtp, make_text_req(prompt, 12, true)) == ywant_s,
+          "qwen4_yarn MTP sampled == plain (Gate 4)");
+  }
+
   // GGML blocks: the merged matrices' rows as views of Q8_0 blocks, the bits of the separate ones'.
   check(same_bits(trace_of(dir + "/qwen4_q8.gguf", {}, backend, fused, FLYX_PLE_GPU, prompt),
                   trace_of(dir + "/qwen4_q8_exp.gguf", {}, backend, fused, FLYX_PLE_GPU, prompt)),
         "Q8_0 merged matrices == Q8_0 parts, bit for bit (" + backend + ")");
 
   // The offload paths over the merged matrices' views.  gpu_layers=1 streams the attention and GDN layers past the
-  // first through VRAM, the GDN layers' qkv|gate and beta|alpha views among them (hyper-connection blocks never stream:
-  // their down|inject views stay resident), so the device keeps fewer weight bytes.  gpu_experts=2 asks experts off the
-  // device, but planes this small take no mapped pages, so gate and up stored apart stay whole off that path: the
-  // device keeps the whole model's bytes.  Every placement gives the whole model's bits.
+  // first through VRAM, including the GDN layers' qkv|gate and beta|alpha views and HC down|inject views, keeping
+  // the whole model's bits.  gpu_experts=2 asks experts off the device;
+  // when the fixture's small expert planes (<= 64 KiB) are below the driver's VMM mapping granularity they fall back
+  // to the CPU cold-expert path (est.gather_row_bytes == 0, est.cpu_experts != 0, logits match within CPU-order
+  // tolerance), whereas on a driver with granularity <= plane size they map directly (est.gather_row_bytes > 0,
+  // est.cpu_experts == 0, exact bits).
   if (backend == "cuda")
     for (const std::string& file : {moe + ".gguf", dir + "/qwen4_q8.gguf"}) {
       uint64_t whole = 0;
@@ -1092,15 +1276,26 @@ void test_qwen4(const std::string& dir, const std::string& backend, bool fused) 
       check(whole >= whole_est.weights_bytes && whole - whole_est.weights_bytes < (1ull << 20),
             file + ": resident weight bytes " + std::to_string(whole) + " match estimate " +
                 std::to_string(whole_est.weights_bytes));
-      for (const auto& [place, streams] : std::vector<std::pair<std::string, bool>>{
-               {"gpu_layers=1", true}, {"gpu_experts=2", false}, {"gpu_layers=1,gpu_experts=2", true}}) {
+      for (const auto& [place, expert_offload] : std::vector<std::pair<std::string, bool>>{
+               {"gpu_layers=1", false}, {"gpu_experts=2", true}, {"gpu_layers=1,gpu_experts=2", true}}) {
         uint64_t weights = 0;
         flyx_load_estimate est{};
-        check(same_bits(trace_of(file, {}, backend, fused, FLYX_PLE_GPU, prompt, place, &weights, &est), at),
-              file + " with " + place + ": the whole model's bits");
+        const auto got = trace_of(file, {}, backend, fused, FLYX_PLE_GPU, prompt, place, &weights, &est);
+        const bool mapped_planes = expert_offload && est.gather_row_bytes > 0;
+        if (!expert_offload || mapped_planes) {
+          check(same_bits(got, at) && est.cpu_experts == 0, file + " with " + place + ": the whole model's bits");
+        } else {
+          double max_diff = 0.0;
+          require(got.size() == at.size(), file + " with " + place + ": trace size");
+          for (size_t i = 0; i < got.size(); ++i) {
+            require(std::isfinite(got[i]), file + " with " + place + ": finite logits");
+            max_diff = std::max(max_diff, std::abs(double(got[i]) - double(at[i])));
+          }
+          check(max_diff < 0.05 && est.cpu_experts != 0,
+                file + " with " + place + ": CPU cold-expert offload max diff " + std::to_string(max_diff));
+        }
         const uint64_t offloaded = est.offload_pinned_bytes + est.offload_pageable_bytes;
-        check(weights >= est.weights_bytes && weights - est.weights_bytes < (1ull << 20) &&
-                  (streams ? offloaded > 0 : offloaded == 0 && weights == whole),
+        check(weights >= est.weights_bytes && weights - est.weights_bytes < (1ull << 20) && offloaded > 0,
               file + " with " + place + ": the device keeps " + std::to_string(weights) +
                   " weight bytes against the whole model's " + std::to_string(whole) + " (estimated " +
                   std::to_string(est.weights_bytes) + ", host offload " + std::to_string(offloaded) + ")");
@@ -1156,7 +1351,10 @@ void test_qwen4_family(const std::string& dir, const std::string& backend, bool 
       {"qwen4_35b", "qwen4_moe", true, true, false, true, 256, 1, "gate_up_exps"},
       {"qwen4_plain", "qwen4_dense", false, false, true, true, 0, 1, nullptr},
       {"qwen4_attn", "qwen4", false, false, false, false, 0, 0, nullptr},
+      {"qwen4_plain_moe", "qwen4moe", false, false, false, false, 16, 0, nullptr},
       {"qwen4_unnormed", "qwen4moe", true, false, false, false, 16, 1, nullptr},
+      {"qwen4_recurrent", "qwen4", true, true, false, false, 0, 1, nullptr},
+      {"qwen4_idx16", "qwen4", true, false, false, false, 0, 1, nullptr},
   };
   for (const Size& z : sizes) {
     const std::string stem = dir + "/" + z.stem, tag = std::string(z.stem) + " (" + backend + ")";
@@ -1169,6 +1367,15 @@ void test_qwen4_family(const std::string& dir, const std::string& backend, bool 
                 bool(f.tensor("blk.0.ffn_gate.weight")) == (z.experts == 0) &&
                 bool(f.tensor("output_hc_down.weight")) == z.hc,
             tag + ": the fixture's architecture name and layout");
+      if (std::string_view(z.stem) == "qwen4_35b") {
+        const flyx_tensor_view* sr0 = f.tensor("blk.0.ffn_gate_inp_shexp.weight");
+        const flyx_tensor_view* sr_mtp = f.tensor("blk.4.ffn_gate_inp_shexp.weight");
+        check(sr0 && sr0->ndim == 2 && sr0->shape[0] == 1 && sr_mtp && sr_mtp->ndim == 2 && sr_mtp->shape[0] == 1,
+              tag + ": fixture writes 2D [1, H] ffn_gate_inp_shexp.weight on decoder and MTP blocks");
+      } else if (std::string_view(z.stem) == "qwen4_plain_moe") {
+        const flyx_tensor_view* sr0 = f.tensor("blk.0.ffn_gate_inp_shexp.weight");
+        check(sr0 && sr0->ndim == 1, tag + ": fixture writes 1D [H] ffn_gate_inp_shexp.weight");
+      }
     }
     fixture(stem, z.ple, backend, fused, "", {}, "none", z.index_states, z.hc || backend == "cuda");
 
@@ -1201,6 +1408,19 @@ void test_qwen4_family(const std::string& dir, const std::string& backend, bool 
       check(same_bits(trace_of(stem + "_" + z.variant + ".gguf", {}, backend, fused, FLYX_PLE_GPU, prompt),
                       trace_of(stem + ".gguf", {}, backend, fused, FLYX_PLE_GPU, prompt)),
             tag + ": gate and up as one matrix (" + z.variant + ") == apart, bit for bit");
+    if (backend == "cuda" && std::string_view(z.stem) == "qwen4_27b") {
+      const auto req = make_text_req(prompt, 12, false);
+      auto resident_opts = opt;
+      resident_opts.backend_options += ",qsa_host=0";
+      Engine resident;
+      load_or_throw(resident, stem + ".gguf", resident_opts, tag + " resident");
+      Engine streamed;
+      auto stream_opts = resident_opts;
+      stream_opts.gpu_layers = 0;
+      load_or_throw(streamed, stem + ".gguf", stream_opts, tag + " gpu_layers=0");
+      check(fresh_generate(streamed, req) == fresh_generate(resident, req),
+            tag + ": streaming HC and QSA projections preserves greedy tokens");
+    }
     if (z.mtp) {  // Gate 4: the file's MTP layer drafts what plain decoding gives
       const auto want_greedy = fresh_generate(plain, make_text_req(prompt, 12, false));
       const auto want_sampled = fresh_generate(plain, make_text_req(prompt, 12, true));
@@ -1212,21 +1432,34 @@ void test_qwen4_family(const std::string& dir, const std::string& backend, bool 
       check(fresh_generate(mtp, make_text_req(prompt, 12, true)) == want_sampled, tag + ": MTP sampled == plain");
     }
   }
-  if (backend == "cpu_ref")
+  if (backend == "cpu_ref") {
     for (const auto& [file, why] : std::vector<std::pair<std::string, std::string>>{
              {"qwen4_bad_ple", "without hyper-connections"},
              {"qwen4_bad_norms", "which norms the FFN's input"},
-             {"qwen4_bad_experts", "routed experts in a file without expert_count"}}) {
+             {"qwen4_bad_experts", "routed experts in a file without expert_count"},
+             {"qwen4_bad_dense_no_ffn", "feed_forward_length"},
+             {"qwen4_bad_shexp_gate", "shape 2x64, the config says 64"}}) {
       const std::string err = load_error(dir + "/" + file + ".gguf", {}, backend);
       check(err.find(why) != std::string::npos, file + " is refused: " + err);
+      if (file == "qwen4_bad_experts" || file == "qwen4_bad_dense_no_ffn")
+        check(err.find("'qwen4' is read as qwen4exp") != std::string::npos,
+              file + " explains the architecture alias: " + err);
     }
+    fixture(dir + "/qwen4_bad_hc_rank", false, backend, fused, "", {}, "none", 1, true);
+  } else {
+    const std::string err = load_error(dir + "/qwen4_bad_hc_rank.gguf", {}, backend);
+    check(err.find("multiples of 8") != std::string::npos,
+          "CUDA refuses hyper-connection rank not a multiple of 8 cleanly: " + err);
+  }
 }
 
 // A prompt across the boundary of a QSA layer's rows that attend to every position before them (qwen4_wide: 16 groups
-// kept, positions 0 to 66 dense) in passes laid out two ways, every one longer than a round's rows: fresh (64 + 56
-// rows: 3 dense rows in the second pass) and resumed at 32 (32 + 64 + 24: 35 dense rows in the second).  A row's
-// result does not depend on its pass (numerics.md: K): the same state byte for byte, the same last logits, and those
-// against Transformers.
+// kept, positions 0 to 66 dense, interval=2 so layer 1's QSA outputs feed layer 2's GDN+PLE, layer 3's QSA, and the
+// loaded MTP draft head) in passes laid out two ways, every one longer than a round's rows: fresh (64 + 56 rows: 3
+// dense rows in the second pass) and resumed at 32 (32 + 64 + 24: 35 dense rows in the second).  A row's result does
+// not depend on its pass (numerics.md: K): the same state byte for byte, the same last logits, those against
+// Transformers, and MTP drafting matches plain decoding (Gate 4).
+// On CUDA, the QSA K/V in host memory must also reproduce full residency's state and logits.
 void test_qwen4_passes(const std::string& dir, const std::string& backend, bool fused) {
   const auto golden = nlohmann::json::parse(std::ifstream(dir + "/qwen4_wide.json"));
   const auto prompt = golden.at("prompt").get<std::vector<int32_t>>();
@@ -1234,11 +1467,15 @@ void test_qwen4_passes(const std::string& dir, const std::string& backend, bool 
   EngineOptions opt = base_opts(backend, fused);
   opt.max_ctx = 256;
   opt.prefill_chunk = 64;
-  Engine engine;
-  load_or_throw(engine, dir + "/qwen4_wide.gguf", opt, "qwen4_wide");
+  if (backend == "cuda") opt.backend_options += ",qsa_host=0";
+  Engine plain, engine, hosted;
+  load_or_throw(plain, dir + "/qwen4_wide.gguf", opt, "qwen4_wide plain");
+  opt.drafter = "mtp";
+  load_or_throw(engine, dir + "/qwen4_wide.gguf", opt, "qwen4_wide mtp");
+  check(engine.model().drafters() == 1, "qwen4_wide loads its MTP draft head");
   const auto* api = engine.api();
   const int vocab = engine.model().desc().vocab;
-  auto state = [&](const std::vector<int>& passes, std::vector<float>* last) {
+  auto state_of = [&](Engine& engine, const std::vector<int>& passes, std::vector<float>* last) {
     Session s(&engine);
     std::string err;
     require(s.init(&err), err);
@@ -1262,16 +1499,909 @@ void test_qwen4_passes(const std::string& dir, const std::string& backend, bool 
     require(api->snapshot_save(s.seq(), 0, 0, &pieces, bytes) == at, api->last_error());
     return out;
   };
+  auto state = [&](const std::vector<int>& passes, std::vector<float>* last) { return state_of(engine, passes, last); };
   std::vector<float> fresh_last, resumed_last;
   const auto fresh = state({64, 56}, &fresh_last), resumed = state({32, 64, 24}, &resumed_last);
   check(fresh == resumed, "a prompt's state across the dense/QSA boundary does not depend on its passes (" + backend +
                               ")");
   check(same_bits(fresh_last, resumed_last), "... nor its last logits");
+  if (backend == "cuda") {
+    // An FP8 cache of a shape the causal kernels do not take (attention=head takes none): every row through the
+    // indexed path, in any pass, the same state across the two layouts.  The MTP draft block uses dense attention
+    // without a QSA indexer (index_state < 0), so attention=head with FP8 K/V applies to QSA layers only.
+    EngineOptions head = opt;
+    head.drafter = "none";
+    head.kv = FLYX_KV_FP8;
+    head.backend_options += ",attention=head";
+    Engine any_shape;
+    load_or_throw(any_shape, dir + "/qwen4_wide.gguf", head, "qwen4_wide, FP8 K/V, attention=head");
+    std::vector<float> a_last, b_last;
+    const auto a = state_of(any_shape, {64, 56}, &a_last), b = state_of(any_shape, {32, 64, 24}, &b_last);
+    check(a == b && same_bits(a_last, b_last),
+          "FP8 K/V the causal kernels do not take: a prompt's state does not depend on its passes");
+    EngineOptions host_opts = opt;
+    host_opts.backend_options = base_opts(backend, fused).backend_options + ",qsa_host=1,qsa_window=4,qsa_host_store=exact";
+    load_or_throw(hosted, dir + "/qwen4_wide.gguf", host_opts, "qwen4_wide, K/V in host memory");
+    for (const auto& passes : std::vector<std::vector<int>>{{64, 56}, {32, 64, 24}}) {
+      std::vector<float> last;
+      const auto host = state_of(hosted, passes, &last);
+      check(host == fresh && same_bits(last, fresh_last),
+            "the K/V in host memory: full residency's state byte for byte, its last logits (" +
+                std::to_string(passes.size()) + " passes)");
+    }
+  }
   double maximum = 0;
   for (int j = 0; j < vocab; ++j)
     maximum = std::max(maximum, std::abs(double(fresh_last[size_t(j)]) - wanted[size_t(j)]));
   std::printf("qwen4_wide last logits max absolute error %.8g\n", maximum);
   check(maximum < (backend == "cpu_ref" ? 0.0002 : 0.04), "qwen4_wide against Transformers");
+  check(fresh_generate(engine, make_text_req(prompt, 12, false)) ==
+            fresh_generate(plain, make_text_req(prompt, 12, false)),
+        "qwen4_wide MTP greedy == plain (Gate 4)");
+  check(fresh_generate(engine, make_text_req(prompt, 12, true)) ==
+            fresh_generate(plain, make_text_req(prompt, 12, true)),
+        "qwen4_wide MTP sampled == plain (Gate 4)");
+}
+
+// Two concurrent sessions launched together through api->launch_batch (exercising runner.cpp's MoE/QSA/PLE/HC
+// serialization path) produce the exact tokens single-session execution produces (Gate 4).
+void test_qwen4_batch(const std::string& dir, const std::string& backend, bool fused) {
+  for (const char* name : {"qwen4_plain_moe", "qwen4_plain", "qwen4_moe"}) {
+    const std::string stem = dir + "/" + name;
+    const auto prompt_a = nlohmann::json::parse(std::ifstream(stem + ".json")).at("prompt").get<std::vector<int32_t>>();
+    std::vector<int32_t> prompt_b(prompt_a.rbegin(), prompt_a.rend());
+    if (prompt_b.size() > 16) prompt_b.resize(16);
+    EngineOptions opt = base_opts(backend, fused);
+    Engine engine;
+    load_or_throw(engine, stem + ".gguf", opt, std::string(name) + " batch");
+    for (bool sampled : {false, true}) {
+      GenerateRequest ra = make_text_req(prompt_a, 14, sampled);
+      GenerateRequest rb = make_text_req(prompt_b, 10, sampled);
+      if (sampled) rb.sampling.seed = 9001;
+      const auto want_a = fresh_generate(engine, ra);
+      const auto want_b = fresh_generate(engine, rb);
+
+      Session sa(&engine), sb(&engine);
+      std::string err;
+      require(sa.init(&err) && sb.init(&err), err);
+      std::vector<int32_t> out_a, out_b;
+      Generation ga(&sa, ra, [&](std::string_view, const int32_t* ids, int cnt) {
+        out_a.insert(out_a.end(), ids, ids + cnt);
+        return true;
+      });
+      Generation gb(&sb, rb, [&](std::string_view, const int32_t* ids, int cnt) {
+        out_b.insert(out_b.end(), ids, ids + cnt);
+        return true;
+      });
+      ga.set_batched(true);
+      gb.set_batched(true);
+      int paired = 0;
+      while (!ga.done() || !gb.done()) {
+        if (!ga.done()) ga.advance(false);
+        if (!gb.done()) gb.advance(false);
+        std::vector<Generation*> ready;
+        std::vector<Generation::NextRound> nr;
+        for (Generation* g : {&ga, &gb}) {
+          Generation::NextRound r;
+          if (!g->done() && g->next_round(&r)) {
+            ready.push_back(g);
+            nr.push_back(r);
+          }
+        }
+        if (!ready.empty()) {
+          std::vector<flyx_plan*> plans(ready.size());
+          std::vector<flyx_seq*> seqs(ready.size());
+          std::vector<const flyx_gen_params*> gens(ready.size());
+          for (size_t i = 0; i < ready.size(); ++i) {
+            plans[i] = nr[i].plan;
+            seqs[i] = ready[i]->session()->seq();
+            gens[i] = &nr[i].g;
+          }
+          require(engine.api()->launch_batch(plans.data(), seqs.data(), gens.data(), int32_t(ready.size())) == 0,
+                  engine.api()->last_error());
+          for (size_t i = 0; i < ready.size(); ++i) ready[i]->launched(nr[i]);
+          if (ready.size() == 2) ++paired;
+        } else {
+          if (!ga.done()) ga.advance(true);
+          if (!gb.done()) gb.advance(true);
+        }
+      }
+      check(!ga.failed() && !gb.failed() && paired > 0 && out_a == want_a && out_b == want_b,
+            std::string(name) + " dual launch_batch (" + (sampled ? "sampled" : "greedy") + ", " + backend + ", " +
+                std::to_string(paired) + " paired rounds) == single-session (Gate 4)");
+    }
+  }
+}
+
+// Compare the pre-open layout charges with the allocator on the opened model.
+void test_joint_cache_bills(const flyx_backend_api* api, const flyx_model_desc& desc, int wide, bool mixed = false) {
+  const auto opt = [wide](const char* host, const char* store) {
+    return "wide=" + std::to_string(wide) + ",pageable_kv=off,qsa_stage=0,qsa_host=" + host + ",qsa_host_store=" + store;
+  };
+  const auto open = [&](const std::string& options, flyx_load_estimate* est) {
+    flyx_open_options oo{};
+    oo.max_ctx = 128;
+    oo.options = options.c_str();
+    if (est) require(api->estimate_load(&desc, &oo, 0, 0, est) == 0, api->last_error());
+    flyx_bmodel* model = nullptr;
+    require(api->open(&desc, &oo, &model) == 0, api->last_error());
+    return std::unique_ptr<flyx_bmodel, decltype(api->close)>(model, api->close);
+  };
+  const auto size = [&](flyx_bmodel* model, const flyx_seq_layout& layout) {
+    flyx_seq_size s{};
+    require(api->seq_size(model, &layout, &s) == 0, api->last_error());
+    return s;
+  };
+  const auto resident = open(opt("0", "exact"), nullptr);
+  for (const char* host : {"0", "1", "auto"}) {
+    for (const char* store : {"exact", "q4_0"}) {
+      if (mixed && (std::string_view(host) != "0" || std::string_view(store) != "exact")) continue;
+      const auto options = opt(host, store);
+      flyx_load_estimate est{};
+      const auto model = open(options, &est);
+      for (int method : {FLYX_KV_READ_ALL, FLYX_KV_STRATA}) {
+        const int bits = method == FLYX_KV_STRATA ? 2 : 0;
+        const auto shape = plan::joint_cache_shape(desc, est, method, bits, false, options);
+        if (!mixed) require(shape.qsa_sink() == 12, "the host bill fixture has a 12-position QSA sink");
+        for (int ctx : {11, 12, 13, 128}) {
+          for (int device : {0, ctx}) {
+            if (mixed && (ctx != 128 || device != 0)) continue;
+            const flyx_seq_layout probe{ctx, device, method, bits, INT32_MAX};
+            const int copies = size(model.get(), probe).copies;
+            if (mixed && method == FLYX_KV_STRATA)
+              require(copies == 2, "only the two dense caches in the mixed fixture have Strata copies");
+            for (int cap : {0, 1}) {
+              plan::JointRequest req;
+              req.ctx = ctx;
+              req.room = UINT64_MAX;
+              req.max_positions = device;
+              req.max_device_copies = cap;
+              const auto candidate = plan::joint_candidate(shape, req, 0, {});
+              auto layout = probe;
+              layout.copy_host = std::max(0, copies - cap);
+              const auto actual = size(model.get(), layout);
+              const auto base = size(resident.get(), {ctx, device, FLYX_KV_READ_ALL});
+              const auto bill = plan::joint_host_bill(shape, est, ctx, candidate);
+              const std::string name = options + ", context " + std::to_string(ctx) + ", device " +
+                  std::to_string(device) + ", method " + std::to_string(method) + ", copy cap " + std::to_string(cap);
+              check(candidate.fits && candidate.copies_gpu + candidate.copies_host == copies &&
+                        candidate.copies_host == layout.copy_host,
+                    name + ": pre-open copy count agrees with CUDA");
+              // Remove mapped K/V and the fixed checkpoints and buffers. With every copy hosted, there is no
+              // optional host backing for a resident copy that overlaps the prefill slab or the staging pool.
+              if (!mixed || cap == 0) {
+                const auto extra = int64_t(actual.host - actual.host_mapped) - int64_t(base.host - base.host_mapped);
+                check(extra == int64_t(bill.qsa + bill.copies),
+                      name + ": host storage pre-open " + std::to_string(bill.qsa + bill.copies) +
+                          " bytes, CUDA " + std::to_string(extra));
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+void test_qsa_layout_and_lag(const std::string& dir, bool fused) {
+  const std::string moe = dir + "/qwen4_moe.gguf";
+  auto opt = base_opts("cuda", fused);
+  opt.max_ctx = 8192;
+  opt.kv = FLYX_KV_16;
+  opt.kv_gpu = 6144;
+  opt.speculative = false;
+  opt.backend_options += ",qsa_window=4";
+  Engine plain;
+  load_or_throw(plain, moe, opt, "QSA: binary16 with automatic hosting and a device split");
+  for (int wide : {0, 1}) test_joint_cache_bills(plain.api(), plain.model().desc(), wide);
+  const auto small = plain.plan_for_capacity(5120);
+  check(plain.full_session().size.qsa_prompt_bytes > 0 && small.size.qsa_prompt_bytes > 0,
+        "shortening below the device split keeps the full plan's rounded QSA reads");
+  std::vector<int32_t> prompt(80);
+  for (size_t i = 0; i < prompt.size(); ++i) prompt[i] = (i * 37 + 11) % 250;
+  auto drafted_opt = opt;
+  drafted_opt.drafter = "mtp";
+  drafted_opt.speculative = true;
+  Engine drafted;
+  load_or_throw(drafted, moe, drafted_opt, "QSA: the same device split beside MTP");
+  for (const bool sampled : {false, true}) {
+    const auto req = make_text_req(prompt, 16, sampled);
+    Session s(&plain);
+    std::string err;
+    require(s.init(small, &err), err);
+    const auto want = fresh_generate(plain, req);
+    check(run_generate(plain, s, req) == want && fresh_generate(drafted, req) == want,
+          std::string("short-capacity and drafted QSA preserve the full session's ") + (sampled ? "sampled" : "greedy") +
+              " tokens");
+  }
+  {
+    auto rounded = opt, exact = opt;
+    rounded.backend_options += ",qsa_host=1,qsa_host_store=sym4,index_prec=fp32";
+    exact.backend_options += ",qsa_host=1,qsa_host_store=exact,index_prec=fp32";
+    rounded.kv_method = exact.kv_method = "exact";
+    const std::string fixture = dir + "/qwen4_qsa_snapshot.gguf";
+    Engine emulated, unrounded;
+    load_or_throw(emulated, fixture, rounded, "QSA snapshot: emulated rounding");
+    load_or_throw(unrounded, fixture, exact, "QSA snapshot: exact host store");
+    Session from(&emulated), to(&unrounded);
+    std::string err;
+    require(from.init(&err) && to.init(&err), err);
+    run_generate(emulated, from, make_text_req(prompt, 1, false));
+    const auto* api = emulated.api();
+    const int at = api->checkpoint(from.seq(), 0);
+    uint64_t bytes = 0;
+    require(at > 0 && api->snapshot_bytes(from.seq(), 0, 0, &bytes) == 0, api->last_error());
+    std::vector<uint8_t> blob(size_t(bytes), 0);
+    void* data = blob.data();
+    const flyx_host_pieces pieces{&data, 1, 0, std::max<uint64_t>(4096, bytes)};
+    require(api->snapshot_save(from.seq(), 0, 0, &pieces, bytes) == at, api->last_error());
+    check(api->snapshot_load(to.seq(), &pieces, bytes, 0) < 0,
+          "an exact hosted QSA sequence refuses a snapshot from an emulated rounded store");
+
+    Session same(&emulated);
+    require(same.init(&err) && api->snapshot_load(same.seq(), &pieces, bytes, 0) == at,
+            "the sym4 snapshot loads with the same exact window");
+    auto desc = emulated.model().desc();
+    std::vector<flyx_block> blocks(desc.blocks, desc.blocks + desc.n_blocks);
+    for (auto& b : blocks) {
+      if (b.kind == FLYX_BLOCK_ATTN && b.attn.has_indexer) {
+        require(b.attn.group_size == 4 && b.attn.token_budget == 8, "an 8-position QSA exact window");
+        b.attn.token_budget = 24;  // both windows produced the same legacy hash tag
+      }
+    }
+    desc.blocks = blocks.data();
+    flyx_open_options oo{};
+    oo.max_ctx = from.capacity();
+    oo.options = "qsa_host=1,qsa_host_store=sym4,index_prec=fp32";
+    flyx_bmodel* wide_window = nullptr;
+    require(api->open(&desc, &oo, &wide_window) == 0, api->last_error());
+    const std::unique_ptr<flyx_bmodel, decltype(api->close)> owner(wide_window, api->close);
+    flyx_seq* seq = nullptr;
+    require(api->seq_new_in(wide_window, &from.plan().layout, &seq) == 0, api->last_error());
+    const std::unique_ptr<flyx_seq, decltype(api->seq_free)> destination(seq, api->seq_free);
+    check(api->snapshot_load(seq, &pieces, bytes, 0) < 0,
+          "sym4 snapshots with exact windows of 8 and 24 are incompatible");
+
+    // f9098dec used the same binary16 payload for sym4 and exact. Its layout hash for this fixture omitted
+    // both store tags. The final mix records the position to which exact attention applied.
+    uint64_t legacy = 0x4a3fdddb731445d6ull;
+    flyx::backends::fnv1a64_mix(&legacy, (0x5357ull << 48) | uint64_t(at));
+    std::memcpy(blob.data() + offsetof(flyx::backends::SnapshotHeader, layout), &legacy, sizeof legacy);
+    check(api->snapshot_load(to.seq(), &pieces, bytes, 0) < 0,
+          "an exact hosted QSA sequence refuses an untagged legacy sym4 snapshot");
+
+    const flyx_seq_layout at_sink{12, INT32_MAX, FLYX_KV_READ_ALL};
+    auto host_at_sink = [&](const char* options) {
+      flyx_open_options sizing{};
+      sizing.max_ctx = at_sink.max_ctx;
+      sizing.options = options;
+      flyx_bmodel* model = nullptr;
+      require(api->open(&emulated.model().desc(), &sizing, &model) == 0, api->last_error());
+      const std::unique_ptr<flyx_bmodel, decltype(api->close)> cleanup(model, api->close);
+      flyx_seq_size size{};
+      require(api->seq_size(model, &at_sink, &size) == 0, api->last_error());
+      return size.host;
+    };
+    check(host_at_sink("qsa_host=1,qsa_host_store=exact") == host_at_sink("qsa_host=0"),
+          "forced QSA at the logical sink needs no host arena");
+  }
+
+  // Give the existing model an index group larger than GDN's alignment. Group size changes no weight shapes.
+  const auto* api = plain.api();
+  Engine chunked;
+  load_or_throw(chunked, dir + "/qwen4_qsa_snapshot.gguf", base_opts("cuda", fused), "QSA: chunked GDN fixture");
+  auto desc = chunked.model().desc();
+  std::vector<flyx_block> blocks(desc.blocks, desc.blocks + desc.n_blocks);
+  constexpr int group = 128, base_rows = 256, wide_rows = 1024, capacity = 2048;
+  for (auto& b : blocks) {
+    if (b.kind != FLYX_BLOCK_ATTN || !b.attn.has_indexer) continue;
+    b.attn.group_size = group;
+    b.attn.token_budget = 2 * group;
+  }
+  desc.blocks = blocks.data();
+  flyx_open_options oo{};
+  oo.max_ctx = capacity;
+  oo.options = "qsa_host=0,head_cert=0,graphs=0";
+  flyx_bmodel* bm = nullptr;
+  require(api->open(&desc, &oo, &bm) == 0, api->last_error());
+  const std::unique_ptr<flyx_bmodel, decltype(api->close)> model(bm, api->close);
+  auto lower = [&](int rows, bool temporary) {
+    flyx_plan* p = nullptr;
+    require(plan::lower_prefill(api, bm, chunked.model(), rows, &p, temporary) == 0, api->last_error());
+    return std::unique_ptr<flyx_plan, decltype(api->plan_free)>(p, api->plan_free);
+  };
+  const auto base = lower(base_rows, false), wide = lower(wide_rows, true);
+  const flyx_seq_layout layout{capacity, capacity, FLYX_KV_READ_ALL};
+  auto make_seq = [&] {
+    flyx_seq* s = nullptr;
+    require(api->seq_new_in(bm, &layout, &s) == 0, api->last_error());
+    return std::unique_ptr<flyx_seq, decltype(api->seq_free)>(s, api->seq_free);
+  };
+  const auto a = make_seq(), b = make_seq();
+  const int align = api->prefill_align(bm);
+  const int pos = 2 * align;
+  flyx_seq_limits lim{};
+  require(api->seq_limits(a.get(), &lim) == 0, api->last_error());
+  check(lim.max_rows >= wide_rows && lim.max_snap_lag >= base_rows && lim.max_snap_lag < wide_rows - pos,
+        "resident QSA caps snapshot lag at the raw index ring while allowing wide passes");
+  if (align > 1) {
+    require(pos < group, "a GDN-aligned position inside the first QSA group");
+    prompt.resize(wide_rows);
+    for (size_t i = 0; i < prompt.size(); ++i) prompt[i] = (i * 37 + 11) % 250;
+    auto pass = [&](flyx_plan* p, flyx_seq* s, int at, int n) {
+      flyx_gen_params g{};
+      require(api->prefill(p, s, prompt.data() + at, n, &g) == 0, api->last_error());
+      flyx_round_result r{};
+      require(api->read(s, &r) == 0, api->last_error());
+      return r.tokens[0];
+    };
+    require(api->prefill_snapshot(a.get(), pos) == 0, api->last_error());
+    const int rc = api->prefill(wide.get(), a.get(), prompt.data(), wide_rows, nullptr);
+    check(rc != 0 && std::string(api->last_error()).find("seq_limits") != std::string::npos,
+          "a wide pass refuses a snapshot whose partial index group would be overwritten");
+    if (rc != 0 && lim.max_snap_lag < wide_rows - pos) {
+      const int anchor = pass(base.get(), b.get(), 0, pos);
+      require(api->prefill_snapshot(a.get(), pos) == 0, api->last_error());
+      pass(wide.get(), a.get(), 0, pos + lim.max_snap_lag);
+      require(api->checkpoint(a.get(), 0) == pos && api->restore(a.get(), 0, anchor) == pos, api->last_error());
+      pass(base.get(), a.get(), pos, base_rows);
+      pass(base.get(), b.get(), pos, base_rows);
+      const int continued = pos + base_rows;
+      check(pass(base.get(), a.get(), continued, base_rows) == pass(base.get(), b.get(), continued, base_rows),
+            "restoring an in-range partial index group reproduces the continuation of a pass ending at the snapshot");
+      const int vocab = desc.vocab;
+      std::vector<float> got(vocab), want(vocab);
+      require(api->logits(a.get(), 0, got.data()) == 0 && api->logits(b.get(), 0, want.data()) == 0,
+              api->last_error());
+      check(same_bits(got, want), "the restored QSA index yields the same continuation logits bit for bit");
+    }
+  }
+
+  // Add two ordinary global attention caches beside QSA. Only seq_size is needed, so reuse the existing projections.
+  Engine parent;
+  load_or_throw(parent, dir + "/qwen4exp_parent.gguf", base_opts("cuda", fused), "QSA: mixed cache fixture");
+  auto mixed = parent.model().desc();
+  std::vector<flyx_state> states(mixed.states, mixed.states + mixed.n_states);
+  std::vector<flyx_block> mixed_blocks(mixed.blocks, mixed.blocks + mixed.n_blocks);
+  const auto qsa = std::find_if(mixed_blocks.begin(), mixed_blocks.end(), [](const flyx_block& b) {
+    return b.kind == FLYX_BLOCK_ATTN && b.attn.has_indexer;
+  });
+  require(qsa != mixed_blocks.end(), "the mixed layout has a QSA layer");
+  flyx_block ordinary = *qsa;
+  flyx_state state = states[size_t(ordinary.attn.kv)];
+  ordinary.attn.has_indexer = 0;
+  ordinary.attn.group_size = ordinary.attn.token_budget = 0;
+  ordinary.attn.index_state = -1;
+  for (int i = 0; i < 2; ++i) {
+    ordinary.attn.kv = int(states.size());
+    states.push_back(state);
+    mixed_blocks.push_back(ordinary);
+  }
+  mixed.states = states.data();
+  mixed.n_states = int(states.size());
+  mixed.blocks = mixed_blocks.data();
+  mixed.n_blocks = int(mixed_blocks.size());
+  for (int wide : {0, 1}) test_joint_cache_bills(api, mixed, wide, true);
+  auto size = [&](const std::string& options) {
+    flyx_open_options open{};
+    open.max_ctx = 32768;
+    open.options = options.c_str();
+    flyx_bmodel* m = nullptr;
+    require(api->open(&mixed, &open, &m) == 0, api->last_error());
+    const std::unique_ptr<flyx_bmodel, decltype(api->close)> owned(m, api->close);
+    const flyx_seq_layout l{open.max_ctx, 0, FLYX_KV_STRATA, 2};
+    flyx_seq_size bill{};
+    require(api->seq_size(m, &l, &bill) == 0, api->last_error());
+    return bill;
+  };
+  const auto pinned = size("pageable_kv=off,qsa_host=0");
+  const auto pageable = size("pageable_kv=on,qsa_host=0");
+  require(pinned.host_mapped > pageable.host_mapped, "the mixed layout can spill its ordinary K/V");
+  // Find the smallest whole-MiB room in which both ordinary caches stay pinned.
+  const std::string automatic = "pageable_kv=auto,pinned_host_mb=";
+  int lo = 0, hi = int((pinned.host >> 20) + 64);
+  while (hi - lo > 1) {
+    const int mid = (lo + hi) / 2;
+    if (size(automatic + std::to_string(mid) + ",qsa_host=0").host_mapped == pinned.host_mapped) hi = mid;
+    else lo = mid;
+  }
+  const auto packed = size(automatic + std::to_string(hi) + ",qsa_host=1");
+  check(packed.host_mapped < pinned.host_mapped,
+        "the packed QSA arena makes pageable_kv=auto spill ordinary K/V at the same pinned budget");
+}
+
+// A QSA layer's K/V in host memory through the device cache: the tokens, checkpoints and restores of full residency,
+// bit for bit, with greedy and sampled decoding, MTP, and given-draft chain and tree rounds.
+void test_qsa_host(const std::string& dir, bool fused) {
+  const std::string moe = dir + "/qwen4_moe.gguf";
+  std::vector<int32_t> prompt;
+  for (int i = 0; i < 45; ++i) prompt.push_back((i * 37 + 11) % 250);
+  auto opts = [&](const std::string& extra, const char* drafter = "none") {
+    EngineOptions o = base_opts("cuda", fused);
+    o.backend_options += extra;
+    o.max_ctx = 512;
+    o.drafter = drafter;
+    return o;
+  };
+  const auto greedy = make_text_req(prompt, 360, false), sampled = make_text_req(prompt, 360, true);
+  Engine full;
+  load_or_throw(full, moe, opts(",qsa_host=0"), "qwen4_moe, full residency");
+  {
+    const auto* api = full.api();
+    const auto& desc = full.model().desc();
+    auto est_prec = [&](const char* opt_str) {
+      flyx_open_options oo{};
+      oo.max_ctx = 512;
+      oo.options = opt_str;
+      flyx_load_estimate est{};
+      require(api->estimate_load(&desc, &oo, 0, 0, &est) == 0, api->last_error());
+      return est.target_kv_bytes_per_position;
+    };
+    const uint64_t def_b = est_prec(""), fp8_b = est_prec("index_prec=fp8"), fp32_b = est_prec("index_prec=fp32");
+    check(def_b == fp8_b && def_b < fp32_b,
+          "default QSA group-key precision is fp8 (estimate " + std::to_string(def_b) + " B/pos == fp8 " +
+              std::to_string(fp8_b) + " < fp32 " + std::to_string(fp32_b) + ")");
+  }
+  const auto want = fresh_generate(full, greedy), want_sampled = fresh_generate(full, sampled);
+  {
+    Engine fp8_full;
+    load_or_throw(fp8_full, moe, opts(",qsa_host=0,index_prec=fp8"), "qwen4_moe, index_prec=fp8");
+    check(fresh_generate(fp8_full, greedy) == want, "default index_prec matches explicit index_prec=fp8 tokens");
+  }
+  const std::string small = ",qsa_host=1,qsa_host_store=exact,qsa_window=4";
+  for (const std::string& host :
+       {small, std::string(",qsa_host=1,qsa_host_store=exact"), small + ",qsa_protect=3", small + ",qsa_slots=40"}) {
+    Engine e;
+    load_or_throw(e, moe, opts(host), "qwen4_moe" + host);
+    check(fresh_generate(e, greedy) == want, "K/V in host memory: full residency's greedy tokens (" + host + ")");
+    check(fresh_generate(e, sampled) == want_sampled,
+          "K/V in host memory: full residency's sampled tokens (" + host + ")");
+    check_rounds(e, std::vector<int32_t>(prompt.begin(), prompt.begin() + 24), false, nullptr);
+  }
+  {
+    Engine e;
+    load_or_throw(e, moe, opts(small, "mtp"), "qwen4_moe, K/V in host memory, MTP");
+    check(e.model().drafters() == 1, "qwen4_moe's MTP layer drafts");
+    check(fresh_generate(e, greedy) == want && fresh_generate(e, sampled) == want_sampled,
+          "K/V in host memory, the MTP layer drafting: plain full residency's tokens (Gate 4)");
+  }
+  Engine host;
+  load_or_throw(host, moe, opts(small), "qwen4_moe, K/V in host memory");
+  flyx_gen_params g{};
+  auto read = [](Engine& e, Session& s) {
+    flyx_round_result r{};
+    require(e.api()->read(s.seq(), &r) == 0, e.api()->last_error());
+    return r;
+  };
+  auto start = [&](Engine& e, Session& s) {  // the prompt in passes of the plan's 32 rows
+    std::string err;
+    require(s.init(&err), err);
+    int anchor = -1;
+    for (int at = 0; at < int(prompt.size()); at += 32) {
+      const int n = std::min(32, int(prompt.size()) - at);
+      require(e.api()->prefill(e.prefill_plan(), s.seq(), prompt.data() + at, n, &g) == 0, e.api()->last_error());
+      anchor = read(e, s).tokens[0];
+    }
+    return anchor;
+  };
+  auto decode = [&](Engine& e, Session& s, int n) {
+    std::vector<int32_t> out;
+    auto plan = e.round_plan(0);
+    for (int i = 0; i < n; ++i) {
+      require(e.api()->launch(plan, s.seq(), &g) == 0, e.api()->last_error());
+      out.push_back(read(e, s).tokens[0]);
+    }
+    return out;
+  };
+  auto snapshot = [&](Engine& e, Session& s, int begin = 0) {
+    const int pos = e.api()->checkpoint(s.seq(), 1);
+    require(pos > 0, "checkpoint");
+    uint64_t bytes = 0;
+    require(e.api()->snapshot_bytes(s.seq(), 1, begin, &bytes) == 0, e.api()->last_error());
+    std::vector<uint8_t> out(static_cast<size_t>(bytes));
+    void* data = out.data();
+    const flyx_host_pieces pieces{&data, 1, 0, std::max<uint64_t>(4096, bytes)};
+    require(e.api()->snapshot_save(s.seq(), 1, begin, &pieces, bytes) == pos, e.api()->last_error());
+    return out;
+  };
+  auto load = [&](Engine& e, Session& s, std::vector<uint8_t>& snap, int anchor, bool init_first = true) {
+    if (init_first) {
+      std::string err;
+      require(s.init(&err), err);
+    }
+    void* data = snap.data();
+    const flyx_host_pieces pieces{&data, 1, 0, std::max<uint64_t>(4096, snap.size())};
+    require(e.api()->snapshot_load(s.seq(), &pieces, snap.size(), anchor) > 0, e.api()->last_error());
+  };
+  Session a(&full), b(&host);
+  const int anchor = start(full, a);
+  check(start(host, b) == anchor, "K/V in host memory: the prompt's anchor");
+  require(host.api()->checkpoint(b.seq(), 0) == int(prompt.size()), "checkpoint at the prompt's end");
+  const auto ta = decode(full, a, 300), tb = decode(host, b, 300);
+  check(tb == ta, "300 rounds with the K/V in host memory: full residency's tokens");
+  auto sa = snapshot(full, a), sb = snapshot(host, b);
+  check(sa == sb, "... and the state after them byte for byte (a snapshot of each)");
+  const auto more = decode(full, a, 40);
+  {
+    Session c(&host);
+    load(host, c, sa, ta.back());
+    check(decode(host, c, 40) == more, "full residency's snapshot loaded with the K/V in host memory goes on as it did");
+  }
+  {
+    Session c(&full);
+    load(full, c, sb, tb.back());
+    check(decode(full, c, 40) == more, "a snapshot with the K/V in host memory loaded into full residency goes on");
+  }
+  require(host.api()->restore(b.seq(), 0, anchor) == int(prompt.size()), host.api()->last_error());
+  check(decode(host, b, 300) == ta, "the prompt's checkpoint restored after 300 rounds: the same 300 tokens again");
+  // A prompt pass of the plan's rows right after a round that wrote as many rows as a round can (given drafts, all of
+  // them accepted: 16 rows, and 64 with wide rows, the ring then 72 cells): together more than the ring holds, so the
+  // round's rows must reach host memory before the pass's rows take their cells (a chat's next turn after a reply).
+  for (const std::string wide : {std::string(), std::string(",wide=1")}) {
+    Engine wf, wh;
+    load_or_throw(wf, moe, opts(",qsa_host=0" + wide), "qwen4_moe, full residency" + wide);
+    load_or_throw(wh, moe, opts(small + wide), "qwen4_moe, K/V in host memory" + wide);
+    const auto& widths = wf.lookup_widths();
+    require(!widths.empty() && widths == wh.lookup_widths(), "given-draft plans");
+    const size_t widest = size_t(std::max_element(widths.begin(), widths.end()) - widths.begin());
+    const int width = widths[widest];
+    require(width == (wide.empty() ? FLYX_MAX_ROWS : FLYX_MAX_WIDE_ROWS) - 1 && width < int(ta.size()),
+            "a given-draft round of as many rows as a round takes" + wide);
+    auto turn = [&](Engine& e, Session& s) {
+      start(e, s);
+      auto given = g;
+      given.drafts = ta.data();
+      given.n_drafts = width;
+      given.drafts_at = int(prompt.size()) + 1;
+      require(e.api()->launch(e.lookup_plan(widest), s.seq(), &given) == 0, e.api()->last_error());
+      const auto r = read(e, s);
+      require(r.n_accepted == width && r.n_tokens == width + 1, "every given draft accepted");
+      std::vector<int32_t> next{r.tokens[width]};
+      for (int i = 0; next.size() < 32; ++i) next.push_back((i * 53 + 7) % 250);
+      require(e.api()->prefill(e.prefill_plan(), s.seq(), next.data(), int(next.size()), &g) == 0,
+              e.api()->last_error());
+      read(e, s);
+      return decode(e, s, 60);
+    };
+    Session c(&wf), d(&wh);
+    const auto tc = turn(wf, c), td = turn(wh, d);
+    check(td == tc, "a prompt pass right after a round of " + std::to_string(width + 1) +
+                        " rows, the K/V in host memory: full residency's tokens");
+    check(snapshot(wf, c) == snapshot(wh, d), "... and the state after them byte for byte (" +
+                                                  std::to_string(width + 1) + " rows)");
+  }
+  // Query-relative exact window qsa_host_store rule (p < sink || q - W <= p <= q exact, sink <= p < q - W packed/rounded):
+  // Default qsa_host_store=auto resolves to packed q4_0 over binary16 K/V (exact over FP8); each store below is set
+  // explicitly: verify host RAM reduction, checkpoint/restore, rewind,
+  // full + delta snapshots, Gate 4 (MTP + given-draft chain/tree rounds + wide=1 rounds with R > W), prompt chunk splits
+  // (32 vs 64, both > W), window ablation (qsa_window=4 vs default), and cache-slot vs spill placement (qsa_slots=2).
+  std::vector<int32_t> long_prompt;
+  for (int i = 0; i < 120; ++i) long_prompt.push_back((i * 37 + 11) % 250);
+  const auto long_greedy = make_text_req(long_prompt, 120, false),
+             long_sampled = make_text_req(long_prompt, 120, true);
+  auto check_store = [&](int kv, const char* store, bool with_mtp, const std::string& tag) {
+    auto s_opts = [&](const std::string& extra, int chunk = 32, const char* drafter = "none") {
+      EngineOptions o = opts(std::string(",qsa_host=1,qsa_host_store=") + store + extra, drafter);
+      o.kv = kv;
+      o.prefill_chunk = chunk;
+      return o;
+    };
+    const std::string pfx = std::string("qsa_host_store=") + store + " (" + tag + "): ";
+    Engine st_small, st_def, st_spill, st_chunk, st_wide, st_mtp, exact_kv;
+    load_or_throw(st_small, moe, s_opts(",qsa_window=4", 32), pfx + "small window");
+    load_or_throw(st_def, moe, s_opts("", 32), pfx + "default window");
+    load_or_throw(st_spill, moe, s_opts(",qsa_slots=2", 32), pfx + "spill slots=2");
+    load_or_throw(st_chunk, moe, s_opts(",qsa_window=4", 64), pfx + "chunk=64");
+    load_or_throw(st_wide, moe, s_opts(",qsa_window=4,wide=1", 32), pfx + "wide=1");
+    if (with_mtp) load_or_throw(st_mtp, moe, s_opts(",qsa_window=4", 32, "mtp"), pfx + "MTP");
+    {
+      EngineOptions eo = opts(",qsa_host=1,qsa_host_store=exact,qsa_window=4");
+      eo.kv = kv;
+      eo.prefill_chunk = 32;
+      load_or_throw(exact_kv, moe, eo, "qwen4_moe " + tag + " exact");
+    }
+    // Packed host store actually reduces host RAM (both seq_size::host and estimate_load::qsa_host_bytes_per_position).
+    {
+      const flyx_seq_layout lay{2048, 0, FLYX_KV_READ_ALL, 0, 0, FLYX_STRATA_INHERIT};
+      flyx_seq_size sz_pk{}, sz_ex{};
+      require(st_def.api()->seq_size(st_def.bmodel(), &lay, &sz_pk) == 0, st_def.api()->last_error());
+      require(exact_kv.api()->seq_size(exact_kv.bmodel(), &lay, &sz_ex) == 0, exact_kv.api()->last_error());
+      check(sz_pk.host < sz_ex.host,
+            pfx + "packed host store reduces seq_size::host (" + std::to_string(sz_pk.host) + " < " +
+                std::to_string(sz_ex.host) + ")");
+      flyx_open_options oo_pk{}, oo_ex{};
+      const std::string opt_pk = std::string("qsa_host=1,qsa_host_store=") + store;
+      const std::string opt_ex = "qsa_host=1,qsa_host_store=exact";
+      oo_pk.max_ctx = oo_ex.max_ctx = 2048;
+      oo_pk.kv_fp8 = oo_ex.kv_fp8 = kv == FLYX_KV_FP8 ? 1 : 0;
+      oo_pk.options = opt_pk.c_str();
+      oo_ex.options = opt_ex.c_str();
+      flyx_load_estimate e_pk{}, e_ex{};
+      require(st_def.api()->estimate_load(&st_def.model().desc(), &oo_pk, 0, 0, &e_pk) == 0, st_def.api()->last_error());
+      require(exact_kv.api()->estimate_load(&exact_kv.model().desc(), &oo_ex, 0, 0, &e_ex) == 0,
+              exact_kv.api()->last_error());
+      check(e_pk.qsa_host_bytes_per_position > 0 && e_pk.qsa_host_bytes_per_position < e_ex.qsa_host_bytes_per_position,
+            pfx + "estimate_load reports smaller qsa_host_bytes_per_position (" +
+                std::to_string(e_pk.qsa_host_bytes_per_position) + " < " +
+                std::to_string(e_ex.qsa_host_bytes_per_position) + ")");
+    }
+    const auto g_small = fresh_generate(st_small, greedy), s_small = fresh_generate(st_small, sampled);
+    check(fresh_generate(st_def, greedy) == g_small && fresh_generate(st_def, sampled) == s_small,
+          pfx + "window=4 vs default window give identical greedy and sampled tokens");
+    check(fresh_generate(st_spill, greedy) == g_small && fresh_generate(st_spill, sampled) == s_small,
+          pfx + "qsa_slots=2 (spill) vs default slots give identical greedy and sampled tokens");
+    check(fresh_generate(st_chunk, long_greedy) == fresh_generate(st_small, long_greedy) &&
+              fresh_generate(st_chunk, long_sampled) == fresh_generate(st_small, long_sampled),
+          pfx + "chunk=64 vs chunk=32 give identical greedy and sampled tokens");
+    if (with_mtp)
+      check(fresh_generate(st_mtp, greedy) == g_small && fresh_generate(st_mtp, sampled) == s_small,
+            pfx + "MTP drafting matches plain decoding (Gate 4)");
+    check_rounds(st_small, std::vector<int32_t>(prompt.begin(), prompt.begin() + 24), false, nullptr);
+    // Checkpoint/restore, rewind, and full + delta snapshot round-trip with packed host store.
+    {
+      Session s1(&st_small);
+      const int anc = start(st_small, s1);
+      require(st_small.api()->checkpoint(s1.seq(), 0) == int(prompt.size()), "packed checkpoint 0");
+      auto t_first = decode(st_small, s1, 40);
+      auto snap_full = snapshot(st_small, s1, 0);
+      const int mid_pos = int(prompt.size()) + 40;
+      auto t_mid = decode(st_small, s1, 40);
+      auto snap_delta = snapshot(st_small, s1, mid_pos);
+      auto t_tail = decode(st_small, s1, 40);
+      // Restore checkpoint 0 (well past exact_window) and reproduce t_first + t_mid.
+      require(st_small.api()->restore(s1.seq(), 0, anc) == int(prompt.size()), st_small.api()->last_error());
+      auto t_rep = decode(st_small, s1, 40);
+      check(t_rep == t_first, pfx + "checkpoint restore after 120 rounds reproduces tokens");
+      // Rewind 2 tokens inside the rollback window (FLYX_ROUND_SLOTS = 4) and reproduce the same 2 tokens.
+      const int rw_pos = mid_pos - 2;
+      require(st_small.api()->rewind(s1.seq(), rw_pos, t_first[37]) == 1, pfx + "rewind inside rollback window");
+      auto t_rw = decode(st_small, s1, 2);
+      check(t_rw == std::vector<int32_t>(t_first.begin() + 38, t_first.end()),
+            pfx + "rewind inside rollback window reproduces tokens");
+      // Load full snapshot, then delta snapshot on top, and reproduce t_tail.
+      Session s2(&st_small);
+      load(st_small, s2, snap_full, t_first.back(), true);
+      check(decode(st_small, s2, 40) == t_mid, pfx + "full snapshot load reproduces next 40 tokens");
+      Session s3(&st_small);
+      load(st_small, s3, snap_full, t_first.back(), true);
+      load(st_small, s3, snap_delta, t_mid.back(), false);
+      check(decode(st_small, s3, 40) == t_tail, pfx + "delta snapshot load reproduces next 40 tokens");
+    }
+    // Wide given-draft round (32 rows > W=8 on qwen4_moe): exercises decode on-the-fly rounding fallback vs plain.
+    {
+      const auto& widths = st_wide.lookup_widths();
+      const size_t widest = size_t(std::max_element(widths.begin(), widths.end()) - widths.begin());
+      const int width = widths[widest];
+      Session s_plain(&st_small), s_w(&st_wide);
+      start(st_small, s_plain);
+      const auto plain_toks = decode(st_small, s_plain, width + 1);
+      start(st_wide, s_w);
+      auto given = g;
+      given.drafts = plain_toks.data();
+      given.n_drafts = width;
+      given.drafts_at = int(prompt.size()) + 1;
+      require(st_wide.api()->launch(st_wide.lookup_plan(widest), s_w.seq(), &given) == 0,
+              st_wide.api()->last_error());
+      const auto r = read(st_wide, s_w);
+      const std::vector<int32_t> wide_toks(r.tokens, r.tokens + r.n_tokens);
+      check(r.n_accepted == width && wide_toks == plain_toks && snapshot(st_wide, s_w) == snapshot(st_small, s_plain),
+            pfx + "wide=1 given-draft round (" + std::to_string(width + 1) + " rows > W) matches plain bit for bit");
+    }
+    auto snap_of = [&](Engine& e, const std::vector<int32_t>& p, int chunk) {
+      Session s(&e);
+      std::string err;
+      require(s.init(&err), err);
+      for (int at = 0; at < int(p.size()); at += chunk) {
+        const int n = std::min(chunk, int(p.size()) - at);
+        require(e.api()->prefill(e.prefill_plan(), s.seq(), p.data() + at, n, &g) == 0, e.api()->last_error());
+        read(e, s);
+      }
+      decode(e, s, 60);
+      std::vector<float> lg(static_cast<size_t>(e.model().desc().vocab));
+      require(e.api()->logits(s.seq(), 0, lg.data()) == 0, e.api()->last_error());
+      return std::make_pair(snapshot(e, s), std::move(lg));
+    };
+    const auto [sn_small, lg_small] = snap_of(st_small, prompt, 32);
+    const auto [sn_def, lg_def] = snap_of(st_def, prompt, 32);
+    const auto [sn_spill, lg_spill] = snap_of(st_spill, prompt, 32);
+    const auto [sn_exact, lg_exact] = snap_of(exact_kv, prompt, 32);
+    check(sn_small == sn_def && sn_small == sn_spill && same_bits(lg_small, lg_def) && same_bits(lg_small, lg_spill),
+          pfx + "window/slot/spill placement states and logits match byte for byte");
+    const auto [sn_c32, lg_c32] = snap_of(st_small, long_prompt, 32);
+    const auto [sn_c64, lg_c64] = snap_of(st_chunk, long_prompt, 64);
+    check(sn_c32 == sn_c64 && same_bits(lg_c32, lg_c64), pfx + "chunk=64 vs chunk=32 state and logits byte for byte");
+    check(!same_bits(lg_small, lg_exact), pfx + "actually rounds K/V past exact window (logits differ from exact)");
+  };
+  check_store(FLYX_KV_16, "q4_0", true, "bf16");
+  check_store(FLYX_KV_16, "k8v4", true, "bf16");
+  check_store(FLYX_KV_FP8, "q4_0", false, "fp8");
+  check_store(FLYX_KV_FP8, "k8v4", false, "fp8");
+  // The default qsa_host_store (auto) is q4_0 over a binary16 cache and exact over an FP8 one (qsa_store_resolve:
+  // the 4-bit store on top of FP8's rounding measured past the KL bar, numerics.md): the same tokens bit for bit and
+  // the same host bytes as the explicit store.
+  for (int kv_mode : {FLYX_KV_16, FLYX_KV_FP8}) {
+    const char* want = kv_mode == FLYX_KV_FP8 ? "exact" : "q4_0";
+    Engine e_auto, e_want;
+    EngineOptions oa = opts(",qsa_host=1"), ow = opts(std::string(",qsa_host=1,qsa_host_store=") + want);
+    oa.kv = ow.kv = kv_mode;
+    load_or_throw(e_auto, moe, oa, "qwen4_moe default qsa_host_store (auto)");
+    load_or_throw(e_want, moe, ow, std::string("qwen4_moe explicit qsa_host_store=") + want);
+    const std::string kv_name = kv_mode == FLYX_KV_FP8 ? "FP8" : "binary16";
+    check(fresh_generate(e_auto, long_greedy) == fresh_generate(e_want, long_greedy),
+          "default qsa_host_store=auto matches explicit " + std::string(want) + " over a " + kv_name + " cache");
+    flyx_open_options o_auto{}, o_want{};
+    const std::string s_want = std::string("qsa_host=1,qsa_host_store=") + want;
+    o_auto.max_ctx = o_want.max_ctx = 2048;
+    o_auto.kv_fp8 = o_want.kv_fp8 = kv_mode == FLYX_KV_FP8 ? 1 : 0;
+    o_auto.options = "qsa_host=1";
+    o_want.options = s_want.c_str();
+    flyx_load_estimate est_auto{}, est_want{};
+    require(e_auto.api()->estimate_load(&e_auto.model().desc(), &o_auto, 0, 0, &est_auto) == 0,
+            e_auto.api()->last_error());
+    require(e_want.api()->estimate_load(&e_want.model().desc(), &o_want, 0, 0, &est_want) == 0,
+            e_want.api()->last_error());
+    check(est_auto.qsa_host_bytes_per_position > 0 &&
+              est_auto.qsa_host_bytes_per_position == est_want.qsa_host_bytes_per_position,
+          "auto's host bytes a position are " + std::string(want) + "'s over a " + kv_name + " cache (" +
+              std::to_string(est_auto.qsa_host_bytes_per_position) + ")");
+    // The unstaged fetch's pricing comes from the backend: its scoring tile and its measured rate (ABI 74).
+    double fetch = 0;
+    const int fetched = e_auto.api()->qsa_fetch_rate
+                            ? e_auto.api()->qsa_fetch_rate(&e_auto.model().desc(), &o_auto, &fetch)
+                            : -1;
+    check(est_auto.qsa_tile_rows > 0 && fetched == 0 && fetch > 0,
+          "estimate_load reports the QSA fetch's tile (" + std::to_string(est_auto.qsa_tile_rows) +
+              " rows) and qsa_fetch_rate measures it (" + std::to_string(fetch / 1e6) + " GB/s, " + kv_name + ")");
+  }
+  // Unified transient scratch pool: own.gathered, index_scores/select_scratch, qsa_spill+own.part, and logits/cz/ci
+  // share one pool (not summed). On qwen4_moe (group=4, nh=16, hd=64 -> own.part ~4.1 MiB), growing ctx from 4K to
+  // 64K grows index_scores alone by 128 * (65536/4 - 4096/4) * 4 = 7.50 MiB; without pooling, session_bytes must
+  // grow by strictly more than 7.50 MiB, while with pooling own.part already covers the first ~4.1 MiB of the pool.
+  {
+    auto est_ctx = [&](int ctx) {
+      flyx_open_options oo{};
+      oo.max_ctx = ctx;
+      oo.kv_fp8 = 1;
+      flyx_load_estimate est{};
+      require(full.api()->estimate_load(&full.model().desc(), &oo, 0, 0, &est) == 0, full.api()->last_error());
+      return est.session_bytes;
+    };
+    const uint64_t s4 = est_ctx(4096), s64 = est_ctx(65536);
+    const uint64_t idx_score_delta = 128ull * ((65536 - 4096) / 4) * sizeof(float);
+    check(s64 > s4 && (s64 - s4) < idx_score_delta,
+          "transient scratch pool aliases own.part with index_scores on qwen4_moe (64K - 4K = " +
+              std::to_string(s64 - s4) + " B < index_scores delta " + std::to_string(idx_score_delta) + " B)");
+  }
+  {
+    // qwen4_moe's separate gate/up BF16 expert planes are 64 KiB (0.06 MiB): when the driver's VMM mapping granularity
+    // exceeds 64 KiB (e.g. 2 MiB), expert_path=mapped falls back to the CPU cold-expert path (split-dependent BF16 CPU
+    // dots: est.gather_row_bytes == 0, est.cpu_experts != 0); on a driver with granularity <= 64 KiB the planes map
+    // directly (est.gather_row_bytes > 0, est.cpu_experts == 0) and match full residency.  Pin expert_path=mapped on
+    // both aliased (MTP) and ref_logits (plain) so drafter-aware auto cannot split their paths on small-granularity
+    // drivers, and keep expert_adapt=0 so check_rounds does not promote a different hot expert between sessions.
+    EngineOptions mo = opts(small + ",head_cert=0,expert_adapt=0,expert_path=mapped", "mtp");
+    mo.gpu_experts = 1;
+    Engine aliased;
+    load_or_throw(aliased, moe, mo, "qwen4_moe, QSA host + cold experts + MTP");
+    EngineOptions fo = opts(",qsa_host=0,head_cert=0,expert_adapt=0,expert_path=mapped");
+    fo.gpu_experts = 1;
+    Engine ref_logits;
+    load_or_throw(ref_logits, moe, fo, "qwen4_moe, cold experts head_cert=0");
+    bool mapped_planes = false;
+    {
+      flyx_open_options oo{};
+      oo.max_ctx = mo.max_ctx;
+      oo.gpu_experts_plus_one = 2;
+      oo.options = mo.backend_options.c_str();
+      flyx_load_estimate est{};
+      require(aliased.api()->estimate_load(&aliased.model().desc(), &oo, 0, 0, &est) == 0, aliased.api()->last_error());
+      const uint64_t offloaded = est.offload_pinned_bytes + est.offload_pageable_bytes;
+      mapped_planes = est.gather_row_bytes > 0;
+      check(offloaded > 0 && (mapped_planes ? est.cpu_experts == 0 : est.cpu_experts != 0),
+            std::string("QSA host + cold experts + MTP: estimate matches driver granularity (") +
+                (mapped_planes ? "mapped" : "CPU fallback") + ")");
+    }
+    const auto aliased_greedy = fresh_generate(aliased, greedy);
+    const auto aliased_sampled = fresh_generate(aliased, sampled);
+    check(aliased_greedy == fresh_generate(ref_logits, greedy) &&
+              aliased_sampled == fresh_generate(ref_logits, sampled),
+          "QSA host + cold experts + MTP: same-split greedy and sampled tokens");
+    if (mapped_planes)
+      check(aliased_greedy == want && aliased_sampled == want_sampled,
+            "QSA host + mapped cold experts + MTP: full residency's greedy and sampled tokens");
+    check_rounds(aliased, std::vector<int32_t>(prompt.begin(), prompt.begin() + 24), false, nullptr);
+    Session sr(&ref_logits), sa(&aliased);
+    start(ref_logits, sr);
+    start(aliased, sa);
+    require(ref_logits.api()->launch(ref_logits.round_plan(0), sr.seq(), &g) == 0, ref_logits.api()->last_error());
+    require(aliased.api()->launch(aliased.round_plan(0), sa.seq(), &g) == 0, aliased.api()->last_error());
+    read(ref_logits, sr);
+    read(aliased, sa);
+    const size_t V = static_cast<size_t>(ref_logits.model().desc().vocab);
+    std::vector<float> lr(V), la(V);
+    require(ref_logits.api()->logits(sr.seq(), 0, lr.data()) == 0, ref_logits.api()->last_error());
+    require(aliased.api()->logits(sa.seq(), 0, la.data()) == 0, aliased.api()->last_error());
+    check(lr == la, "QSA host + cold experts + MTP: post-round logits intact bit for bit");
+  }
+  // QSA prefill staging (qsa_stage=1): bit-identical to full residency and unstaged across BF16 and FP8 K/V,
+  // multi-turn prefill after decode rounds straddling base % group != 0 (dirty-round flush + partial group),
+  // staging VRAM released on decode rounds and re-acquired on Turn 2 wide prefill, and parity with qsa_host_store.
+  auto check_stage = [&](int kv, const std::string& extra, const std::string& tag) {
+    auto mk = [&](const std::string& opt) {
+      EngineOptions o = opts(opt + extra);
+      o.kv = kv;
+      o.prefill_chunk = 32;
+      return o;
+    };
+    Engine ref_e, stg_e;
+    load_or_throw(ref_e, moe, mk(",qsa_host=1,qsa_window=4,qsa_stage=0"), "qwen4_moe " + tag + " unstaged");
+    load_or_throw(stg_e, moe, mk(",qsa_host=1,qsa_window=4,qsa_stage=1"), "qwen4_moe " + tag + " staged");
+    auto ws_of = [](Engine& e) {
+      flyx_memory_info mi{};
+      require(e.api()->memory(e.bmodel(), &mi) == 0, e.api()->last_error());
+      return mi.workspace;
+    };
+    const uint64_t ws_ref = ws_of(ref_e);
+    check(fresh_generate(stg_e, long_greedy) == fresh_generate(ref_e, long_greedy) &&
+              fresh_generate(stg_e, long_sampled) == fresh_generate(ref_e, long_sampled),
+          "qsa_stage=1 (" + tag + "): bit-identical greedy and sampled tokens vs unstaged");
+    auto multi_turn = [&](Engine& e, uint64_t* ws_after_p1, uint64_t* ws_after_d1, uint64_t* ws_after_p2,
+                          uint64_t* ws_after_d2, std::vector<float>* logits_out, std::vector<uint8_t>* snap_out) {
+      const size_t V = static_cast<size_t>(e.model().desc().vocab);
+      auto append_logits = [&](Session& s) {
+        const size_t at = logits_out->size();
+        logits_out->resize(at + V);
+        require(e.api()->logits(s.seq(), 0, logits_out->data() + at) == 0, e.api()->last_error());
+      };
+      Session s(&e);
+      std::string err;
+      require(s.init(&err), err);
+      // Turn 1: 16 tokens (> sink=12) followed by 3 decode rounds (position=19, 19 % 4 != 0, pos 18 unflushed in ring).
+      // Turn 2 (32 tokens) runs staged prefill with only 5 groups so group 4 / pos 18 is selected and must be flushed
+      // before staging DMA reads [sink, 19) from host memory.
+      require(e.api()->prefill(e.prefill_plan(), s.seq(), long_prompt.data(), 16, &g) == 0, e.api()->last_error());
+      read(e, s);
+      auto d0 = decode(e, s, 3);
+      std::vector<int32_t> turn1b{d0.back()};
+      for (int i = 0; turn1b.size() < 32; ++i) turn1b.push_back((i * 29 + 7) % 250);
+      require(e.api()->prefill(e.prefill_plan(), s.seq(), turn1b.data(), int(turn1b.size()), &g) == 0,
+              e.api()->last_error());
+      read(e, s);
+      append_logits(s);
+      if (ws_after_p1) *ws_after_p1 = ws_of(e);
+      auto d1 = decode(e, s, 3);  // position becomes 54 (54 % 4 != 0, qsa_round_dirty = true)
+      if (ws_after_d1) *ws_after_d1 = ws_of(e);
+      std::vector<int32_t> turn2{d1.back()};
+      for (int i = 0; turn2.size() < 32; ++i) turn2.push_back((i * 41 + 19) % 250);
+      require(e.api()->prefill(e.prefill_plan(), s.seq(), turn2.data(), int(turn2.size()), &g) == 0,
+              e.api()->last_error());
+      read(e, s);
+      append_logits(s);
+      if (ws_after_p2) *ws_after_p2 = ws_of(e);
+      auto d2 = decode(e, s, 30);
+      if (ws_after_d2) *ws_after_d2 = ws_of(e);
+      *snap_out = snapshot(e, s);
+      d0.insert(d0.end(), d1.begin(), d1.end());
+      d0.insert(d0.end(), d2.begin(), d2.end());
+      return d0;
+    };
+    uint64_t ws_p1 = 0, ws_d1 = 0, ws_p2 = 0, ws_d2 = 0;
+    std::vector<float> lg_ref, lg_stg;
+    std::vector<uint8_t> sn_ref, sn_stg;
+    const auto t_ref = multi_turn(ref_e, nullptr, nullptr, nullptr, nullptr, &lg_ref, &sn_ref);
+    const auto t_stg = multi_turn(stg_e, &ws_p1, &ws_d1, &ws_p2, &ws_d2, &lg_stg, &sn_stg);
+    check(t_stg == t_ref && lg_stg == lg_ref && sn_stg == sn_ref,
+          "qsa_stage=1 (" + tag + "): multi-turn post-round partial-group prefill matches unstaged bit for bit");
+    check(ws_p1 > ws_ref && ws_d1 == ws_ref && ws_p2 == ws_p1 && ws_d2 == ws_ref,
+          "qsa_stage=1 (" + tag + "): staging workspace held on prefill, released on decode, re-acquired on Turn 2 (" +
+              std::to_string(ws_ref) + " ref; " + std::to_string(ws_p1) + " -> " + std::to_string(ws_d1) + " -> " +
+              std::to_string(ws_p2) + " -> " + std::to_string(ws_d2) + ")");
+  };
+  check_stage(FLYX_KV_16, ",qsa_host_store=exact", "bf16+exact");
+  check_stage(FLYX_KV_16, "", "bf16+auto");
+  check_stage(FLYX_KV_FP8, ",qsa_host_store=exact", "fp8+exact");
+  check_stage(FLYX_KV_FP8, "", "fp8+auto");
+  check_stage(FLYX_KV_FP8, ",qsa_host_store=q4_0", "fp8+q4_0");
 }
 
 // A conversation of one user message.
@@ -1382,6 +2512,484 @@ void test_qwen4_chat(const std::string& dir) {
   with_tokens.push_back(call_end);
   check(admits(with_tokens), "a forced call written with the special <tool_call> and </tool_call>");
   check(!admits(tok.encode("<tool_call>" + body + "</tool_call>", &client)), "never the tags spelled out in text");
+
+  // Official Qwen4-35B-A3B.jinja (ggml-org/llama.cpp PR #33626): strict reasoning_effort validation, compact
+  // <think></think> without blank lines, <|im_start|>tool\n results, adjacent </tool_call><tool_call>, and atomic
+  // special-token XGrammar across kAuto, kRequired, kForced, JSON schema, and JSON+tools.
+  static constexpr const char* kOfficialQwen4Template = R"QWEN4_JINJA({%- macro render_content(content) -%}
+    {%- if content is string -%}
+        {{- content -}}
+    {%- elif content is iterable and content is not mapping -%}
+        {%- for item in content -%}
+            {%- if item is string -%}
+                {{- item -}}
+            {%- elif item.get('type') == 'text' -%}
+                {{- item.get('text', '') | default('', true) -}}
+            {%- elif item.get('type') in ('image', 'image_url') -%}
+                {{- '<|vision_start|><|image_pad|><|vision_end|>' -}}
+            {%- elif item.get('type') in ('video', 'video_url') -%}
+                {{- '<|vision_start|><|video_pad|><|vision_end|>' -}}
+            {%- elif item.get('type') in ('audio', 'audio_url') -%}
+                {{- '<|audio_start|><|audio_pad|><|audio_end|>' -}}
+            {%- else -%}
+                {{- raise_exception('Unexpected content part type ' ~ item.get('type') ~ '. Supported types are text, image, image_url, video, video_url, audio and audio_url.') -}}
+            {%- endif -%}
+        {%- endfor -%}
+    {%- elif content is not none -%}
+        {{- content | tojson -}}
+    {%- endif -%}
+{%- endmacro -%}
+{%- macro render_reasoning(reasoning) -%}
+    {%- if reasoning is string -%}
+        {{- reasoning -}}
+    {%- elif reasoning is iterable and reasoning is not mapping -%}
+        {%- for item in reasoning -%}
+            {%- if item is string -%}
+                {{- item -}}
+            {%- elif item.get('type') in (none, 'text') -%}
+                {{- item.get('text', '') | default('', true) -}}
+            {%- else -%}
+                {{- item | tojson -}}
+            {%- endif -%}
+        {%- endfor -%}
+    {%- elif reasoning is not none -%}
+        {{- reasoning | tojson -}}
+    {%- endif -%}
+{%- endmacro -%}
+{%- macro render_tools(tools) -%}
+    {{- '# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n' -}}
+    {%- for tool in tools -%}
+        {%- if tool is not mapping -%}
+            {{- raise_exception('Unexpected tool spec ' ~ tool ~ '. Expected a function schema dict.') -}}
+        {%- elif tool.get('type') == 'function' and 'function' in tool -%}
+            {{- tool | tojson -}}
+        {%- elif 'function' in tool -%}
+            {{- ({'type': 'function', 'function': tool['function']}) | tojson -}}
+        {%- else -%}
+            {{- ({'type': 'function', 'function': tool}) | tojson -}}
+        {%- endif -%}
+        {{- '\n' -}}
+    {%- endfor -%}
+    {{- '</tools>\n\nIf you choose to call a function, use exactly this format:\n' -}}
+    {{- '<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call>' -}}
+{%- endmacro -%}
+{%- macro render_tool_calls(tool_calls) -%}
+    {%- for tool_call in tool_calls -%}
+        {%- if tool_call.function is mapping -%}
+            {%- set name = tool_call.function.get('name', '') -%}
+            {%- set arguments = tool_call.function.get('arguments') -%}
+        {%- else -%}
+            {%- set name = tool_call.get('name', '') -%}
+            {%- set arguments = tool_call.get('arguments') -%}
+        {%- endif -%}
+        {{- '<tool_call>\n<function=' ~ name ~ '>\n' -}}
+        {%- if arguments is mapping -%}
+            {%- for arg_name, arg_value in arguments | items -%}
+                {{- '<parameter=' ~ (arg_name if arg_name is string else arg_name | tojson) ~ '>\n' -}}
+                {{- arg_value if arg_value is string else arg_value | tojson -}}
+                {{- '\n</parameter>\n' -}}
+            {%- endfor -%}
+        {%- elif arguments is not none and (arguments is not string or (arguments | trim) != '')  -%}
+            {{- raise_exception('Unexpected argument types. Expected dict.') -}}
+        {%- endif -%}
+        {{- '</function>\n</tool_call>' -}}
+    {%- endfor -%}
+{%- endmacro -%}
+{%- set enable_thinking = enable_thinking | default(none) -%}
+{%- if enable_thinking is not none and enable_thinking is not boolean -%}
+    {{- raise_exception('Unexpected enable_thinking ' ~ enable_thinking ~ '. Expected true, false or none.') -}}
+{%- endif -%}
+{%- set reasoning_effort = reasoning_effort | default(none) -%}
+{%- if reasoning_effort is not none and reasoning_effort not in ('xhigh', 'high', 'low', 'off') -%}
+    {{- raise_exception('Unexpected reasoning effort ' ~ reasoning_effort ~ '. Supported efforts are xhigh, high, low and off.') -}}
+{%- endif -%}
+{%- if enable_thinking is none -%}
+    {%- set effort = reasoning_effort if reasoning_effort is not none else 'high' -%}
+{%- elif enable_thinking -%}
+    {%- if reasoning_effort == 'off' -%}
+        {{- raise_exception('Conflicting thinking settings: enable_thinking=true with reasoning_effort=off.') -}}
+    {%- endif -%}
+    {%- set effort = reasoning_effort if reasoning_effort is not none else 'high' -%}
+{%- else -%}
+    {%- if reasoning_effort is not none and reasoning_effort != 'off' -%}
+        {{- raise_exception('Conflicting thinking settings: enable_thinking=false with reasoning_effort=' ~ reasoning_effort ~ '.') -}}
+    {%- endif -%}
+    {%- set effort = 'off' -%}
+{%- endif -%}
+{%- set preserve_thinking = preserve_thinking | default(true) -%}
+{%- if preserve_thinking is not none and preserve_thinking is not boolean -%}
+    {{- raise_exception('Unexpected preserve_thinking ' ~ preserve_thinking ~ '. Expected true, false or none.') -}}
+{%- endif -%}
+{%- set preserve_thinking = true if preserve_thinking is none else preserve_thinking -%}
+{{- '<|im_start|>system\n' + 'Reasoning effort is set to ' + effort + '.' -}}
+{%- if tools -%}
+    {{- '\n\n' -}}
+    {{- render_tools(tools) -}}
+{%- endif -%}
+{{- '<|im_end|>\n' -}}
+{%- set order = namespace(messages=[], call_ids=[], pending=[], unresolved=false) -%}
+{%- for message in messages + [none] -%}
+    {%- if message is none or message.get('role') != 'tool' -%}
+        {%- if not order.unresolved -%}
+            {%- set order.pending = order.pending | sort(attribute='position') -%}
+        {%- endif -%}
+        {%- for item in order.pending -%}
+            {%- set order.messages = order.messages + [item.message] -%}
+        {%- endfor -%}
+        {%- set order.pending = [] -%}
+        {%- set order.unresolved = false -%}
+        {%- if message is not none -%}
+            {%- if message.get('role') == 'assistant' -%}
+                {%- set order.call_ids = [] -%}
+                {%- for call in message.get('tool_calls') or [] -%}
+                    {%- if call is mapping and call.get('id') is not none -%}
+                        {%- set order.call_ids = order.call_ids + [call.id | string] -%}
+                    {%- endif -%}
+                {%- endfor -%}
+            {%- endif -%}
+            {%- set order.messages = order.messages + [message] -%}
+        {%- endif -%}
+    {%- else -%}
+        {%- set content = message.get('content') -%}
+        {%- if content is iterable and content is not string and content is not mapping -%}
+            {%- for part in content -%}
+                {%- if part is not string and (part is not mapping or part.get('type') != 'text') -%}
+                    {%- set order.unresolved = true -%}
+                {%- endif -%}
+            {%- endfor -%}
+        {%- elif content is not none and content is not string -%}
+            {%- set order.unresolved = true -%}
+        {%- endif -%}
+        {%- set cid = message.get('tool_call_id') -%}
+        {%- set match = namespace(position=none) -%}
+        {%- for call_id in order.call_ids -%}
+            {%- if cid is not none and call_id == (cid | string) and match.position is none -%}
+                {%- set match.position = loop.index0 -%}
+            {%- endif -%}
+        {%- endfor -%}
+        {%- if match.position is none -%}
+            {%- set order.unresolved = true -%}
+        {%- endif -%}
+        {%- set order.pending = order.pending + [{'position': match.position, 'message': message}] -%}
+    {%- endif -%}
+{%- endfor -%}
+{%- set messages = order.messages -%}
+{%- set ns = namespace(last_user=-1) -%}
+{%- if not preserve_thinking -%}
+    {%- for message in messages -%}
+        {%- if message.get('role') == 'user' -%}
+            {%- set ns.last_user = loop.index0 -%}
+        {%- endif -%}
+    {%- endfor -%}
+{%- endif -%}
+{%- for message in messages -%}
+    {%- set role = 'system' if message.get('role') == 'developer' else message.get('role') -%}
+    {%- if role in ('system', 'user') -%}
+        {{- '<|im_start|>' + role + '\n' + render_content(message.get('content')) + '<|im_end|>\n' -}}
+    {%- elif role == 'assistant' -%}
+        {%- if not preserve_thinking and loop.index0 < ns.last_user -%}
+            {%- set reasoning = '' -%}
+        {%- elif 'reasoning_content' in message -%}
+            {%- set reasoning = render_reasoning(message['reasoning_content']) | trim -%}
+        {%- elif 'reasoning' in message -%}
+            {%- set reasoning = render_reasoning(message['reasoning']) | trim -%}
+        {%- else -%}
+            {%- set reasoning = '' -%}
+        {%- endif -%}
+        {%- set content = render_content(message.get('content')) | trim -%}
+        {{- '<|im_start|>assistant\n' -}}
+        {%- generation -%}
+        {{- '<think>' + reasoning + '</think>' + content -}}
+        {%- if message.get('tool_calls') -%}
+            {{- render_tool_calls(message['tool_calls']) -}}
+        {%- endif -%}
+        {{- '<|im_end|>' -}}
+        {%- endgeneration -%}
+        {{- '\n' -}}
+    {%- elif role == 'tool' -%}
+        {{- '<|im_start|>tool\n' + render_content(message.get('content')) + '\n<|im_end|>\n' -}}
+    {%- else -%}
+        {{- raise_exception('Unexpected message role ' ~ message.get('role') ~ '. Supported roles are system, developer, user, assistant and tool.') -}}
+    {%- endif -%}
+{%- endfor -%}
+{%- if add_generation_prompt -%}
+    {{- '<|im_start|>assistant\n' -}}
+    {{- '<think>' -}}
+    {%- if effort == 'off' -%}
+        {{- '</think>' -}}
+    {%- endif -%}
+{%- endif -%})QWEN4_JINJA";
+
+  EngineOptions q4_opt = base_opts("cpu_ref", true);
+  q4_opt.chat_template = kOfficialQwen4Template;
+  Engine q4;
+  load_or_throw(q4, file, q4_opt, "qwen4 with official Qwen4-35B-A3B.jinja");
+  const Tokenizer& q4_tok = q4.tokenizer();
+  check(q4.chat().ok() && std::string(q4.chat().format()) == "qwen3_coder",
+        "official Qwen4 template loads as qwen3_coder");
+
+  // Thinking on / off and reasoning_effort normalization against strict Qwen4 effort levels.
+  struct EffortCase {
+    bool enable_thinking;
+    const char* effort;
+    const char* want_effort;
+    bool want_in_reasoning;
+  };
+  const EffortCase cases[] = {
+      {true, nullptr, "high", true},
+      {false, nullptr, "off", false},
+      {false, "off", "off", false},
+      {false, "none", "off", false},
+      {true, "minimal", "low", true},
+      {true, "low", "low", true},
+      {true, "medium", "high", true},
+      {true, "high", "high", true},
+      {true, "xhigh", "xhigh", true},
+      {true, "max", "xhigh", true},
+      {false, "high", "off", false},
+      {true, "off", "high", true},
+  };
+  for (const EffortCase& tc : cases) {
+    ChatOptions co;
+    co.enable_thinking = tc.enable_thinking;
+    if (tc.effort) co.kwargs["reasoning_effort"] = tc.effort;
+    RenderedChat r;
+    err.clear();
+    const bool ok = q4.chat().render(user_says("hi"), {}, co, &r, &err);
+    const std::string want_sys = std::string("Reasoning effort is set to ") + tc.want_effort + ".";
+    const std::string want_tail = tc.want_in_reasoning ? "<|im_start|>assistant\n<think>"
+                                                       : "<|im_start|>assistant\n<think></think>";
+    check(ok && r.in_reasoning == tc.want_in_reasoning && r.text.find(want_sys) != std::string::npos &&
+              r.text.ends_with(want_tail),
+          std::string("official Qwen4 effort case (think=") + (tc.enable_thinking ? "1" : "0") +
+              ", effort=" + (tc.effort ? tc.effort : "<none>") + "): " + err);
+  }
+  {
+    ChatOptions bad;
+    bad.kwargs["reasoning_effort"] = "bogus";
+    RenderedChat r;
+    err.clear();
+    check(!q4.chat().render(user_says("hi"), {}, bad, &r, &err) && !err.empty(),
+          "official Qwen4 template still rejects unknown reasoning_effort strings");
+  }
+
+  // Tool-call and <|im_start|>tool\n round trip with tool_call_id reordering.
+  {
+    std::vector<ChatMessage> msgs = user_says("check");
+    ChatMessage asst;
+    asst.role = "assistant";
+    asst.reasoning = "plan";
+    asst.tool_calls = {{"c1", "get_time", {{"tz", "UTC"}}}, {"c2", "get_weather", {{"city", "Paris"}}}};
+    msgs.push_back(asst);
+    ChatMessage t2;
+    t2.role = "tool";
+    t2.tool_call_id = "c2";
+    t2.content = "sunny";
+    ChatMessage t1;
+    t1.role = "tool";
+    t1.tool_call_id = "c1";
+    t1.content = "12:00";
+    msgs.push_back(t2);
+    msgs.push_back(t1);
+    RenderedChat r;
+    err.clear();
+    require(q4.chat().render(msgs, tools, ChatOptions{}, &r, &err), err);
+    const size_t p1 = r.text.find("<|im_start|>tool\n12:00\n<|im_end|>\n");
+    const size_t p2 = r.text.find("<|im_start|>tool\nsunny\n<|im_end|>\n");
+    check(p1 != std::string::npos && p2 != std::string::npos && p1 < p2 &&
+              r.text.find("<think>plan</think><tool_call>\n<function=get_time>") != std::string::npos &&
+              r.text.find("</tool_call><tool_call>\n<function=get_weather>") != std::string::npos,
+          "official Qwen4 template renders compact think, adjacent calls, and reordered <|im_start|>tool\\n blocks");
+  }
+
+  // Compact reply parsing (0 newlines after </think>, adjacent </tool_call><tool_call>).
+  const std::vector<ojson> two_tools = {
+      tools[0],
+      ojson::parse(R"({"type": "function", "function": {"name": "get_weather",
+        "parameters": {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]}}})")};
+  {
+    RenderedChat r;
+    require(q4.chat().render(user_says("both?"), two_tools, ChatOptions{}, &r, &err), err);
+    check(r.in_reasoning, "official Qwen4 default prompt leaves <think> open");
+    auto p = q4.chat().parser(r, &two_tools);
+    const std::string reply_text =
+        "plan</think><tool_call>\n<function=get_time>\n<parameter=tz>\nUTC\n</parameter>\n</function>\n</tool_call>"
+        "<tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n</function>\n</tool_call>";
+    std::string got_r, got_c;
+    std::vector<std::string> got_calls;
+    for (const auto& evs : {p->feed(reply_text), p->finish()})
+      for (const auto& e : evs) {
+        if (e.kind == OutputEvent::kReasoning) got_r += e.text;
+        else if (e.kind == OutputEvent::kContent) got_c += e.text;
+        else if (e.kind == OutputEvent::kToolCall) got_calls.push_back(e.call.name);
+      }
+    check(got_r == "plan" && got_c.empty() && got_calls == std::vector<std::string>{"get_time", "get_weather"},
+          "compact </think> + adjacent </tool_call><tool_call> parse cleanly");
+  }
+
+  // Atomic special-token XGrammar across kAuto, kRequired (parallel on/off), kForced, JSON, and JSON+tools.
+  {
+    RenderedChat r;
+    require(q4.chat().render(user_says("go"), two_tools, ChatOptions{}, &r, &err), err);
+    Grammar& q4_g = q4.grammar();
+    auto append_text = [&](std::vector<int32_t>* dst, const std::string& s) {
+      for (int32_t id : q4_tok.encode(s, &client)) dst->push_back(id);
+    };
+    auto build_call = [&](const std::string& inner) {
+      std::vector<int32_t> v{call};
+      append_text(&v, inner);
+      v.push_back(call_end);
+      return v;
+    };
+    auto concat = [](std::initializer_list<std::vector<int32_t>> parts) {
+      std::vector<int32_t> out;
+      for (const auto& part : parts) out.insert(out.end(), part.begin(), part.end());
+      return out;
+    };
+    auto check_grammar = [&](const char* label, const ReplyRules& rr, const std::vector<ojson>& tlist,
+                             const std::vector<int32_t>& seq, bool want) {
+      const std::string gr = q4.chat().reply_grammar(tlist, rr, r);
+      require(!gr.empty(), std::string(label) + ": non-empty grammar");
+      std::string why;
+      auto m = q4_g.matcher(gr, &why);
+      require(m != nullptr, std::string(label) + ": compile failed: " + why);
+      bool ok = true;
+      for (int32_t id : seq) {
+        if (!m->accept(id)) {
+          ok = false;
+          break;
+        }
+      }
+      if (ok) ok = m->can_end();
+      check(ok == want, std::string("official Qwen4 atomic grammar ") + label);
+    };
+    std::vector<int32_t> plan_end;
+    append_text(&plan_end, "plan");
+    plan_end.push_back(think_end);
+    const auto call_time = build_call("\n<function=get_time>\n<parameter=tz>\nUTC\n</parameter>\n</function>\n");
+    const auto call_weather =
+        build_call("\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n</function>\n");
+    const auto plain_hi = q4_tok.encode("hello", &client);
+    const auto nl = q4_tok.encode("\n", &client);
+    const auto json_ok = q4_tok.encode(R"({"tz":"UTC"})", &client);
+    const auto spelled_call =
+        q4_tok.encode("<tool_call>\n<function=get_time>\n<parameter=tz>\nUTC\n</parameter>\n</function>\n</tool_call>",
+                      &client);
+
+    ReplyRules r_auto;
+    r_auto.tools = ReplyRules::kAuto;
+    check_grammar("kAuto: compact text", r_auto, two_tools, concat({plan_end, plain_hi}), true);
+    check_grammar("kAuto: compact atomic call", r_auto, two_tools, concat({plan_end, call_time}), true);
+    check_grammar("kAuto: adjacent atomic calls", r_auto, two_tools, concat({plan_end, call_time, call_weather}), true);
+    check_grammar("kAuto: rejects spelled-out <tool_call>", r_auto, two_tools, concat({plan_end, spelled_call}), false);
+
+    ReplyRules r_req;
+    r_req.tools = ReplyRules::kRequired;
+    check_grammar("kRequired: adjacent atomic calls", r_req, two_tools, concat({plan_end, call_time, call_weather}),
+                  true);
+    check_grammar("kRequired: rejects text only", r_req, two_tools, concat({plan_end, plain_hi}), false);
+
+    ReplyRules r_req_single = r_req;
+    r_req_single.parallel = false;
+    check_grammar("kRequired single: one atomic call", r_req_single, two_tools, concat({plan_end, call_time}), true);
+    check_grammar("kRequired single: rejects two adjacent calls", r_req_single, two_tools,
+                  concat({plan_end, call_time, call_weather}), false);
+
+    ReplyRules r_forced;
+    r_forced.tools = ReplyRules::kForced;
+    r_forced.forced = "get_time";
+    check_grammar("kForced: compact atomic call", r_forced, two_tools, concat({plan_end, call_time}), true);
+    check_grammar("kForced: rejects other tool", r_forced, two_tools, concat({plan_end, call_weather}), false);
+
+    ReplyRules r_json;
+    r_json.json = true;
+    r_json.schema = ojson::parse(
+        R"({"type":"object","properties":{"tz":{"type":"string"}},"required":["tz"],"additionalProperties":false})");
+    check_grammar("JSON: compact 0-newline after </think>", r_json, {}, concat({plan_end, json_ok}), true);
+    check_grammar("JSON: newline after </think>", r_json, {}, concat({plan_end, nl, json_ok}), true);
+
+    ReplyRules r_both = r_json;
+    r_both.tools = ReplyRules::kAuto;
+    r_both.parallel = true;
+    check_grammar("JSON+tools: compact JSON answer", r_both, two_tools, concat({plan_end, json_ok}), true);
+    check_grammar("JSON+tools: adjacent atomic calls", r_both, two_tools, concat({plan_end, call_time, call_weather}),
+                  true);
+    check_grammar("JSON+tools: newline atomic calls", r_both, two_tools,
+                  concat({plan_end, call_time, nl, call_weather}), true);
+    check_grammar("JSON+tools: rejects plain text", r_both, two_tools, concat({plan_end, plain_hi}), false);
+  }
+}
+
+void test_official_moe(const std::string& dir, const std::string& backend, bool fused) {
+  const std::string path = dir + "/qwen4exp_official_moe.gguf";
+  std::vector<int32_t> prompt;
+  for (int i = 0; i < 24; ++i) prompt.push_back((i * 37 + 11) % 250);
+  struct Trace {
+    std::vector<int32_t> tokens;
+    std::vector<std::vector<int32_t>> drafts;
+    std::vector<int32_t> accepted;
+    bool operator==(const Trace&) const = default;
+  };
+  for (const bool sampled : {false, true}) {
+    auto run = [&](bool draft, bool graphs, bool adapt) {
+      auto options = base_opts(backend, fused);
+      options.drafter = draft ? "mtp" : "none";
+      options.width = draft ? 3 : 0;
+      options.kv_method = "exact";
+      options.lookup = options.adaptive = false;
+      options.lookup_given = options.adaptive_given = true;
+      if (backend == "cuda") {
+        options.gpu_experts = 128;
+        options.backend_options += ",expert_path=cpu,expert_profile=0,qsa_host=0";
+        if (!adapt) options.backend_options += ",expert_adapt=0";
+        if (!graphs) options.backend_options += ",graphs=0";
+      }
+      Engine engine;
+      load_or_throw(engine, path, options, "official Qwen4 MoE");
+      Session session(&engine);
+      std::string error;
+      require(session.init(&error), error);
+      const auto* api = engine.api();
+      flyx_gen_params gen{};
+      gen.temperature = sampled ? .8f : 0.f;
+      gen.top_p = 1.f;
+      gen.seed = 4242;
+      flyx_round_result result{};
+      require(api->prefill(engine.prefill_plan(), session.seq(), prompt.data(), int(prompt.size()), &gen) == 0,
+              api->last_error());
+      require(api->read(session.seq(), &result) == 0 && result.n_tokens == 1, "read the MoE prompt anchor");
+      Trace trace;
+      trace.tokens.push_back(result.tokens[0]);
+      for (int i = 0, rounds = draft ? 6 : 24; i < rounds; ++i) {
+        require(api->launch(engine.round_plan(0), session.seq(), &gen) == 0, api->last_error());
+        require(api->read(session.seq(), &result) == 0, api->last_error());
+        require(!draft || result.n_drafts == 3, "the MoE MTP executed three draft steps");
+        trace.tokens.insert(trace.tokens.end(), result.tokens, result.tokens + result.n_tokens);
+        if (draft) {
+          trace.drafts.emplace_back(result.drafts, result.drafts + result.n_drafts);
+          trace.accepted.push_back(result.n_accepted);
+        }
+      }
+      if (backend == "cuda" && draft && graphs) {
+        flyx_graph_stats stats{};
+        require(api->graph_stats && api->graph_stats(session.seq(), &stats) == 0, "read SplitRound statistics");
+        check(stats.captured > 0 && stats.from_graph == 6 && stats.without_graph == 0,
+              "CPU cold experts in the Qwen4 MTP draft capture and replay split graphs");
+      }
+      return trace;
+    };
+    const auto plain = run(false, false, false).tokens;
+    for (bool adapt : {false, true}) {
+      if (adapt && backend != "cuda") continue;
+      const auto eager = run(true, false, adapt);
+      check(plain.size() >= eager.tokens.size() && std::equal(eager.tokens.begin(), eager.tokens.end(), plain.begin()),
+            "official Qwen4 MoE MTP reproduces plain decoding");
+      if (backend == "cuda")
+        check(run(true, true, adapt) == eager,
+              adapt ? "MTP split graphs with adaptation reproduce eager drafts, acceptance and output"
+                    : "MTP split graphs without adaptation reproduce eager drafts, acceptance and output");
+    }
+  }
 }
 
 void test_default_expert_prior(const std::string& dir) {
@@ -1419,10 +3027,15 @@ void test_default_expert_prior(const std::string& dir) {
 int main(int argc, char** argv) {
   if (argc < 2 || argc > 4) return 2;
   const std::string backend = argc >= 3 ? argv[2] : "cpu_ref";
-  if (argc == 4 && std::string(argv[3]) != "unfused") return 2;
+  const bool qsa_only = argc == 4 && std::string(argv[3]) == "qsa-layout";
+  if (argc == 4 && std::string(argv[3]) != "unfused" && !qsa_only) return 2;
   const bool fused = argc < 4;
   try {
     const std::string dir = argv[1];
+    if (qsa_only) {
+      test_qsa_layout_and_lag(dir, true);
+      return flyx::test::finish("qsa-layout");
+    }
     if (backend == "cpu_ref") test_default_expert_prior(dir);
     fixture(dir + "/qwen4exp_coder", false, backend, fused);
     fixture(dir + "/qwen4exp_parent", true, backend, fused);
@@ -1446,7 +3059,13 @@ int main(int argc, char** argv) {
     if (backend == "cuda") fixture(dir + "/qwen4exp_mmq", true, backend, fused, "", {}, "", -1, true, ",moe_mmq=0");
     test_qwen4(dir, backend, fused);
     test_qwen4_passes(dir, backend, fused);
+    if (backend == "cuda") {
+      test_qsa_layout_and_lag(dir, fused);
+      test_qsa_host(dir, fused);
+    }
     test_qwen4_family(dir, backend, fused);
+    test_qwen4_batch(dir, backend, fused);
+    test_official_moe(dir, backend, fused);
     if (backend == "cpu_ref") test_qwen4_chat(dir);
     test_drafters(dir, backend, fused);
     test_vision(dir, backend, fused);

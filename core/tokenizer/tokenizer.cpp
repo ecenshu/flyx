@@ -10,6 +10,7 @@
 #include <shared_mutex>
 
 #include "core/modelfile/modelfile.h"
+#include "core/resources/core_ledger.h"
 #include "utf8proc.h"
 
 namespace flyx {
@@ -345,11 +346,12 @@ bool Tokenizer::load(const ModelFile& file, std::string* err) {
   const auto& t = h["tokenizer"];
   const std::string pre = t.contains("pretokenizer") && t["pretokenizer"].is_string() ? t["pretokenizer"].get<std::string>() : "";
   const std::string normalizer = t.contains("normalizer") && t["normalizer"].is_string() ? t["normalizer"].get<std::string>() : "";
-  if ((pre != "qwen35" && pre != "qwen2" && pre != "minicpm5" && pre != "inkling2" && pre != "gpt-4o") ||
+  if ((pre != "qwen35" && pre != "qwen4" && pre != "qwen2" && pre != "minicpm5" && pre != "inkling2" &&
+       pre != "gpt-4o") ||
       (normalizer != "nfc" && normalizer != "none")) {
     // A pre-tokenizer splits text by its own expression: one read as another's would give other ids without a word.
     *err = "unsupported tokenizer pipeline (pre-tokenizer '" + pre + "', normalizer '" + normalizer +
-           "'; this build splits text as qwen35, qwen2, minicpm5, inkling2 or gpt-4o, with nfc or none)";
+           "'; this build splits text as qwen35, qwen4, qwen2, minicpm5, inkling2 or gpt-4o, with nfc or none)";
     return false;
   }
   ignore_merges_ = t.contains("ignore_merges") && t["ignore_merges"].is_boolean() && t["ignore_merges"].get<bool>();
@@ -593,7 +595,13 @@ void Tokenizer::encode_pieces(const std::vector<std::string_view>& pieces, std::
   }
 }
 
+// A text this long keeps a core busy for tens of milliseconds (a document's): its encoding holds a core of the
+// process's ledger, so under a CPU quota the backend's CPU pools give it up meanwhile (core_ledger.h).
+constexpr size_t kLeasedText = size_t(64) << 10;
+
 std::vector<int32_t> Tokenizer::encode(std::string_view text, const std::vector<TextSpan>* literal) const {
+  resources::CoreLedger::Lease core;
+  if (text.size() >= kLeasedText) core = resources::CoreLedger::process().lease();
   std::vector<int32_t> out;
   out.reserve(text.size() / 3 + 16);
   std::vector<std::string_view> pieces;

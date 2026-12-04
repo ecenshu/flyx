@@ -39,6 +39,10 @@ class Session {
   enum class InitFailure { kError, kBudget, kBackendOom };
   bool init(const plan::SessionPlan& plan, std::string* err, InitFailure* failure = nullptr);
   int capacity() const { return plan_.layout.max_ctx; }
+  // The rows a prefill pass of this session takes at most: the engine's passes, no wider than its sequence was made
+  // for (a request's plan widens them for the sessions made after it: Engine::plan_move).
+  int pass_rows() const;
+  int seq_rows() const { return seq_rows_; }  // the engine's prefill rows when its sequence was made (0: none)
   const flyx_seq_size& bytes() const { return plan_.size; }
   Engine* engine() const { return e_; }
   // Null where init failed (the engine had no room for the session, or seq_new failed) or was not called; a
@@ -224,6 +228,7 @@ class Session {
   void cut_checkpoints(int pos);
   // The state, its tokens and checkpoints gone: the session as new (a fresh prefill).
   void forget_state();
+  void release_leases(const flyx_seq_size& size);
   // Whether the state at `to`, a round tail from `from` (-1: none), serves a prompt of n tokens whose fresh prefill
   // starts its last pass at fresh_last (round_tail).
   static bool tail_serves(int from, int to, size_t n, int fresh_last);
@@ -236,6 +241,7 @@ class Session {
 
   Engine* e_;
   flyx_seq* seq_ = nullptr;
+  int seq_rows_ = 0;  // the engine's prefill rows when seq_ was made (0: none made)
   std::string init_error_;        // why init failed
   std::vector<int32_t> tokens_;   // every token this session's state has seen or emitted
   std::vector<interfaces::MediaSpan> media_;  // media spans within tokens_
@@ -252,7 +258,7 @@ class Session {
   bool needs_reset_ = false;  // device rewind(0) failed after an error; retry before next prepare
   RoundChooser rounds_;  // which round next; what the session has learned about its drafts
   plan::SessionPlan plan_;
-  Lease lease_, host_lease_;
+  Lease lease_, host_lease_, pageable_lease_;
   SnapshotStore* store_ = nullptr;
   uint64_t disk_tip_ = 0;       // latest capture on this sequence's still-unchanged execution path
   struct Ckpt {

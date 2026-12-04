@@ -74,8 +74,10 @@ inline const std::vector<int>& draft_tree_widths() {
   return w;
 }
 
+// A prefill plan of `rows` rows; `temporary`: with row buffers of its own (flyx_program::temporary, a prefill loan's),
+// the load's shared ones and width left as they are.
 int lower_prefill(const flyx_backend_api* api, flyx_bmodel* bm, const interfaces::Model& model, int rows,
-                  flyx_plan** out);
+                  flyx_plan** out, bool temporary = false);
 
 // The prefill plan and the round plans: plain decoding and, for every drafter,
 // the draft counts the model names for it (Model::draft_widths), or with
@@ -91,5 +93,9 @@ int lower_prefill(const flyx_backend_api* api, flyx_bmodel* bm, const interfaces
 // memory fails the build instead (the load gives memory back and builds again).
 bool build(const flyx_backend_api* api, flyx_bmodel* bm, const interfaces::Model& model, int prefill_chunk,
            int fixed_width, bool given, bool draft_trees, Plans* out, std::string* err, bool adaptive = true);
+
+// Expected verify rows per decode round (drafts + 1) for backend cold-path pricing, matching build()'s width and
+// tree-only drafter pinning rules.  Returns 1 for plain decoding, fixed_width == 0, or models with no drafters.
+int expected_round_rows(const interfaces::Model& model, bool speculative, int fixed_width, bool adaptive);
 
 }  // namespace flyx::plan

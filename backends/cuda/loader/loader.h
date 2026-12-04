@@ -44,6 +44,19 @@ struct LoadStaging {
 // Target quantization applied on the fly during WeightLoader::lin_stack_quant for drafter linears.
 enum class DraftQuant { kNone, kNvfp4, kQ8 };
 
+inline bool linear_stack_compatible(const flyx_weight& a, const flyx_weight& b, bool packed_blocks) {
+  const auto& x = *a.t;
+  const auto& y = *b.t;
+  if (x.ndim != 2 || y.ndim != 2 || x.shape[1] != y.shape[1]) return false;
+  auto fp4 = [](int type) { return type == FLYX_DT_NVFP4 || type == FLYX_DT_GGML_NVFP4; };
+  if (fp4(x.dtype) != fp4(y.dtype)) return false;
+  const bool px = packed_blocks && blocks_supported(x.dtype, int(x.shape[1]));
+  const bool py = packed_blocks && blocks_supported(y.dtype, int(y.shape[1]));
+  return px == py && (!px || a.activations == b.activations);
+}
+
+DraftQuant resolve_hc_quant(const flyx_model_desc& d, const std::vector<char>& draft, const BackendOptions& options);
+
 // What drafter linears hold once uploaded, for the active-precision report (flyx_bmodel::active_draft_weights):
 // "nvfp4" (NVFP4 planes), "q8" (Q8_0 blocks, made at load or kept from the file) or "exact" (the file's own
 // precision: bf16, or GGML blocks of another type kept as they are), whichever most of `lins` hold; "" when none
@@ -119,7 +132,8 @@ class WeightLoader {
   // of neighbouring tensors of one block type, each run one matrix, on the shared input).
   Lin lin_stack(const std::vector<int>& ws, int* rows_out = nullptr, const std::vector<RowOrder>& orders = {});
   // A 3D stacked MoE expert weight [E, N, K] (NVFP4 with optional per-expert scale2, packed GGML blocks, or bf16).
-  ExpertMat expert_mat(int w, int hot, bool mapped, std::shared_ptr<ColdMatrix>& cold, size_t layer_max_stride = 0);
+  ExpertMat expert_mat(int w, int hot, bool mapped, std::shared_ptr<ColdMatrix>& cold, bool pinned_archive = true,
+                       size_t layer_max_stride = 0);
   // Drafter linear with zero-spike GPU streaming quantization directly into NVFP4 or Q8_0 when requested.
   Lin lin_quant(int w, DraftQuant q) { return lin_stack_quant({w}, q); }
   Lin lin_stack_quant(const std::vector<int>& ws, DraftQuant q, int* rows_out = nullptr,

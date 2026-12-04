@@ -779,6 +779,13 @@ int cmd_bench_prompts(const Args& a) {
       const int at = u.prompt_tokens + u.new_tokens;
       for (size_t k = 0; k < e->widths().size(); ++k) learned.push_back(costs->cost(k, at));
     }
+    // The plan chooser's shadow record of this prompt (null: none, or not this prompt's).
+    nlohmann::json plan = nullptr;
+    if (const PlanShadow* sh = e->plan_shadow()) {
+      const PlanRecord r = sh->last();
+      if (r.present && r.outputs == u.new_tokens && r.prompt_start + r.prompt_rows == u.prompt_tokens)
+        plan = nlohmann::json::parse(plan_record_json(r), nullptr, false);
+    }
     lines.push_back(nlohmann::json{{"i", i},
                                    {"prompt_tokens", u.prompt_tokens},
                                    {"prefill_ms", u.prefill_ms},
@@ -792,6 +799,7 @@ int cmd_bench_prompts(const Args& a) {
                                    {"round_accepted", res.round_accepted},
                                    {"lookup_rounds", res.lookup_rounds},
                                    {"round_ms_learned", learned},
+                                   {"plan", plan},
                                    {"plan_changes", plan_changes_since(*e, epoch)},
                                    {"finish", finish_reason},
                                    {"prompt_ids", gen.prompt},
@@ -998,10 +1006,12 @@ int run_command(int argc, char** argv) {
     EngineOptions files_only;
     files_only.speculative = false;
     files_only.vision = false;
+    files_only.shards = a.engine.shards;
     if (!apps::fetch_named(&a.model, engine ? &a.engine : &files_only, &err)) {
       std::fprintf(stderr, "error: %s\n", err.c_str());
       return 1;
     }
+    if (!engine) a.engine.shards = files_only.shards;
   }
   if (a.cmd == "run") return cmd_run(a);
   if (a.cmd == "chat") return cmd_chat(a);

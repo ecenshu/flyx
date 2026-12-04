@@ -408,11 +408,13 @@ void tokenizer(const json& meta, const RawTokenizer& raw, ModelFile::Contents* o
   const std::string pre = meta.value("tokenizer.ggml.pre", "");
   const bool is_inkling2 = pre == "inkling2";
   const bool is_gpt4o = pre == "gpt-4o";
-  out->header["tokenizer"] = {{"pretokenizer", pre},
-                              {"normalizer", meta.value("tokenizer.ggml.normalizer.nfc", !(is_inkling2 || is_gpt4o)) ? "nfc" : "none"},
-                              {"ignore_merges", meta.value("tokenizer.ggml.ignore_merges", is_inkling2)},
-                              {"n_tokens", n},
-                              {"n_merges", n_merges}};
+  const bool is_qwen4 = pre == "qwen4";
+  out->header["tokenizer"] = {
+      {"pretokenizer", pre},
+      {"normalizer", meta.value("tokenizer.ggml.normalizer.nfc", !(is_inkling2 || is_gpt4o || is_qwen4)) ? "nfc" : "none"},
+      {"ignore_merges", meta.value("tokenizer.ggml.ignore_merges", is_inkling2 || is_qwen4)},
+      {"n_tokens", n},
+      {"n_merges", n_merges}};
   add_blob(out, "tokenizer.added", added.dump());
 
   // Where generation ends: the ids the file names, and ChatML's turn end and
@@ -732,15 +734,16 @@ bool map_file(const std::string& path, const PathAllowFn& allow_path, const std:
 
 // Adds a file's tensors to the model's.  A tensor of a name the model has already is refused, but one of the first
 // `replaceable` (the numbered files') takes the place of `from`'s where `replaces` (an extra shard of one tensor, as
-// llama.cpp lets its PLE-only file replace the model's table and nothing another extra file holds).  The number of
-// tensors that were new.
+// llama.cpp lets its PLE-only file replace the model's table and nothing another extra file holds).  Once an extra
+// shard replaces a slot, that slot belongs to the extra shard and a second extra shard cannot replace it again.
+// Returns the number of tensors that were new.
 int merge_tensors(ModelFile::Contents* into, ModelFile::Contents&& from, bool replaces, size_t replaceable,
-                  const std::string& file) {
+                  std::set<size_t>* overridden, const std::string& file) {
   int added = 0;
   for (size_t i = 0; i < from.names.size(); ++i) {
     const auto it = into->index.find(from.names[i]);
     if (it != into->index.end()) {
-      if (!replaces || it->second >= replaceable)
+      if (!replaces || it->second >= replaceable || (overridden && !overridden->insert(it->second).second))
         invalid("tensor " + from.names[i] + " is in " + file + " and in another file of the model");
       into->tensors[it->second] = from.tensors[i];
       continue;
@@ -868,12 +871,14 @@ void read_gguf_files(std::vector<std::unique_ptr<os::MappedFile>>* maps, const s
       ++skipped;
       continue;
     }
-    found += merge_tensors(&result, std::move(part), false, 0, numbered[size_t(i)]);
+    found += merge_tensors(&result, std::move(part), false, 0, nullptr, numbered[size_t(i)]);
   }
   const size_t model_tensors = result.tensors.size();
+  std::set<size_t> overridden;
   int given = 0;  // tensors the extra files add
   for (size_t e = 0; e < extras.size(); ++e)
-    given += merge_tensors(&result, std::move(extras[e]), extras[e].names.size() == 1, model_tensors, extra_paths[e]);
+    given += merge_tensors(&result, std::move(extras[e]), extras[e].names.size() == 1, model_tensors, &overridden,
+                           extra_paths[e]);
   if (skipped) {
     if (expected_tensors < 0 || skipped > int(replaced.size()) || found + given != expected_tensors)
       invalid("incomplete split GGUF: " + std::to_string(skipped) + " of its files missing or skipped, " +

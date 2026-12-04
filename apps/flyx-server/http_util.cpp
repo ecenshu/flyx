@@ -20,6 +20,7 @@
 #include "apps/flyx-server/server.h"
 #include "core/hub/sha256.h"
 #include "core/os/path.h"
+#include "core/resources/core_ledger.h"
 #if defined(_WIN32)
 #include <winioctl.h>
 #endif
@@ -93,10 +94,10 @@ bool read_optional_string(const ojson& body, const char* key, std::string* value
 bool read_reasoning_effort(const ojson& v, const char* field, ojson* effort, ojson* request_kwargs, std::string* err) {
   if (!v.is_string()) return *err = std::string(field) + " must be a string", false;
   const std::string s = v.get<std::string>();
-  if (s != "none" && s != "minimal" && s != "low" && s != "medium" && s != "high" && s != "xhigh" && s != "max")
-    return *err = std::string(field) + " must be none, minimal, low, medium, high, xhigh, or max", false;
+  if (s != "none" && s != "off" && s != "minimal" && s != "low" && s != "medium" && s != "high" && s != "xhigh" &&
+      s != "max")
+    return *err = std::string(field) + " must be none, off, minimal, low, medium, high, xhigh, or max", false;
   if (effort) *effort = s;
-  (*request_kwargs)["enable_thinking"] = s != "none";
   (*request_kwargs)["reasoning_effort"] = s;
   return true;
 }
@@ -963,6 +964,14 @@ bool serving(Server* s, httplib::Response& res, ModelHost::Served* out, bool ant
   return false;
 }
 
+namespace {
+thread_local flyx::resources::CoreLedger::Lease g_request_core;
+}  // namespace
+
+void acquire_request_core() { g_request_core = flyx::resources::CoreLedger::process().lease(); }
+
+void release_request_core() { g_request_core.release(); }
+
 bool admit_job(Server* s, httplib::Response& res, Request in, const char* api, const char* id_prefix, bool stream,
                const ojson& body, RequestLog::Arrival arrival, bool anthropic, bool set_response_id,
                const std::function<void(httplib::Response&, const JobEvent&)>& on_refused, AdmittedJob* out) {
@@ -995,6 +1004,8 @@ bool admit_job(Server* s, httplib::Response& res, Request in, const char* api, c
     else send_openai_error(res, status, err, status == 503 ? "server_error" : "invalid_request_error");
     return false;
   }
+  // Body read/parse/submission is done; release any leased CPU core before waiting on the scheduler.
+  release_request_core();
   JobEvent refused;
   if (!out->job->wait_start(&refused, kStartWaitMs)) {
     on_refused(res, refused);
@@ -1006,6 +1017,7 @@ bool admit_job(Server* s, httplib::Response& res, Request in, const char* api, c
 
 JobEvent collect_events(const std::shared_ptr<Job>& job, const httplib::Request& req, Recording* rec,
                         const std::function<void(JobEvent&)>& consume) {
+  release_request_core();
   using Clock = std::chrono::steady_clock;
   constexpr auto interval = std::chrono::milliseconds(500);
   auto check_at = Clock::now() + interval;

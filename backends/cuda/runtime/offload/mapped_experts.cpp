@@ -2,12 +2,13 @@
 #include "backends/cuda/runtime/offload/mapped_experts.h"
 
 #include "backends/cuda/regions/layers.h"
-#include "backends/cuda/runtime/offload/cpu_budget.h"
 #include "backends/cuda/runtime/offload/cpu_gate_up.h"
 #include "backends/cuda/runtime/offload/hybrid_cache.h"
 #include "core/interfaces/atomic_file.h"
 
 #include <algorithm>
+#include <numeric>
+#include <optional>
 #include <chrono>
 #include <cmath>
 #include <fstream>
@@ -91,8 +92,8 @@ void MappedExpertPair::PromptPlane::upload(cudaStream_t stream) const {
   }
 }
 
-void ExpertAddressSpace::init_prefill(flyx_bmodel* model, const std::array<size_t, 2>& slots) {
-  std::array<uint8_t*, 2> backing{};
+void ExpertAddressSpace::init_prefill(flyx_bmodel* model, const std::array<size_t, 3>& slots) {
+  std::array<uint8_t*, 3> backing{};
   for (size_t i = 0; i < slots.size(); ++i) {
     backing[i] = static_cast<uint8_t*>(expert_pages(slots[i], slots[i], &prefill_backing_[i]));
     if (backing[i]) model->bytes = size_add(model->bytes, slots[i]);
@@ -103,7 +104,7 @@ void ExpertAddressSpace::init_prefill(flyx_bmodel* model, const std::array<size_
     for (int k = 0; k < 3; ++k) {
       if (k == 1 && !pair.separate) continue;
       auto& projection = k == 0 ? pair.gate : k == 1 ? pair.up : pair.down;
-      const size_t i = size_t(prompt_slot(pair.separate, k));
+      const size_t i = size_t(prompt_slot(pair.separate, k, slots[2] != 0));
       auto& mat = projection.prompt = projection.mat;
       size_t first = 0;
       auto bind = [&](auto& ptr, size_t bytes, size_t index) {
@@ -140,6 +141,30 @@ void ExpertAddressSpace::init_prefill(flyx_bmodel* model, const std::array<size_
   }
 }
 
+void ExpertAddressSpace::hold_prefill(const MoeBlock& f, cudaStream_t stream) {
+  release_prefill();
+  const bool separate = f.mapped->separate;
+  if (separate && !prefill_ring_.capacity(2)) return;
+  PrefillHold hold;
+  hold.pipe = std::make_unique<StagingRing<3>::Pipeline>(prefill_ring_, stream);
+  hold.pair = f.mapped;
+  for (int k = 0; k < 3; ++k) {
+    if (k == 1 && !separate) continue;
+    const auto& projection = k == 0 ? f.mapped->gate : k == 1 ? f.mapped->up : f.mapped->down;
+    hold.pipe->enqueue_with(size_t(prompt_slot(separate, k, true)), [&](uint8_t*, size_t, cudaStream_t copy) {
+      for (const auto& plane : projection.planes) plane.upload(copy);
+    });
+  }
+  hold_ = std::move(hold);
+}
+
+void ExpertAddressSpace::release_prefill() {
+  if (hold_.pipe)
+    for (size_t i = 0; i < 3; ++i)
+      if (hold_.pipe->pending(i)) hold_.pipe->release(i);
+  hold_ = {};
+}
+
 void ExpertAddressSpace::prefill(const Pass& ps, const MoeBlock& f, const MoeScratch* sc, float* out, bool accumulate,
                                  bool fused) {
   const auto& b = ps.v.b;
@@ -147,15 +172,24 @@ void ExpertAddressSpace::prefill(const Pass& ps, const MoeBlock& f, const MoeScr
   const int H = f.hidden, I = f.inter, K = f.top_k, R = ps.rows;
   const bool separate = f.mapped->separate;
   int grouped = 0;
+  // A layer-major pass's sub-pass (hold_prefill): the projections already staged for the node, the slots released
+  // after the last sub-pass's use.
+  const bool held = hold_.pair == f.mapped && hold_.pipe && ps.sub >= 0;
   for (int k = 0; k < 3; ++k) {
     if (k == 1 && !separate) continue;
     const auto& projection = k == 0 ? f.mapped->gate : k == 1 ? f.mapped->up : f.mapped->down;
+    const size_t slot = size_t(prompt_slot(separate, k, prefill_ring_.capacity(2) != 0));
     const auto& mat = projection.prompt;
-    StagingRing<2>::Lease lease(prefill_ring_, size_t(prompt_slot(separate, k)), launch.st,
-                                [&](uint8_t*, size_t, cudaStream_t copy) {
-                                  for (const auto& plane : projection.planes) plane.upload(copy);
-                                });
-    lease.wait();
+    std::optional<StagingRing<3>::Lease> lease;
+    if (held) {
+      if (!hold_.waited[slot]) hold_.pipe->wait(slot);
+      hold_.waited[slot] = true;
+    } else {
+      lease.emplace(prefill_ring_, slot, launch.st, [&](uint8_t*, size_t, cudaStream_t copy) {
+        for (const auto& plane : projection.planes) plane.upload(copy);
+      });
+      lease->wait();
+    }
     if (k < 2 && separate) {
       // moe_layer's: each projection writes I raw rows of its own dtype into one half of [R, K, 2I], then SwiGLU.
       grouped = moe_gate_up(b.h, H, mat, b.moe_idx, R, K, I, H, 0, 0, false, b.moe_gu + (k ? I : 0), 2 * I, sc, launch);
@@ -163,11 +197,14 @@ void ExpertAddressSpace::prefill(const Pass& ps, const MoeBlock& f, const MoeScr
     } else if (!k) {
       grouped = moe_gate_up(b.h, H, mat, b.moe_idx, R, K, I, H, f.situ_beta, f.situ_linear_beta, fused,
                             fused ? b.moe_act : b.moe_gu, fused ? I : 2 * I, sc, launch);
-      if (!fused) situ_rows(b.moe_gu, 2 * I, I, f.situ_beta, f.situ_linear_beta, b.moe_act, I, R * K, launch.st);
+      if (!fused)
+        situ_rows(b.moe_gu, 2 * I, I, f.situ_beta, f.situ_linear_beta, b.moe_act, I, R * K, launch.st,
+                  moe_situ_exact(launch, R, mat));
     } else {
       moe_down(b.moe_act, I, mat, b.moe_idx, b.moe_w, R, K, H, I, out, H, accumulate, sc, launch, nullptr, grouped);
     }
-    lease.release();
+    if (lease) lease->release();
+    else if (ps.sub + 1 == ps.subs && hold_.pipe->pending(slot)) hold_.pipe->release(slot);
   }
 }
 
@@ -209,6 +246,7 @@ void ExpertAddressSpace::attach(flyx_bmodel* model, MoeBlock& block, int gate, i
     throw std::logic_error("a mapped layer's gate with two separately stored ups");
   auto [it, added] = histograms_.try_emplace({gate, down}, n);
   auto& h = it->second;
+  h.planned = resident;
   if (added) {
     profiles_enabled_ = model->opt.expert_adapt && model->opt.expert_profile != "0";
     if (profiles_enabled_) {
@@ -303,27 +341,36 @@ void ExpertAddressSpace::publish_residency(std::pair<int, int> pair, Histogram& 
   if (!h.cpu_ok) return;
   for (const auto& layer : pairs_)
     if (layer.weights == pair) {
-      for (size_t slot = 0; slot < resident.size(); ++slot) resident[slot] = cpu_readable(layer, slot) ? 1 : 0;
+      for (size_t slot = 0; slot < resident.size(); ++slot) resident[slot] = cpu_readable(layer, slot, false) ? 1 : 0;
       CK(cudaMemcpy(h.cpu_ok, resident.data(), resident.size(), cudaMemcpyHostToDevice));
+      if (h.cpu_ok_down) {
+        for (size_t slot = 0; slot < resident.size(); ++slot) resident[slot] = cpu_readable(layer, slot, true) ? 1 : 0;
+        CK(cudaMemcpy(h.cpu_ok_down, resident.data(), resident.size(), cudaMemcpyHostToDevice));
+      }
     }
 }
 
-// Every page of the expert's gate|up payload is host memory the CPU's workers may read, and so are its block scales
-// (their mapped pages, or the host copy of a plane in device memory).
-bool ExpertAddressSpace::cpu_readable(const MappedExpertPair& layer, size_t slot) const {
-  const ExpertMat& g = layer.gate.mat;
-  const auto* scales = reinterpret_cast<const uint8_t*>(g.blk.scales);
-  bool payload = false, scale = layer.cpu_scales && layer.cpu_scales != g.blk.scales;
-  for (const auto& plane : planes_) {
-    if (plane.data != g.blk.data && plane.data != scales) continue;
-    if (plane.data == scales && scale) continue;  // the host copy
-    if (plane.hot.empty() || !plane.host_reads) return false;
-    const size_t first = slot * plane.stride / granule_, last = ((slot + 1) * plane.stride - 1) / granule_;
-    for (size_t p = first; p <= last; ++p)
-      if (plane.hot[p]) return false;
-    (plane.data == scales ? scale : payload) = true;
-  }
-  return payload && scale && layer.cpu_scales;
+// Every page of the expert's gate|up (and down when whole_pair) payload is host memory the CPU's workers may read,
+// and so are its block scales (their mapped pages, or the host copy of a plane in device memory).
+bool ExpertAddressSpace::cpu_readable(const MappedExpertPair& layer, size_t slot, bool whole_pair) const {
+  auto mat_readable = [&](const ExpertMat& mat, const void* cpu_scales) {
+    const uint8_t* data = mat.packed() ? mat.blk.data : mat.q;
+    const auto* scales = mat.packed() ? reinterpret_cast<const uint8_t*>(mat.blk.scales) : mat.s;
+    bool payload = false, scale = cpu_scales && cpu_scales != static_cast<const void*>(scales);
+    for (const auto& plane : planes_) {
+      if (plane.data != data && plane.data != scales) continue;
+      if (plane.data == scales && scale) continue;  // the host copy
+      if (plane.hot.empty() || !plane.host_reads) return false;
+      const size_t first = slot * plane.stride / granule_, last = ((slot + 1) * plane.stride - 1) / granule_;
+      for (size_t p = first; p <= last; ++p)
+        if (plane.hot[p]) return false;
+      (plane.data == scales ? scale : payload) = true;
+    }
+    return payload && scale && cpu_scales;
+  };
+  return mat_readable(layer.gate.mat, layer.cpu_scales) &&
+         (!layer.separate || mat_readable(layer.up.mat, layer.up_cpu_scales)) &&
+         (!whole_pair || (layer.hybrid_down && mat_readable(layer.down.mat, layer.down_cpu_scales)));
 }
 
 // plan_lowered serializes writers with the model graph mutex. A sequence freezes its row capacity
@@ -436,10 +483,26 @@ void ExpertAddressSpace::count_resident(size_t routes) {
 }
 // Base placement keeps the device counters until its next observation.
 // Record only the increment since the last request; a prefix-only turn can leave both counters intact.
-bool ExpertAddressSpace::record_decode(Histogram& h) {
+bool ExpertAddressSpace::record_decode(std::pair<int, int> pair, Histogram& h) {
   bool changed = false;
+  // The CPU path's residents for the same routes: the layer's planned count, first by heat (else the prior).
+  std::vector<char> cpu_hot(h.decode.size(), 0);
+  if (h.planned > 0) {
+    const bool heated = std::any_of(h.heat.begin(), h.heat.end(), [](uint64_t v) { return v != 0; });
+    std::vector<int> order(h.decode.size());
+    std::iota(order.begin(), order.end(), 0);
+    auto score = [&](int e) -> uint64_t {
+      return heated ? h.heat[size_t(e)] : size_t(e) < h.prior.size() ? uint64_t(h.prior[size_t(e)]) : 0;
+    };
+    std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return score(a) > score(b); });
+    for (int k = 0; k < std::min<int>(h.planned, int(order.size())); ++k) cpu_hot[size_t(order[size_t(k)])] = 1;
+  }
   for (size_t i = 0; i < h.decode.size(); ++i) {
     const uint32_t delta = h.decode[i] - h.recorded[i];
+    // A user request's decode routes as the placement served them (decode_counts: the plan chooser's).
+    decode_routes_ += delta;
+    if (delta && !resident(pair, h.order.slot[i])) decode_cold_ += delta;
+    if (delta && h.planned > 0 && !cpu_hot[i]) decode_cpu_cold_ += delta;
     h.heat[i] = add_routes(h.heat[i], delta);
     h.unsaved[i] = add_routes(h.unsaved[i], delta);
     changed |= delta != 0;
@@ -457,7 +520,7 @@ void ExpertAddressSpace::observe(bool between_requests) {
     CK(cudaMemcpy(h.order.counts.data(), h.device, n * sizeof(uint32_t), cudaMemcpyDeviceToHost));
     CK(cudaMemcpy(h.decode.data(), h.device + n, n * sizeof(uint32_t), cudaMemcpyDeviceToHost));
     CK(cudaMemset(h.device, 0, 2 * n * sizeof(uint32_t)));
-    if (user_started_) record_decode(h);
+    if (user_started_) record_decode(pair, h);
     std::fill(h.recorded.begin(), h.recorded.end(), 0);
     uint64_t count = 0, cold = 0;
     for (size_t i = 0; i < n; ++i) {
@@ -768,10 +831,17 @@ void ExpertAddressSpace::promote(Placement mode, double rows) {
     for (auto& [pair, h] : histograms_) publish_residency(pair, h);
     CK(cudaStreamSynchronize(nullptr));
   }
+  if (exchanged || swapped)
+    for (auto& plane : planes_) plane.lent_pages.clear();
   // Neither a cached slot frequency nor a startup calibration round describes verification of
   // a user reply. Keep the loader's verification gather choice until the warm placement has served real rows;
   // single-row gather flags still track the updated residency.
-  if (mode != Placement::Load) select_gather(warm_start_ && !observed_rows_);
+  if (mode != Placement::Load) {
+    select_gather(warm_start_ && !observed_rows_);
+    // what a switch's re-placement would take (switch_counts)
+    redistribute_seconds_ += std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
+    redistributed_ += exchanged;
+  }
   if (verbose_ && priced)
     std::fprintf(stderr,
                  "flyx-cuda: redistributed %zu expert pages %s in %.1f ms, %.1f MB of experts swapped in %.1f of them: "
@@ -991,6 +1061,49 @@ std::map<int, std::pair<int, int>> ExpertAddressSpace::split_at(int experts) con
   return hot;
 }
 
+int ExpertAddressSpace::cold_routes(int rows, double* out, int n_out) {
+  std::lock_guard lock(mutex_);  // the scores are written under it (observe, promote)
+  if (histograms_.empty() || split_.empty() || n_out <= 0 || rows <= 0) return 0;
+  int most = 0;
+  for (const auto& g : split_) most = std::max(most, g.experts);
+  const int n = std::min(n_out, most + 1);
+  // Each mapped layer's experts in the placement's order (its scores, most first): tail[k], the experts past the k
+  // first that `rows` rows route to, each expert taken by a row as often as top_k times its share of the scores (no
+  // score yet: an even share).
+  struct Layer {
+    std::vector<double> tail;
+    int visits = 0;  // a token's visits of the layer (a program can visit one layer's weights twice)
+  };
+  std::map<int, Layer> layers;  // by its gate|up weight, split_at's key
+  for (const auto& mapped : pairs_) ++layers[mapped.weights.first].visits;
+  for (const auto& [pair, h] : histograms_) {
+    std::vector<uint64_t> scores(h.order.scores.begin(), h.order.scores.end());
+    std::sort(scores.begin(), scores.end(), std::greater<>());
+    const size_t e = scores.size();
+    double total = 0;
+    for (const uint64_t v : scores) total += double(v);
+    Layer& l = layers[pair.first];
+    l.tail.assign(e + 1, 0.0);
+    for (size_t k = e; k-- > 0;) {
+      const double share = total > 0 ? double(scores[k]) / total : 1.0 / double(e);
+      const double taken = std::min(1.0, double(h.top_k) * share);  // a row's chance to route to this expert
+      l.tail[k] = l.tail[k + 1] + (rows == 1 ? taken : 1.0 - std::pow(1.0 - taken, double(rows)));
+    }
+  }
+  for (int experts = 0; experts < n; ++experts) {
+    const auto hot = split_at(experts);
+    double routes = 0;
+    for (const auto& [gate, l] : layers) {
+      if (l.tail.empty()) continue;
+      const auto it = hot.find(gate);
+      const int top = int(l.tail.size()) - 1, kept = it == hot.end() ? top : std::clamp(it->second.first, 0, top);
+      routes += double(l.visits) * l.tail[size_t(kept)];
+    }
+    out[experts] = routes;
+  }
+  return n;
+}
+
 int ExpertAddressSpace::set_resident(flyx_bmodel* model, int experts, flyx_residency_cost* out) {
   const auto started = std::chrono::steady_clock::now();
   std::unique_lock pages(pages_mu_);
@@ -998,7 +1111,7 @@ int ExpertAddressSpace::set_resident(flyx_bmodel* model, int experts, flyx_resid
   // Never with residency changes off (no scratch page: expert_adapt=0) or after pages failed; only at quiescence: an
   // open request's rounds read the pages (request_boundary counts them).
   if (failed_ || !scratch_) return 2;
-  if (requests_ != 0) return 1;
+  if (requests_ != 0 && !(requests_ == 1 && prefill_barrier_.load(std::memory_order_acquire))) return 1;
   if (experts < 0) return 0;  // asked only (set_expert_residency's -1): a change would run now
   CK(cudaDeviceSynchronize());  // what idle sessions still have queued drains before a backing moves
   struct Quiet {  // the CPU's workers leave the pages alone meanwhile (as promote's)
@@ -1064,42 +1177,65 @@ int ExpertAddressSpace::set_resident(flyx_bmodel* model, int experts, flyx_resid
             scores.resize(h.order.id.size());
             for (size_t slot = 0; slot < scores.size(); ++slot) scores[slot] += h.order.scores[h.order.id[slot]];
           }
-        std::vector<std::pair<double, size_t>> pages_by;  // (demand, page) of the side that moves
         const bool shrink = target < have;
-        for (size_t pg = 0; pg < plane.hot.size(); ++pg) {
-          if (bool(plane.hot[pg]) != shrink) continue;
-          const size_t start = pg * granule_, end = std::min(start + granule_, scores.size() * plane.stride);
-          double demand = 0;
-          if (plane.is_scale) {
-            double peak = 0;
-            for (size_t offset = start; offset < end;) {
-              const size_t e = offset / plane.stride;
-              peak = std::max(peak, double(scores[e]));
-              offset = std::min(end, (e + 1) * plane.stride);
-            }
-            demand = peak * double(granule_);
-          } else {
-            for (size_t offset = start; offset < end;) {
-              const size_t e = offset / plane.stride;
-              const size_t next = std::min(end, (e + 1) * plane.stride);
-              demand += double(scores[e]) * double(next - offset);
-              offset = next;
+        const size_t n = shrink ? have - target : target - have;
+        std::vector<std::pair<size_t, bool>> chosen;  // (page, came from plane.lent_pages LIFO)
+        chosen.reserve(n);
+        std::vector<uint8_t> queued(plane.hot.size(), 0);
+        if (!shrink && !plane.lent_pages.empty()) {
+          // Drop any stale entries already resident while preserving LIFO eviction order.
+          plane.lent_pages.erase(std::remove_if(plane.lent_pages.begin(), plane.lent_pages.end(),
+                                                [&](size_t pg) { return pg >= plane.hot.size() || plane.hot[pg] != 0; }),
+                                 plane.lent_pages.end());
+          for (auto it = plane.lent_pages.rbegin(); it != plane.lent_pages.rend() && chosen.size() < n; ++it) {
+            if (!queued[*it]) {
+              queued[*it] = 1;
+              chosen.emplace_back(*it, true);
             }
           }
-          pages_by.emplace_back(demand, pg);
         }
-        // Shrink: the coldest device pages leave (ties from the tail so cold-start planes stay prefix-aligned);
-        // grow: the hottest host pages come (ties from the front).
-        std::sort(pages_by.begin(), pages_by.end(), [shrink](const auto& a, const auto& b) {
-          if (a.first != b.first) return shrink ? a.first < b.first : a.first > b.first;
-          return shrink ? a.second > b.second : a.second < b.second;
-        });
-        const size_t n = shrink ? have - target : target - have;
-        for (size_t k = 0; k < n && k < pages_by.size(); ++k) {
-          const size_t pg = pages_by[k].second;
+        if (chosen.size() < n) {
+          std::vector<std::pair<double, size_t>> pages_by;  // (demand, page) of the side that moves
+          for (size_t pg = 0; pg < plane.hot.size(); ++pg) {
+            if (bool(plane.hot[pg]) != shrink || queued[pg]) continue;
+            const size_t start = pg * granule_, end = std::min(start + granule_, scores.size() * plane.stride);
+            double demand = 0;
+            if (plane.is_scale) {
+              double peak = 0;
+              for (size_t offset = start; offset < end;) {
+                const size_t e = offset / plane.stride;
+                peak = std::max(peak, double(scores[e]));
+                offset = std::min(end, (e + 1) * plane.stride);
+              }
+              demand = peak * double(granule_);
+            } else {
+              for (size_t offset = start; offset < end;) {
+                const size_t e = offset / plane.stride;
+                const size_t next = std::min(end, (e + 1) * plane.stride);
+                demand += double(scores[e]) * double(next - offset);
+                offset = next;
+              }
+            }
+            pages_by.emplace_back(demand, pg);
+          }
+          // Shrink: the coldest device pages leave (ties from the tail so cold-start planes stay prefix-aligned);
+          // grow: the hottest remaining host pages come (ties from the front).
+          std::sort(pages_by.begin(), pages_by.end(), [shrink](const auto& a, const auto& b) {
+            if (a.first != b.first) return shrink ? a.first < b.first : a.first > b.first;
+            return shrink ? a.second > b.second : a.second < b.second;
+          });
+          for (size_t k = 0; k < pages_by.size() && chosen.size() < n; ++k)
+            chosen.emplace_back(pages_by[k].second, false);
+        }
+        for (const auto& [pg, from_lent] : chosen) {
           moving = {&plane, pg};
-          relocate_expert_page(plane.memory, pg, !shrink);
+          relocate_expert_page(plane.memory, pg, !shrink, &model->lent_pages);
           plane.hot[pg] = shrink ? 0 : 1;
+          if (shrink) {
+            plane.lent_pages.push_back(pg);
+          } else if (from_lent && !plane.lent_pages.empty() && plane.lent_pages.back() == pg) {
+            plane.lent_pages.pop_back();
+          }
           ++moved;
           if (shrink) {
             model->bytes -= std::min(model->bytes, granule_);
@@ -1170,6 +1306,7 @@ int ExpertAddressSpace::set_resident(flyx_bmodel* model, int experts, flyx_resid
 std::shared_lock<std::shared_mutex> ExpertAddressSpace::reading() {
   std::shared_lock lock(pages_mu_);
   if (failed_) throw std::runtime_error("mapped expert placement failed");
+  prefill_barrier_.store(false, std::memory_order_release);
   return lock;
 }
 
@@ -1347,19 +1484,30 @@ void ExpertAddressSpace::close(const flyx_seq* seq) noexcept {
   }
 }
 
-void ExpertAddressSpace::request_boundary(bool begin, cudaStream_t stream) {
-  if (!scratch_) return;
-  if (begin) {
+bool ExpertAddressSpace::request_boundary(int begin, cudaStream_t stream) {
+  if (!scratch_) return begin != 2;
+  if (begin == 2) {
+    // Prefill quiescence barrier: when this is the sole open request and no rounds are in flight, permit
+    // set_expert_residency to return temporarily lent experts while preserving user_started_ and move_due_.  Not set
+    // (false) with another request open: its rounds read the pages.
+    std::lock_guard lock(mutex_);
+    if (failed_) throw std::runtime_error("mapped expert placement failed");
+    if (requests_ != 1) return false;
+    prefill_barrier_.store(true, std::memory_order_release);
+    return true;
+  }
+  if (begin != 0) {
     // A request's start only counts it (mutex_): no page moves, so the sessions' submissions in flight, which hold
     // pages_mu_ shared, need not drain first, nor new ones wait behind a writer.
     std::lock_guard lock(mutex_);
     if (failed_) throw std::runtime_error("mapped expert placement failed");
+    prefill_barrier_.store(false, std::memory_order_release);
     user_started_ = true;
     // Idle sessions do not contribute routes. Overlapping requests share the histogram.
     mix_due_ = false;  // a fit is for the request whose prompt end ranked (and the decode counts would mix two)
     move_due_.store(false, std::memory_order_relaxed);  // moves are for a sole request's own rounds
     ++requests_;
-    return;
+    return true;
   }
   // Whether this boundary recorded counts for the profile file, merged once both locks are released: its I/O and
   // another engine's lock on it must never hold up the sessions' submissions.
@@ -1367,23 +1515,24 @@ void ExpertAddressSpace::request_boundary(bool begin, cudaStream_t stream) {
   {
     std::unique_lock pages(pages_mu_);
     std::lock_guard lock(mutex_);
-    if (--requests_ || failed_) return;
+    prefill_barrier_.store(false, std::memory_order_release);
+    if (--requests_ || failed_) return true;
     move_due_.store(false, std::memory_order_relaxed);  // the request ended before a round: nothing to repay
     const auto started = std::chrono::steady_clock::now();
     try {
       // A request can leave speculative work queued. Raw backend callers can also enqueue from another thread.
       // Hold the submission lock through the fence, the exchanges, and publication of the resident mask.
       if (sessions_ == 1 || !warm_start_) {
-        if (profile_.empty() && !mix_due_) return;
+        if (profile_.empty() && !mix_due_) return true;
         // On a cache miss, also retain the base's frozen multi-session placement for this load.
         // Other idle sessions can still have speculative work queued on their own streams.
         if (sessions_ == 1) CK(cudaStreamSynchronize(stream));
         else CK(cudaDeviceSynchronize());
         bool changed = false;
-        for (auto& [_, h] : histograms_) {
+        for (auto& [pair, h] : histograms_) {
           const size_t n = h.decode.size();
           CK(cudaMemcpy(h.decode.data(), h.device + n, n * sizeof(uint32_t), cudaMemcpyDeviceToHost));
-          if (!profile_.empty()) changed |= record_decode(h);
+          if (record_decode(pair, h) && !profile_.empty()) changed = true;
         }
         fit_prompt_mixture(stream);
         save = changed;
@@ -1416,6 +1565,7 @@ void ExpertAddressSpace::request_boundary(bool begin, cudaStream_t stream) {
   }
   if (save) save_profile();
   if (learned_cache_) save_learned();
+  return true;
 }
 
 std::vector<ProfileLayer> ExpertAddressSpace::profile_layers() const {
@@ -1505,7 +1655,7 @@ const char* hybrid_type_name(int dtype);
 
 // What a take table measured on this machine depends on: the GPU (its UUID), the PCI slot it is in and its driver, the
 // CPU and the workers and instruction set it runs, and how long a round waits for them.
-std::string hybrid_machine(int threads, CpuIsa isa, int wait_us) {
+std::string hybrid_machine(int threads, CpuIsa isa, int wait_us, const std::string& brand) {
   int device = 0, driver = 0;
   cudaDeviceProp p{};
   if (cudaGetDevice(&device) != cudaSuccess || cudaGetDeviceProperties(&p, device) != cudaSuccess) return "";
@@ -1519,7 +1669,7 @@ std::string hybrid_machine(int threads, CpuIsa isa, int wait_us) {
   std::snprintf(part, sizeof(part), "|%04x:%02x:%02x|%d|", unsigned(p.pciDomainID), unsigned(p.pciBusID),
                 unsigned(p.pciDeviceID), driver);
   s += part;
-  s += cpu_brand();
+  s += brand;
   std::snprintf(part, sizeof(part), "|%d|%d|%d", threads, int(isa), wait_us);
   return s + part;
 }
@@ -1532,66 +1682,106 @@ void ExpertAddressSpace::start_hybrid(flyx_bmodel* model) {
   const CpuIsa isa =
       o.expert_simd >= 512 ? widest : o.expert_simd >= 256 ? std::min(widest, CpuIsa::avx2) : CpuIsa::scalar;
   try {
-    hybrid_ = std::make_unique<HybridPool>(o.expert_hybrid_threads, isa);
+    hybrid_ = std::make_unique<HybridPool>(o.expert_hybrid_threads > 0 ? o.expert_hybrid_threads
+                                                                       : hybrid_pool_threads(o), isa);
   } catch (const std::system_error& e) {
     // The hybrid only shares the GPU's work, the same bits either way: without workers the GPU computes it all.
     std::fprintf(stderr, "flyx-cuda: expert_hybrid off: its CPU workers could not start (%s)\n", e.what());
     return;
   }
   const MappedExpertPair* widest_layer = nullptr;
+  int max_down_I = 0;
   {
     std::unique_lock pages(pages_mu_);
     std::lock_guard lock(mutex_);
     for (auto& layer : pairs_) {
       const ExpertMat& g = layer.gate.mat;
-      // The CPU's kernel computes stacked gate|up rows and their SiTU: none of a layer storing gate and up apart.
-      if (layer.separate || !g.packed() || !g.blk.q8 || !cpu_gate_up_type(g.blk.dtype) || layer.hidden % 256) continue;
-      // Its gate|up payload and scale planes: the host reads of their host pages, and the workers' map of them.  A
-      // scale plane small enough to sit in device memory leaves the CPU a host copy; a payload plane that small
-      // keeps the layer's experts the GPU's.
-      const auto* scales = reinterpret_cast<const uint8_t*>(g.blk.scales);
-      bool payload_ok = false, scales_ok = false;
-      for (auto& plane : planes_) {
-        if (plane.data != g.blk.data && plane.data != scales) continue;
-        if (plane.hot.empty()) {
-          if (plane.data != scales) continue;
-          const size_t bytes = plane.stride * size_t(g.n_experts);
-          auto& copy = scale_copies_.emplace_back();
-          copy.device = plane.data;
-          copy.bytes = bytes;
-          copy.host.resize((bytes + 1) / 2);
-          CK(cudaDeviceSynchronize());  // the weights' uploads, on streams of their own, are done
-          CK(cudaMemcpy(copy.host.data(), plane.data, bytes, cudaMemcpyDeviceToHost));
-          constexpr size_t kPage = 4096;
-          const auto* base = reinterpret_cast<const uint8_t*>(copy.host.data());
-          const size_t pages = (bytes + kPage - 1) / kPage;
-          hybrid_->add_plane(base, pages, kPage);
-          for (size_t p = 0; p < pages; ++p) hybrid_->set_readable(base, p, true);
-          layer.cpu_scales = copy.host.data();
-          scales_ok = true;
-          continue;
+      // GGML blocks on 8-bit inputs (dp4a rounds), or NVFP4 with its rounds on the vector kernels
+      // (moe_nvfp4_rounds=vec) or on 8-bit inputs (q8: FLYX_DT_GGML_NVFP4): the GPU kernels the CPU reproduces
+      // (cpu_gate_up.h); the tensor-core rounds (mma) it cannot.
+      const int rounds = nvfp4_rounds_of(model->opt.kernels);
+      auto mat_dtype = [&](const ExpertMat& m) -> int {
+        if (m.packed()) return m.blk.q8 ? m.blk.dtype : 0;
+        if (m.q && m.s && rounds != kNvfp4RoundsMma)
+          return rounds == kNvfp4RoundsQ8 ? FLYX_DT_GGML_NVFP4 : FLYX_DT_NVFP4;
+        return 0;
+      };
+      const int dtype = mat_dtype(g);
+      const int up_dtype = layer.separate ? mat_dtype(layer.up.mat) : dtype;
+      if (!cpu_gate_up_type(dtype) ||
+          (layer.separate && (!cpu_gate_up_type(up_dtype) || cpu_gate_up_f32(up_dtype) != cpu_gate_up_f32(dtype) ||
+                              layer.up.mat.N != g.N)) ||
+          layer.hidden % 256 || layer.hidden > kCpuGateUpMaxK)
+        continue;
+      // Its gate|up (or gate and up, plus down for expert_hybrid >= 1) payload and scale planes: the host reads of
+      // their host pages, and the workers' map of them.  A scale plane small enough to sit in device memory leaves the
+      // CPU a host copy; a payload plane that small keeps the layer's experts the GPU's.
+      auto grant_mat = [&](const ExpertMat& mat, const void** cpu_scales) {
+        const uint8_t* payload = mat.packed() ? mat.blk.data : mat.q;
+        const auto* scales = mat.packed() ? reinterpret_cast<const uint8_t*>(mat.blk.scales) : mat.s;
+        bool payload_ok = false, scales_ok = false;
+        for (auto& plane : planes_) {
+          if (plane.data != payload && plane.data != scales) continue;
+          if (plane.hot.empty()) {
+            if (plane.data != scales) continue;
+            const size_t bytes = plane.stride * size_t(mat.n_experts);
+            auto& copy = scale_copies_.emplace_back();
+            copy.device = plane.data;
+            copy.bytes = bytes;
+            copy.host.resize((bytes + 1) / 2);
+            CK(cudaDeviceSynchronize());  // the weights' uploads, on streams of their own, are done
+            CK(cudaMemcpy(copy.host.data(), plane.data, bytes, cudaMemcpyDeviceToHost));
+            constexpr size_t kPage = 4096;
+            const auto* base = reinterpret_cast<const uint8_t*>(copy.host.data());
+            const size_t pages = (bytes + kPage - 1) / kPage;
+            hybrid_->add_plane(base, pages, kPage);
+            for (size_t p = 0; p < pages; ++p) hybrid_->set_readable(base, p, true);
+            *cpu_scales = copy.host.data();
+            scales_ok = true;
+            continue;
+          }
+          bool granted = true;
+          for (size_t p = 0; p < plane.hot.size() && granted; ++p)
+            if (!plane.hot[p]) granted = grant_host_reads(plane.memory, p);
+          plane.host_reads = granted;
+          hybrid_->add_plane(plane.data, plane.hot.size(), granule_);
+          for (size_t p = 0; p < plane.hot.size(); ++p) hybrid_->set_readable(plane.data, p, granted && !plane.hot[p]);
+          if (plane.data == scales) {
+            scales_ok = granted;
+            if (granted) *cpu_scales = scales;
+          } else {
+            payload_ok = granted;
+          }
         }
-        bool granted = true;
-        for (size_t p = 0; p < plane.hot.size() && granted; ++p)
-          if (!plane.hot[p]) granted = grant_host_reads(plane.memory, p);
-        plane.host_reads = granted;
-        hybrid_->add_plane(plane.data, plane.hot.size(), granule_);
-        for (size_t p = 0; p < plane.hot.size(); ++p) hybrid_->set_readable(plane.data, p, granted && !plane.hot[p]);
-        if (plane.data == scales) {
-          scales_ok = granted;
-          if (granted) layer.cpu_scales = g.blk.scales;
-        } else {
-          payload_ok = granted;
+        return payload_ok && scales_ok;
+      };
+      if (!grant_mat(g, &layer.cpu_scales) || (layer.separate && !grant_mat(layer.up.mat, &layer.up_cpu_scales)))
+        continue;
+      if (o.expert_hybrid >= 1 && o.kernels.moe_situ == kSituExact && !cpu_gate_up_f32(dtype) &&
+          (!layer.separate || up_dtype == dtype)) {
+        const ExpertMat& d = layer.down.mat;
+        const bool down_nvfp4 = !d.packed() && d.q && d.s && rounds == kNvfp4RoundsQ8;
+        const int down_dtype = d.packed() ? d.blk.dtype : down_nvfp4 ? FLYX_DT_GGML_NVFP4 : 0;
+        const bool down_ok = down_dtype == FLYX_DT_GGML_NVFP4 || down_dtype == FLYX_DT_GGML_Q8_0 ||
+                             down_dtype == FLYX_DT_GGML_Q4_K || down_dtype == FLYX_DT_GGML_IQ3_XXS;
+        const int down_align = (down_dtype == FLYX_DT_GGML_NVFP4 || down_dtype == FLYX_DT_GGML_Q8_0) ? 32 : 256;
+        const int I = layer.separate ? g.N : g.N / 2;
+        if (down_ok && (down_nvfp4 || (d.packed() && d.blk.q8)) && (layer.separate || g.N == 2 * I) && I > 0 &&
+            I % down_align == 0 && I <= kCpuGateUpMaxK && grant_mat(d, &layer.down_cpu_scales)) {
+          layer.hybrid_down = true;
+          max_down_I = std::max(max_down_I, I);
         }
       }
-      if (!payload_ok || !scales_ok) continue;
       auto& h = histograms_.at(layer.weights);
-      h.cpu_ok = model->alloc<uint8_t>(h.order.slot.size());
+      if (!h.cpu_ok) h.cpu_ok = model->alloc<uint8_t>(h.order.slot.size());
       layer.cpu_ok = h.cpu_ok;
       publish_residency(layer.weights, h);
+      const int gu_N = layer.separate ? 2 * g.N : g.N;
       hybrid_K_ = std::max(hybrid_K_, layer.hidden);
-      hybrid_N_ = std::max(hybrid_N_, g.N);
-      if (!widest_layer || g.N * layer.hidden > widest_layer->gate.mat.N * widest_layer->hidden) widest_layer = &layer;
+      hybrid_N_ = std::max(hybrid_N_, gu_N);
+      const int widest_N =
+          widest_layer ? (widest_layer->separate ? 2 * widest_layer->gate.mat.N : widest_layer->gate.mat.N) : 0;
+      if (!widest_layer || gu_N * layer.hidden > widest_N * widest_layer->hidden) widest_layer = &layer;
     }
   }
   if (!widest_layer) {
@@ -1599,16 +1789,70 @@ void ExpertAddressSpace::start_hybrid(flyx_bmodel* model) {
     hybrid_.reset();
     return;
   }
+  if (max_down_I > 0) {
+    if (hybrid_->reserve_whole(max_down_I)) {
+      hybrid_down_ = true;
+      model->host_bytes = size_add(model->host_bytes, hybrid_whole_scratch_bytes(max_down_I));
+      std::unique_lock pages(pages_mu_);
+      std::lock_guard lock(mutex_);
+      for (auto& layer : pairs_) {
+        if (!layer.hybrid_down) continue;
+        auto& h = histograms_.at(layer.weights);
+        if (!h.cpu_ok_down) h.cpu_ok_down = model->alloc<uint8_t>(h.order.slot.size());
+        layer.cpu_ok_down = h.cpu_ok_down;
+        publish_residency(layer.weights, h);
+        hybrid_N_ = std::max(hybrid_N_, layer.down.mat.N);
+      }
+    } else {
+      for (auto& layer : pairs_) layer.hybrid_down = false;
+      if (verbose_)
+        std::fprintf(stderr, "flyx-cuda: whole-expert hybrid scratch unavailable; keeping gate|up hand-off\n");
+    }
+  }
   const char* isa_name = isa == CpuIsa::avx512 ? "AVX-512" : isa == CpuIsa::avx2 ? "AVX2" : "scalar";
   // The table a visit's take stays within, and the online share's start (of 255): by default every candidate within
   // reach and half of them at first; a share asked for, that share and all of it; the measured tables, all of them.
   const int share = std::min(o.expert_hybrid_share, 100);
-  int start = 255;
-  if (share >= 0 || share == -1) {
+  int start = 255, ceiling = 255;
+  bool spin_first = false;
+  const bool timed = share == -3 && !model->ddr.points.empty();
+  if (timed) {
+    // Balance cold bytes at c/(c+g). The joint GPU rate and CPU-alone rate bound the
+    // possible overlap: the CPU also reads while resident GPU work runs. Convert that
+    // upper bound to the handoff's gate|up fraction; measured rounds choose within it.
+    const auto& points = model->ddr.points;
+    const auto* point = &points.front();
+    for (const auto& p : points) if (p.cpu_threads <= hybrid_->threads()) point = &p;
+    double max_share = 0, max_gate_fraction = 0;
+    for (const auto& layer : pairs_) if (layer.cpu_ok) {
+      const double gate = double(layer.gate.payload + layer.gate.scales) +
+                          (layer.separate ? double(layer.up.payload + layer.up.scales) : 0.);
+      if (gate <= 0) continue;
+      const double fraction = gate / (gate + layer.down.payload + layer.down.scales);
+      max_gate_fraction = std::max(max_gate_fraction, fraction);
+      max_share = std::max(max_share, point->cpu_alone / (point->gpu_read + point->cpu_alone) / fraction);
+    }
+    ceiling = int(std::ceil(255 * std::min(1., max_share)));
+    // Consider the two measured pool sizes bracketing the initial share. Start spinning only
+    // when even the better GPU rate loses more traffic than the most eligible layer can
+    // displace. A gap in the measured curve then cannot prematurely suppress useful work.
+    const double initial_share = std::min(128, ceiling) / 255.;
+    const double threads = hybrid_->threads() * initial_share;
+    double gpu = points.back().gpu_read;
+    for (size_t i = 1; i < points.size(); ++i) {
+      const auto& lo = points[i - 1];
+      const auto& hi = points[i];
+      if (threads > hi.cpu_threads) continue;
+      gpu = std::max(lo.gpu_read, hi.gpu_read);
+      break;
+    }
+    spin_first = gpu < points.front().gpu_read * (1 - initial_share * max_gate_fraction);
+  }
+  if (share != -2) {
     const HybridTake take = hybrid_share_take(share >= 0 ? share * 10 : 1000);
     for (auto& layer : pairs_)
       if (layer.cpu_ok) layer.hybrid_take[0] = layer.hybrid_take[1] = take;
-    if (share == -1) start = 128;
+    if (share < 0) start = std::min(128, ceiling);
   } else {
     measured_takes(model, isa);
   }
@@ -1624,8 +1868,17 @@ void ExpertAddressSpace::start_hybrid(flyx_bmodel* model) {
       layer.hybrid_share = static_cast<const volatile uint8_t*>(device);
       layer.hybrid_index = index++;
     }
-  hybrid_->tune(shares, start);
-  if (verbose_ && share == -1)
+  // Where every layer that can hands whole pairs too (the exact SiTU: hybrid_down_), the take chooses the mode with
+  // the share unless expert_hybrid_mode=fixed; it starts in expert_hybrid's.
+  const bool both_modes = hybrid_down_ && o.expert_hybrid_mode == 0;
+  hybrid_->tune(shares, start, ceiling, timed, spin_first, hybrid_down_ && o.expert_hybrid >= 2, both_modes);
+  if (verbose_ && both_modes)
+    std::fprintf(stderr, "flyx-cuda: hybrid modes: gate|up or whole pairs, chosen online (from %s)\n",
+                 o.expert_hybrid >= 2 ? "whole pairs" : "gate|up");
+  if (verbose_ && timed)
+    std::fprintf(stderr, "flyx-cuda: hybrid time per committed token, %d workers, DDR share ceiling %d/255, initial cap %d/255\n",
+                 hybrid_->threads(), ceiling, spin_first ? 0 : ceiling);
+  else if (verbose_ && (share == -1 || share == -3))
     std::fprintf(stderr, "flyx-cuda: hybrid cold experts: %d CPU workers (%s), a share of a visit's host experts tuned "
                          "online from half\n", hybrid_->threads(), isa_name);
   else if (verbose_ && share >= 0)
@@ -1645,31 +1898,40 @@ void ExpertAddressSpace::measured_takes(flyx_bmodel* model, CpuIsa isa) {
   const auto& o = model->opt;
   std::vector<HybridTakeEntry> shapes;
   std::vector<MappedExpertPair*> first_layer;
+  auto packed_match = [](const MappedExpertPair& layer) {
+    return layer.gate.mat.packed() &&
+           (!layer.separate || (layer.up.mat.packed() && layer.up.mat.blk.dtype == layer.gate.mat.blk.dtype));
+  };
   auto shape_of = [&](const MappedExpertPair& layer) {
     const ExpertMat& g = layer.gate.mat;
+    const int N = layer.separate ? 2 * g.N : g.N;
     for (size_t i = 0; i < shapes.size(); ++i)
-      if (shapes[i].dtype == g.blk.dtype && shapes[i].N == g.N && shapes[i].K == layer.hidden) return int(i);
+      if (shapes[i].matches(g.blk.dtype, N, layer.hidden, layer.separate)) return int(i);
     return -1;
   };
   for (auto& layer : pairs_) {
-    if (!layer.cpu_ok || shape_of(layer) >= 0) continue;
+    // The calibration replays 8-bit rounds: NVFP4 layers keep no table here (they hand the CPU none with -2).
+    if (!layer.cpu_ok || !packed_match(layer) || shape_of(layer) >= 0) continue;
     HybridTakeEntry e;
     e.dtype = layer.gate.mat.blk.dtype;
-    e.N = layer.gate.mat.N;
+    e.N = layer.separate ? 2 * layer.gate.mat.N : layer.gate.mat.N;
     e.K = layer.hidden;
+    e.separate = layer.separate;
     for (int slot = 0; slot < layer.gate.mat.n_experts; ++slot) e.host += !device_resident(layer, size_t(slot));
     shapes.push_back(e);
     first_layer.push_back(&layer);
   }
+  if (shapes.empty()) return;
   const auto folder = hybrid_cache_folder(o.expert_hybrid_cache);
   const char* tuning = gemm_tuning_name(o.kernels.tuning);
   const HybridCacheKernel kernel{o.fusion, o.kernels.moe_dp4a, tuning ? tuning : "defaults"};
-  const uint64_t key = hybrid_cache_key(hybrid_machine(hybrid_->threads(), isa, o.expert_hybrid_wait_us), kernel, shapes);
+  const uint64_t key =
+      hybrid_cache_key(hybrid_machine(hybrid_->threads(), isa, o.expert_hybrid_wait_us, o.cpu_brand), kernel, shapes);
   const auto file = folder.empty() ? folder : hybrid_cache_file(folder, key);
   std::vector<HybridTakeEntry> cached;
   bool hit = !folder.empty() && load_hybrid_takes(file, key, &cached) && cached.size() == shapes.size();
   for (size_t i = 0; hit && i < shapes.size(); ++i)
-    hit = cached[i].dtype == shapes[i].dtype && cached[i].N == shapes[i].N && cached[i].K == shapes[i].K &&
+    hit = cached[i].matches(shapes[i].dtype, shapes[i].N, shapes[i].K, shapes[i].separate) &&
           cached[i].host == shapes[i].host;
   if (hit) {
     shapes = cached;
@@ -1692,8 +1954,9 @@ void ExpertAddressSpace::measured_takes(flyx_bmodel* model, CpuIsa isa) {
                    file.string().c_str());
   }
   for (auto& layer : pairs_) {
-    if (!layer.cpu_ok) continue;
+    if (!layer.cpu_ok || !packed_match(layer)) continue;
     const int i = shape_of(layer);
+    if (i < 0) continue;
     for (int wide = 0; wide < 2; ++wide) {
       layer.hybrid_take[wide] = shapes[size_t(i)].take[wide];
       layer.hybrid_value[wide] = shapes[size_t(i)].value[wide];
@@ -1706,16 +1969,19 @@ void ExpertAddressSpace::measured_takes(flyx_bmodel* model, CpuIsa isa) {
 }
 
 bool ExpertAddressSpace::device_resident(const MappedExpertPair& layer, size_t slot) const {
-  const ExpertMat& g = layer.gate.mat;
-  for (const auto& plane : planes_) {
-    if (plane.data != g.blk.data) continue;
-    if (plane.hot.empty()) return true;
-    const size_t first = slot * plane.stride / granule_, last = ((slot + 1) * plane.stride - 1) / granule_;
-    for (size_t p = first; p <= last; ++p)
-      if (!plane.hot[p]) return false;
-    return true;
-  }
-  return false;
+  auto mat_res = [&](const ExpertMat& m) {
+    const uint8_t* data = m.packed() ? m.blk.data : m.q;
+    for (const auto& plane : planes_) {
+      if (plane.data != data) continue;
+      if (plane.hot.empty()) return true;
+      const size_t first = slot * plane.stride / granule_, last = ((slot + 1) * plane.stride - 1) / granule_;
+      for (size_t p = first; p <= last; ++p)
+        if (!plane.hot[p]) return false;
+      return true;
+    }
+    return false;
+  };
+  return mat_res(layer.gate.mat) && (!layer.separate || mat_res(layer.up.mat));
 }
 
 namespace {
@@ -1726,6 +1992,9 @@ const char* hybrid_type_name(int dtype) {
     case FLYX_DT_GGML_IQ2_XS: return "IQ2_XS";
     case FLYX_DT_GGML_IQ2_S: return "IQ2_S";
     case FLYX_DT_GGML_IQ3_XXS: return "IQ3_XXS";
+    case FLYX_DT_GGML_Q4_K: return "Q4_K";
+    case FLYX_DT_GGML_Q8_0: return "Q8_0";
+    case FLYX_DT_GGML_NVFP4: return "NVFP4";
     default: return "?";
   }
 }
@@ -1978,8 +2247,8 @@ void ExpertAddressSpace::measure_reads(flyx_bmodel* model) {
         bool down_q8_ready = false;
         bf16* act_bf16 = nullptr;
         if (layer->separate) {
-          const bool sep_q8 = fused && moe_round_q8(g, 1, top_k, K, &sc) &&
-                              moe_round_q8(layer->up.mat, 1, top_k, K, &sc);
+          const bool sep_q8 = fused && moe_round_q8(g, 1, top_k, K, &sc, L) &&
+                              moe_round_q8(layer->up.mat, 1, top_k, K, &sc, L);
           const bool sep_fuse = sep_q8 && g.blk.dtype == layer->up.mat.blk.dtype && g.N == I &&
                                 layer->up.mat.N == I && layer->situ_beta == 0.f && layer->situ_linear_beta == 0.f;
           if (sep_fuse) {
@@ -2003,7 +2272,7 @@ void ExpertAddressSpace::measure_reads(flyx_bmodel* model) {
             swiglu(gu, 2 * I, I, act, I, top_k, st);
           }
         } else if (fused) {
-          act_bf16 = moe_round_q8(g, 1, top_k, K, &sc) && moe_round_bf16_down(d, 1, top_k, I, &sc, L)
+          act_bf16 = moe_round_q8(g, 1, top_k, K, &sc, L) && moe_round_bf16_down(d, 1, top_k, I, &sc, L)
                          ? reinterpret_cast<bf16*>(act)
                          : nullptr;
           grouped = moe_gate_up(x, K, g, ids, 1, top_k, I, K, layer->situ_beta, layer->situ_linear_beta, true, act, I,
@@ -2036,8 +2305,8 @@ void ExpertAddressSpace::measure_reads(flyx_bmodel* model) {
           if (layer->separate) {
             GatherPlanes up_planes;
             const ExpertMat up_copies = layer->up.copies(gathered, top_k, &up_planes);
-            const bool gate_q8 = moe_round_q8(g, 1, top_k, K, &sc);
-            const bool up_q8 = moe_round_q8(layer->up.mat, 1, top_k, K, &sc);
+            const bool gate_q8 = moe_round_q8(g, 1, top_k, K, &sc, L);
+            const bool up_q8 = moe_round_q8(layer->up.mat, 1, top_k, K, &sc, L);
             copy_beside(gate_planes, gather_gate);
             if (gate_q8 || up_q8)
               moe_stage_q8(x, K, K, 1, sc, (gate_q8 && moe_q8_mins(g)) || (up_q8 && moe_q8_mins(layer->up.mat)), st);
@@ -2055,7 +2324,7 @@ void ExpertAddressSpace::measure_reads(flyx_bmodel* model) {
             copy_beside(down_planes, gs.join);
             swiglu(gu, 2 * I, I, act, I, top_k, st);
           } else {
-            const bool g_q8 = moe_round_q8(g, 1, top_k, K, &sc);
+            const bool g_q8 = moe_round_q8(g, 1, top_k, K, &sc, L);
             if (fused && g_q8 && moe_round_bf16_down(d, 1, top_k, I, &sc, L))
               act_bf16 = reinterpret_cast<bf16*>(act);
             copy_beside(gate_planes, gather_gate);
@@ -2092,7 +2361,7 @@ void ExpertAddressSpace::measure_reads(flyx_bmodel* model) {
             grouped = moe_gate_up(x, K, up_s, gather_ids, 1, top_k, I, K, 0.f, 0.f, false, gu + I, 2 * I, &sc, L);
             swiglu(gu, 2 * I, I, act, I, top_k, st);
           } else if (fused) {
-            act_bf16 = moe_round_q8(gate_s, 1, top_k, K, &sc) && moe_round_bf16_down(d, 1, top_k, I, &sc, L)
+            act_bf16 = moe_round_q8(gate_s, 1, top_k, K, &sc, L) && moe_round_bf16_down(d, 1, top_k, I, &sc, L)
                            ? reinterpret_cast<bf16*>(act)
                            : nullptr;
             grouped = moe_gate_up(x, K, gate_s, gather_ids, 1, top_k, I, K, layer->situ_beta, layer->situ_linear_beta,
@@ -2174,7 +2443,8 @@ HybridTake ExpertAddressSpace::calibrate_take(flyx_bmodel* model, const MappedEx
   HybridTake take;
   *value = HybridValue{};
   const ExpertMat& g = layer.gate.mat;
-  const int K = layer.hidden, N = g.N, I = N / 2, E = g.n_experts, top_k = layer.top_k, M = rows * top_k;
+  const ExpertMat* up = layer.separate ? &layer.up.mat : nullptr;
+  const int K = layer.hidden, N = up ? 2 * g.N : g.N, I = N / 2, E = g.n_experts, top_k = layer.top_k, M = rows * top_k;
   std::vector<int> host, resident;
   for (int slot = 0; slot < E; ++slot) {
     if (cpu_readable(layer, size_t(slot)))
@@ -2233,13 +2503,14 @@ HybridTake ExpertAddressSpace::calibrate_take(flyx_bmodel* model, const MappedEx
     void* mapped = nullptr;
     CK(cudaHostGetDevicePointer(&mapped, box, 0));
     if (mapped != box) throw std::runtime_error("hybrid calibration: mapped host memory at another device address");
-    box->x_at = layout.x_at, box->dx_at = layout.dx_at, box->out_at = layout.out_at, box->ld_out = layout.ld_out;
+    box->x_at = layout.x_at, box->dx_at = layout.dx_at, box->ds_at = layout.ds_at, box->out_at = layout.out_at,
+    box->ld_out = layout.ld_out;
     box->rows = layout.rows, box->K_max = layout.K_max, box->N_max = layout.N_max;
     box->doorbell = box->ticket = 0;
     CK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
     Launch L{st, nullptr, &model->opt.kernels, nullptr, nullptr};
     L.round_rows = true;
-    moe_stage_q8(x, K, K, rows, sc, false, st);
+    moe_stage_q8(x, K, K, rows, sc, moe_q8_mins(g) || (up && moe_q8_mins(*up)), st);
     CK(cudaStreamSynchronize(st));
     hybrid_->add(box);
     registered = true;
@@ -2268,7 +2539,16 @@ HybridTake ExpertAddressSpace::calibrate_take(flyx_bmodel* model, const MappedEx
       };
       route_for(0);
       const double alone = replay_ms(
-          st, [&] { moe_gate_up(x, K, g, ids, rows, top_k, I, K, 0.f, 0.f, fused, gu, ld, &sc, L, true); }, route_for, 9);
+          st,
+          [&] {
+            if (up && !fused) {
+              moe_gate_up(x, K, g, ids, rows, top_k, I, K, 0.f, 0.f, false, gu, ld, &sc, L, true);
+              moe_gate_up(x, K, *up, ids, rows, top_k, I, K, 0.f, 0.f, false, gu + I, ld, &sc, L, true);
+            } else {
+              moe_gate_up(x, K, g, ids, rows, top_k, I, K, 0.f, 0.f, fused, gu, ld, &sc, L, true, nullptr, up);
+            }
+          },
+          route_for, 9);
       if (alone <= 0) break;
       int best_k = 0;
       double best = alone;
@@ -2289,9 +2569,17 @@ HybridTake ExpertAddressSpace::calibrate_take(flyx_bmodel* model, const MappedEx
         a.dtype = g.blk.dtype;
         a.payload = g.blk.data;
         a.scales = layer.cpu_scales;
-        a.expert_payload = size_t(N) * blocks * stride;
-        a.expert_scales = size_t(N) * blocks;
+        a.expert_payload = size_t(g.N) * blocks * stride;
+        a.expert_scales = size_t(g.N) * blocks * size_t(cpu_gate_up_scale_bytes(g.blk.dtype));
         a.gains = g.rs;
+        if (up) {
+          a.up_dtype = up->blk.dtype;
+          a.up_payload = up->blk.data;
+          a.up_scales = layer.up_cpu_scales;
+          a.up_expert_payload = size_t(up->N) * blocks * size_t(cpu_gate_up_stride(up->blk.dtype));
+          a.up_expert_scales = size_t(up->N) * blocks * size_t(cpu_gate_up_scale_bytes(up->blk.dtype));
+          a.up_gains = up->rs;
+        }
         a.box = box;
         a.box_K = box->K_max;
         a.box_N = box->N_max;
@@ -2306,20 +2594,44 @@ HybridTake ExpertAddressSpace::calibrate_take(flyx_bmodel* model, const MappedEx
         f.W = g.blk.data;
         f.D = g.blk.scales;
         f.RS = g.rs;
-        f.N = N;
+        if (up && fused) {
+          f.W_up = up->blk.data;
+          f.D_up = up->blk.scales;
+          f.RS_up = up->rs;
+        }
+        f.N = g.N;
         f.I = I;
         f.K = K;
         f.top_k = top_k;
         f.out = gu;
         f.ld_out = ld;
+        const int pairs = std::min(M, kHybridMaxJobs * rows);
+        const BankRange range = rows > 1 ? BankRange{0, E} : BankRange{};
         return replay_ms(
             st,
             [&] {
               hybrid_publish(a, st);
-              moe_bank_gate_up(x, K, g, ids_out, rows, top_k, I, K, 0.f, 0.f, fused, gu, ld, &sc, L, true, nullptr,
-                               rows > 1 ? BankRange{0, E} : BankRange{});
-              hybrid_wait(box, visit, wait_us, st);
-              hybrid_finish(f, g.blk.dtype, fused, std::min(M, kHybridMaxJobs * rows), st);
+              if (up && !fused) {
+                moe_bank_gate_up(x, K, g, ids_out, rows, top_k, I, K, 0.f, 0.f, false, gu, ld, &sc, L, true, nullptr,
+                                 range);
+                moe_bank_gate_up(x, K, *up, ids_out, rows, top_k, I, K, 0.f, 0.f, false, gu + I, ld, &sc, L, true,
+                                 nullptr, range);
+                hybrid_wait(box, visit, wait_us, st);
+                hybrid_finish(f, g.blk.dtype, false, pairs, st);
+                HybridFinish fu = f;
+                fu.W = up->blk.data;
+                fu.D = up->blk.scales;
+                fu.RS = up->rs;
+                fu.N = up->N;
+                fu.col_off = I;
+                fu.out = gu + I;
+                hybrid_finish(fu, up->blk.dtype, false, pairs, st);
+              } else {
+                moe_bank_gate_up(x, K, g, ids_out, rows, top_k, I, K, 0.f, 0.f, fused, gu, ld, &sc, L, true, nullptr,
+                                 range, up);
+                hybrid_wait(box, visit, wait_us, st);
+                hybrid_finish(f, g.blk.dtype, fused, pairs, st);
+              }
             },
             [&](int i) { answered(); route_for(i); }, 9, why);
       };

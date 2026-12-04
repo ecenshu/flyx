@@ -616,14 +616,10 @@ bool WeightLoader::packable(int w) const {
 bool WeightLoader::can_stack(const std::vector<int>& ws) const {
   if (ws.empty()) return false;
   const int w0 = ws[0];
-  const bool p0 = packable(w0);
-  const auto is_fp4 = [&](int w) { return t(w)->dtype == FLYX_DT_NVFP4 || t(w)->dtype == FLYX_DT_GGML_NVFP4; };
-  const bool f0 = is_fp4(w0);
-  const int64_t K0 = t(w0)->shape[1];
+  t(w0);
   for (int w : ws) {
-    if (t(w)->ndim != 2 || t(w)->shape[1] != K0) return false;
-    if (packable(w) != p0 || is_fp4(w) != f0) return false;
-    if (p0 && weights_[w].activations != weights_[w0].activations) return false;
+    t(w);
+    if (!linear_stack_compatible(weights_[w0], weights_[w], m_->opt.packed_blocks)) return false;
   }
   return true;
 }
@@ -711,6 +707,9 @@ Lin WeightLoader::lin_stack(const std::vector<int>& ws, int* rows_out, const std
   // NVFP4, ModelOpt's or GGML's (repacked: ggml_nvfp4_planes).
   const bool fp4 = major == kFp4;
   if (!fp4) {
+    if (K0 <= 0 || K0 % 8 != 0)
+      throw std::runtime_error(std::string(t(ws[0])->name) + ": CUDA GEMM requires K (" + std::to_string(K0) +
+                               ") to be a positive multiple of 8");
     L.w = (!any_order && ws.size() == 1) ? mat(ws[0]) : stack(ws, rows_out, orders);
     if (rows_out && !any_order && ws.size() == 1) *rows_out = int(t(ws[0])->shape[0]);
     if (!any_order) lins_[ws] = L;
@@ -766,7 +765,7 @@ Lin WeightLoader::lin_stack(const std::vector<int>& ws, int* rows_out, const std
   return L;
 }
 
-ExpertMat WeightLoader::expert_mat(int w, int hot, bool mapped, std::shared_ptr<ColdMatrix>& cold,
+ExpertMat WeightLoader::expert_mat(int w, int hot, bool mapped, std::shared_ptr<ColdMatrix>& cold, bool pinned_archive,
                                    size_t layer_max_stride) {
   if (auto it = experts_.find(w); it != experts_.end()) {
     if (auto c = cold_experts_.find(w); c != cold_experts_.end()) cold = c->second;
@@ -784,9 +783,21 @@ ExpertMat WeightLoader::expert_mat(int w, int hot, bool mapped, std::shared_ptr<
         m_->offload->mapped_experts().allocate(m_, w, bytes, all, size_t(hot), layer_max_stride));
   };
   if (E < all) {
-    auto matrix = std::make_shared<ColdMatrix>(weights_[w], int(E), layout);
-    matrix->resolve(m_->opt.expert_simd, m_->opt.expert_integer);
-    if (m_->opt.keep_expert_archive) matrix->pack_banks(layout, all);
+    const bool use_planes = cold_uses_planes(weights_[w], layout, m_->opt.expert_cpu_planes,
+                                             m_->opt.keep_expert_archive, m_->opt.expert_cpu_kernels,
+                                             m_->opt.expert_cpu_gpu_order);
+    auto matrix = std::make_shared<ColdMatrix>(weights_[w], int(E), layout, !use_planes);
+    matrix->resolve(m_->opt.expert_simd, m_->opt.expert_integer, m_->opt.expert_cpu_kernels,
+                    m_->opt.cpu_uses_gpu_order(),
+                    m_->opt.kernels.moe_situ == kSituExact, use_planes);
+    if (m_->opt.keep_expert_archive) {
+      uint8_t* pinned = nullptr;
+      if (pinned_archive) {
+        const auto bank = ExpertBankLayout::from(layout, all, all - E, size_t(m_->opt.expert_bank_experts));
+        pinned = m_->host_pinned<uint8_t>(bank.archive_bytes(all - E));
+      }
+      matrix->pack_banks(weights_[w], layout, all, pinned, size_t(m_->opt.expert_bank_experts));
+    }
     cold = cold_experts_[w] = std::move(matrix);
     m_->host_bytes += cold->bytes();
     layout.rows = E * N;
