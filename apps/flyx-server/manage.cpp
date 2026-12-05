@@ -346,9 +346,12 @@ std::vector<Listed> listing(const Server& s, const httplib::Request* req = nullp
       if (!item.cached || item.cls.kind.empty()) continue;
       const auto& g = item.choice;
       const auto& cls = item.cls;
-      if (cls.kind == "mmproj") snaps_with_mmproj.insert({c.repo, c.commit});
-      if (cls.drafter_kind == "dflash2") snaps_with_dflash2.insert({c.repo, c.commit});
-      if (cls.drafter_kind == "mtp") snaps_with_mtp.insert({c.repo, c.commit});
+      // A companion no name serves (apps::aliased) is none a load takes beside the model.  The file itself stays
+      // listed, so that it can be deleted; a load of it by name is refused with fetch's reason.
+      const bool served = !apps::aliased(r, item);
+      if (served && cls.kind == "mmproj") snaps_with_mmproj.insert({c.repo, c.commit});
+      if (served && cls.drafter_kind == "dflash2") snaps_with_dflash2.insert({c.repo, c.commit});
+      if (served && cls.drafter_kind == "mtp") snaps_with_mtp.insert({c.repo, c.commit});
       if (!seen.insert({c.repo, g.file.path}).second) continue;
       Listed l = entry(c.repo + ":" + item.selector, cls.kind, g.quant, g.file.path.substr(g.file.path.rfind('/') + 1),
                        item.disk, g.total_size, item.modified, cls.mtp_layers, cls.drafter_kind,
@@ -539,9 +542,7 @@ ojson repo_json(const hub::Repo& r, const apps::PathAllowFn& allow = {}, const p
   // serves neither), and a companion its file name (what its name below says after the colon) selects no other.
   auto choices = apps::hub_ggufs(r, allow);
   std::erase_if(choices, [&r](const apps::HubGguf& item) {
-    const auto& parts = item.choice.parts;
-    if (std::any_of(parts.begin(), parts.end(), [&r](const hub::RepoFile& p) { return hub::is_aliased(r, p.path); }))
-      return true;
+    if (apps::aliased(r, item)) return true;
     if (item.cls.kind.empty() || item.cls.kind == "gguf") return false;
     const std::string& path = item.choice.file.path;
     hub::Name name;
