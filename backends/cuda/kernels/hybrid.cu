@@ -53,14 +53,9 @@ __global__ void __launch_bounds__(kPublishThreads) k_hybrid_publish(HybridPublis
     // Host memory only where the table hands the CPU some: the online share (of 255, at most the table's take)
     // cannot give it any elsewhere, so a visit the table keeps on the GPU crosses the link not at all.  The ticket
     // and the share load together.
-    int take = hybrid_take(n, a.take);
-    if (take > 0) {
-      const uint32_t ticket = a.box->ticket;
-      const int share = a.share ? int(a.share[a.slot]) : 255;
-      const int part = (n * share + 128) >> 8;
-      take = (ticket & ~kHybridRefused) == a.visit->gen ? (part < take ? part : take) : 0;
-    }
-    s_take = take <= 0 ? 0 : take < n ? (take < kHybridMaxJobs ? take : kHybridMaxJobs) : n;
+    int take = hybrid_effective_take(n, a.take, uint8_t(a.share ? int(a.share[a.slot]) : 255));
+    if (take > 0 && (a.box->ticket & ~kHybridRefused) != a.visit->gen) take = 0;
+    s_take = take;
   }
   __syncthreads();
   const int take = s_take;
@@ -150,7 +145,9 @@ __global__ void __launch_bounds__(kPublishThreads) k_hybrid_publish(HybridPublis
     box->K = a.K;
     box->N = a.N;
     box->jobs = take;
+    box->active_rows = a.rows;
     box->slot = a.slot;
+    box->work_kind = 0;
     box->down_dtype = a.down_dtype;
     box->down_N = a.down_N;
     box->I = a.I;
@@ -201,8 +198,16 @@ __global__ void k_hybrid_wait(HybridMailbox* box, HybridVisit* visit, unsigned l
 }  // namespace
 
 void hybrid_publish(const HybridPublish& a, cudaStream_t st) {
-  if (a.rows < 1 || a.rows > kHybridMaxRows || a.rows * a.top_k > kHybridPublishPairs || a.K % 256 ||
-      a.N > int(a.box_N) || a.K > int(a.box_K) || (a.down_dtype && a.down_N > int(a.box_N)))
+  const int align = cold_split_block_align(a.dtype);
+  const int up_align = a.up_dtype ? cold_split_block_align(a.up_dtype) : align;
+  const int down_align = a.down_dtype ? cold_split_block_align(a.down_dtype) : 1;
+  if (a.rows < 1 || a.rows > kHybridMaxRows || a.rows * a.top_k > kHybridPublishPairs || align <= 0 || a.K <= 0 ||
+      a.K % align || a.K > kColdSplitMaxK || a.K > int(a.box_K) || a.N <= 0 || a.N > int(a.box_N) ||
+      (a.up_dtype && (up_align <= 0 || a.K % up_align || a.N % 2 != 0 ||
+                      cold_split_f32_input(a.up_dtype) != cold_split_f32_input(a.dtype))) ||
+      (a.down_dtype &&
+       (cold_split_f32_input(a.dtype) || !cold_hybrid_down_type(a.down_dtype) || a.I <= 0 || 2 * a.I != a.N ||
+        down_align <= 0 || a.I % down_align || a.I > kColdSplitMaxK || a.down_N <= 0 || a.down_N > int(a.box_N))))
     throw std::logic_error("hybrid_publish: a round the mailbox does not take");
   k_hybrid_publish<<<1, kPublishThreads, 0, st>>>(a);
 }

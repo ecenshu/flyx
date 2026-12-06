@@ -1,5 +1,5 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-#include "backends/cuda/runtime/offload/offload_plan.h"
+#include "backends/cuda/runtime/offload/load_layout.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -12,21 +12,21 @@
 #include <string>
 #include <tuple>
 
-#include "backends/cuda/runtime/offload/cpu_gate_up.h"
 #include "backends/cuda/runtime/offload/expert_path.h"
 #include "backends/cuda/runtime/offload/expert_profile.h"
+#include "backends/cuda/runtime/offload/expert_store.h"
 #include "backends/cuda/runtime/offload/hybrid_pool.h"
 
 namespace flyx::cuda {
 
-void OffloadPlan::bounce_stream() {
+void LoadLayout::bounce_stream() {
   if (!stream.host_bytes || bounce_layers) return;
   pinned_bytes = size_add(pinned_bytes - stream.host_bytes, stream.ring_bytes);
   pageable_bytes = size_add(pageable_bytes, stream.host_bytes);
   bounce_layers = true;
 }
 
-void OffloadPlan::fit_pinned(uint64_t budget) {
+void LoadLayout::fit_pinned(uint64_t budget) {
   if (pinned_bytes <= budget) return;
   bounce_stream();
   if (pinned_bytes <= budget) return;
@@ -224,7 +224,7 @@ bool cached_load_expert_profile(const std::filesystem::path& file, uint64_t prin
 }  // namespace
 
 static void read_cpu_profile(const flyx_model_desc& d, const BackendOptions& o,
-                             std::map<int, int>& partner, OffloadPlan& plan) {
+                             std::map<int, int>& partner, LoadLayout& plan) {
   if (o.expert_profile == "0") return;
   const auto folder = expert_profile_folder(o.expert_profile);
   auto projections = [](const flyx_moe_block& f) {
@@ -373,10 +373,10 @@ static const char* layer_major_refusal(const flyx_model_desc& d) {
   return nullptr;
 }
 
-static OffloadPlan make_plan(const flyx_model_desc& d, const BackendOptions& o) {
+static LoadLayout make_plan(const flyx_model_desc& d, const BackendOptions& o) {
   if (d.n_blocks < 0 || (d.n_blocks && !d.blocks) || d.n_weights < 0 || (d.n_weights && !d.weights))
     throw std::runtime_error("invalid offload model tables");
-  OffloadPlan plan;
+  LoadLayout plan;
   if (o.prefill_layer_major != 0) {
     if (d.n_states < 0 || (d.n_states && !d.states)) throw std::runtime_error("invalid offload model states");
     plan.layer_major_refusal = layer_major_refusal(d);
@@ -399,7 +399,7 @@ static OffloadPlan make_plan(const flyx_model_desc& d, const BackendOptions& o) 
       throw std::runtime_error("MoE projection dimensions do not match block");
   };
   // A layer's expert projections: stacked gate|up and down, or gate, up and down stored apart (run apart, or stacked at
-  // load: gate_up -1).  The first names the layer (OffloadPlan::groups, the histograms, placement).
+  // load: gate_up -1).  The first names the layer (LoadLayout::groups, the histograms, placement).
   auto projections = [](const flyx_moe_block& f) {
     return f.gate_up < 0 ? std::vector<int>{f.gate, f.up, f.down} : std::vector<int>{f.gate_up, f.down};
   };
@@ -571,8 +571,9 @@ static OffloadPlan make_plan(const flyx_model_desc& d, const BackendOptions& o) 
         }
         plan.cold.archive_bytes = size_add(plan.cold.archive_bytes, bank.archive_bytes(e - hot));
       }
-      if (!cold_uses_planes(src, layout, o.expert_cpu_planes, o.keep_expert_archive, o.expert_cpu_kernels,
-                            o.expert_cpu_gpu_order)) {
+      // The CPU path always keeps its own copy of the cold experts (the bank-plane fast path was removed with the
+      // GPU-bits reproduction kernels in Gate 4: expert_cpu_planes is a deprecated no-op).
+      {
         const size_t raw = layout.format == ExpertLayout::bf16_rows ? layout.payload_bytes() : src.t->nbytes;
         plan.pageable_bytes =
             size_add(plan.pageable_bytes, size_mul(e - hot, raw / e + (src.scale2 ? sizeof(float) : 0)));
@@ -586,16 +587,17 @@ static OffloadPlan make_plan(const flyx_model_desc& d, const BackendOptions& o) 
     }
     std::set<std::pair<int, int>> pairs;
     if (o.expert_adapt) plan.workspace_bytes = size_add(plan.workspace_bytes, vmm_granularity());
-    int max_hybrid_down_I = 0;
+    HybridScratchShape hybrid_scratch;
     const int rounds = nvfp4_rounds_of(o.kernels);
     const size_t granule = vmm_granularity();
-    auto mapped_hybrid_dtype = [&](int w, size_t hot) -> int {
-      const auto& src = weight(w);
-      const auto layout = expert_layout(src, o.packed_blocks);
-      if (layout.payload_bytes() < granule && hot) return 0;
-      if (layout.format == ExpertLayout::ggml_blocks) return src.activations == FLYX_ACT_Q8 ? src.t->dtype : 0;
-      if (layout.format == ExpertLayout::nvfp4 && rounds != kNvfp4RoundsMma)
-        return rounds == kNvfp4RoundsQ8 ? FLYX_DT_GGML_NVFP4 : FLYX_DT_NVFP4;
+    auto bound_hybrid_dtype = [&](const BoundExperts& bound, size_t hot) -> int {
+      if (!bound.layout.payload_bytes() || !bound.layout.scale_bytes()) return 0;
+      if (bound.layout.payload_bytes() < granule && hot) return 0;
+      const auto& src = weight(bound.weights.front());
+      if (bound.layout.format == ExpertLayout::ggml_blocks)
+        return (src.activations == FLYX_ACT_Q8 || src.activations == FLYX_ACT_MXFP8_Q8) ? src.t->dtype : 0;
+      if (bound.layout.format == ExpertLayout::nvfp4)
+        return rounds == kNvfp4RoundsQ8 ? FLYX_DT_GGML_NVFP4 : rounds == kNvfp4RoundsVec ? FLYX_DT_NVFP4 : 0;
       return 0;
     };
     for (int i = 0; i < d.n_blocks; ++i) {
@@ -609,23 +611,60 @@ static OffloadPlan make_plan(const flyx_model_desc& d, const BackendOptions& o) 
           plan.pageable_bytes =
               size_add(plan.pageable_bytes, n * (3 * sizeof(uint32_t) + 2 * sizeof(int) + 3 * sizeof(uint64_t)));
         }
-        if (o.expert_hybrid >= 1 && o.kernels.moe_situ == kSituExact && f.hidden % 256 == 0 &&
-            f.hidden <= kCpuGateUpMaxK) {
-          const int dtype = mapped_hybrid_dtype(first(f), hot);
-          const int up_dtype = f.gate_up < 0 ? mapped_hybrid_dtype(f.up, hot) : dtype;
-          if (cpu_gate_up_type(dtype) && !cpu_gate_up_f32(dtype) && (f.gate_up >= 0 || up_dtype == dtype)) {
-            const int down_dtype = mapped_hybrid_dtype(f.down, hot);
-            const bool down_ok = down_dtype == FLYX_DT_GGML_NVFP4 || down_dtype == FLYX_DT_GGML_Q8_0 ||
-                                 down_dtype == FLYX_DT_GGML_Q4_K || down_dtype == FLYX_DT_GGML_IQ3_XXS;
-            const int down_align = (down_dtype == FLYX_DT_GGML_NVFP4 || down_dtype == FLYX_DT_GGML_Q8_0) ? 32 : 256;
-            if (down_ok && f.inter > 0 && f.inter % down_align == 0 && f.inter <= kCpuGateUpMaxK)
-              max_hybrid_down_I = std::max(max_hybrid_down_I, f.inter);
+        // Hybrid input, per-worker row, and whole-expert scratch matching start_hybrid / HybridPool::reserve_scratch
+        // over the bound expert matrices (bound_experts: stacked gate|up has projection 0 and combined payload bytes).
+        const auto bounds = bound_experts(d, f, o.packed_blocks);
+        const BoundExperts* gate_bound = nullptr;
+        const BoundExperts* up_bound = nullptr;
+        const BoundExperts* down_bound = nullptr;
+        for (const auto& b : bounds) {
+          if (b.projection == 0) gate_bound = &b;
+          else if (b.projection == 1) up_bound = &b;
+          else if (b.projection == 2) down_bound = &b;
+        }
+        const bool separate = f.separate_gate_up != 0;
+        const bool base_act = f.act == FLYX_MOE_SITU || f.act == FLYX_MOE_SWIGLU;
+        const bool biased = f.gate_b >= 0 || f.up_b >= 0 || f.down_b >= 0;
+        const int dtype = gate_bound ? bound_hybrid_dtype(*gate_bound, hot) : 0;
+        const int up_dtype = separate ? (up_bound ? bound_hybrid_dtype(*up_bound, hot) : 0) : dtype;
+        const int align = cold_split_block_align(dtype);
+        const int up_align = cold_split_block_align(up_dtype);
+        if (o.expert_hybrid >= 1 && base_act && !biased && cold_split_dot_type(dtype) && align > 0 &&
+            f.hidden > 0 && f.hidden % align == 0 && f.hidden <= kColdSplitMaxK &&
+            (!separate || (cold_split_dot_type(up_dtype) && up_align > 0 && f.hidden % up_align == 0 &&
+                           cold_split_f32_input(up_dtype) == cold_split_f32_input(dtype)))) {
+          auto track_gu = [&](int dt) {
+            if (cold_split_f32_input(dt)) {
+              hybrid_scratch.need_f32 = true;
+            } else {
+              hybrid_scratch.need_q8 = true;
+              if (dt == FLYX_DT_GGML_Q4_K) hybrid_scratch.need_f32 = true;
+            }
+            if (dt != FLYX_DT_GGML_Q8_0 && dt != FLYX_DT_GGML_NVFP4)
+              hybrid_scratch.worker_K = std::max(hybrid_scratch.worker_K, f.hidden);
+          };
+          hybrid_scratch.max_K = std::max(hybrid_scratch.max_K, f.hidden);
+          track_gu(dtype);
+          if (separate) track_gu(up_dtype);
+          if (!cold_split_f32_input(dtype) && (!separate || up_dtype == dtype)) {
+            const int down_dtype = down_bound ? bound_hybrid_dtype(*down_bound, hot) : 0;
+            const int down_align = cold_split_block_align(down_dtype);
+            if (cold_hybrid_down_type(down_dtype) && f.inter > 0 && down_align > 0 && f.inter % down_align == 0 &&
+                f.inter <= kColdSplitMaxK) {
+              hybrid_scratch.max_down_I = std::max(hybrid_scratch.max_down_I, f.inter);
+              if (down_dtype != FLYX_DT_GGML_Q8_0 && down_dtype != FLYX_DT_GGML_NVFP4)
+                hybrid_scratch.worker_K = std::max(hybrid_scratch.worker_K, f.inter);
+            }
           }
         }
       }
     }
-    if (max_hybrid_down_I > 0)
-      plan.pageable_bytes = size_add(plan.pageable_bytes, hybrid_whole_scratch_bytes(max_hybrid_down_I));
+    if (hybrid_scratch.max_K > 0) {
+      const int hybrid_threads =
+          o.expert_hybrid_threads > 0 ? std::min(o.expert_hybrid_threads, 64) : hybrid_pool_threads(o);
+      plan.pageable_bytes =
+          size_add(plan.pageable_bytes, hybrid_scratch_bytes(hybrid_scratch, hybrid_threads));
+    }
   }
   std::set<int> placed;
   for (int i = 0; i < d.n_blocks; ++i) {
@@ -657,12 +696,12 @@ static OffloadPlan make_plan(const flyx_model_desc& d, const BackendOptions& o) 
     plan.pinned_bytes = size_add(plan.pinned_bytes, sizeof(uint32_t));
   return plan;
 }
-OffloadPlan plan_offload(const flyx_model_desc& desc, const BackendOptions& options, uint64_t held_pinned,
+LoadLayout plan_offload(const flyx_model_desc& desc, const BackendOptions& options, uint64_t held_pinned,
                          uint64_t device_vram) {
   auto plan = make_plan(desc, options);
   // Cold experts on the CPU, or layers the CPU path does not compute kept whole: expert_path=cpu (or auto's choice
   // from the machine's rates) or expert_direct=0 asks for it, else what keeps them off mapped pages (said at load).
-  auto said = [&](OffloadPlan& p, std::string why) {
+  auto said = [&](LoadLayout& p, std::string why) {
     if (p.cold.pairs || p.kept_whole) p.cpu_why = std::move(why);
   };
   bool fell_back_to_cpu = false;
@@ -736,7 +775,7 @@ int mapped_profile_routes(const flyx_model_desc& d, const BackendOptions& option
   if (folder.empty() || !std::filesystem::is_directory(folder, ec)) return 0;
   auto cold = options;
   cold.gpu_experts = 0;  // derive the split geometry for all layers, without requiring all their pages to fit in RAM
-  const OffloadPlan plan = make_plan(d, cold);
+  const LoadLayout plan = make_plan(d, cold);
   if (!plan.direct) return 0;
   struct Layer {
     int visits = 0, top_k = 0;
