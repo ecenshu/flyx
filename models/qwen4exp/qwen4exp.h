@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <span>
 
+#include "core/interfaces/layer_work.h"
 #include "models/model.h"
 
 namespace flyx::models::qwen4exp {

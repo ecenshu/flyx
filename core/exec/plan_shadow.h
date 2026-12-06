@@ -16,6 +16,7 @@
 #include "core/interfaces/model.h"
 #include "core/plan/budget.h"
 #include "core/plan/chooser.h"
+#include "core/plan/rank_candidates.h"
 #include "flyx/backend_abi.h"
 
 namespace flyx {
@@ -45,6 +46,19 @@ struct PlanRecord {
   double bus_cold = -1, bus_scan = -1, bus_exact = -1;
   std::vector<plan::Forecast> matched;   // every candidate, predicted from this request's measurements
   std::vector<plan::Forecast> at_start;  // ... from the basis it started with (empty for a process's first request)
+  // rank_candidates' top-3 for this request's candidate (recorded, not wired).
+  // Filled when the load path calls the selector; the old chooser above
+  // stays the decision until then, so this changes no routing. Empty today.
+  std::vector<plan::OffloadCandidate> top_candidates;
+  // rank_candidates' refusals (candidate plus reason: unknown quotes, scope, or
+  // budget/decode filters), so a future shadow writer can carry what the
+  // selector would not rank. Empty with top_candidates.
+  std::vector<plan::RejectedCandidate> rejected_candidates;
+  // rank_candidates' measured-vs-baseline diagnostics (formula gaps and
+  // wider-slower-per-row anomalies): diagnosis flags only, never ranking inputs.
+  // Empty with top_candidates. Empty arrays stay out of default JSON so default
+  // telemetry is unchanged.
+  std::vector<plan::MeasuredTimeDiff> measured_time_diff;
   // The prompt's other execution orders, priced (not candidates: nothing runs them yet): passes of other rows on each
   // path, static (the load's workspace grown) or lent (scratch from the unwritten reservation for the prompt), and
   // layer-major MoE (attention in passes, each layer's MoE once over the whole prompt: its cold banks read once).
@@ -55,7 +69,7 @@ struct PlanRecord {
     bool fits = false;
   };
   std::vector<PromptPlan> prompt_plans;
-  int incumbent = -1, choice = -1, choice_at_start = -1;
+  int current = -1, choice = -1, choice_at_start = -1;
   // The model's inputs (shape, rates, the loaded choice, the calibration, the machine): what replays the forecasts.
   plan::ChooserInputs inputs;
   uint64_t machine = 0;
@@ -135,7 +149,7 @@ class PlanShadow {
   std::optional<uint64_t> exact_host_row_bytes_;
   int qsa_sink_ = 0;
   bool compact_hosted_copies_ = false;
-  int incumbent_ = -1;
+  int current_ = -1;
   bool live_ = false;
   int applied_ = -1;      // the candidate running: the load's until a plan is applied live
   uint64_t epoch_ = 0;    // plans applied live

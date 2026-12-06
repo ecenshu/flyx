@@ -10,6 +10,7 @@
 #include <memory>
 #include <string>
 
+#include "core/interfaces/layer_work.h"
 #include "models/model.h"
 
 namespace flyx::models::llama {

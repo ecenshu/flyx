@@ -1,0 +1,245 @@
+// Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
+// The per-layer work interface (2D offload, L1/L3 boundary): each layer kind's
+// model code turns an L2 placement plus an execution shape plus routing data
+// into an ordered list of dependent stages. L3 prices compute/kernel stages
+// from measured samples and transfer stages from measured transfer rates,
+// scheduling stages by their dependencies: it never branches on layer kind.
+//
+// Layering: pure shared types and declarations only. This header holds zero
+// implementations: every formula lives next to its layer kind's model code in
+// models/ (llama for plain GQA + sliding-window attention + dense FFN,
+// qwen4exp for QSA attention + MoE experts).
+#pragma once
+
+#include <optional>
+#include <string>
+#include <utility>
+#include <vector>
+
+#include "flyx/backend_abi.h"
+
+namespace flyx::interfaces {
+
+// Which device computes an offloaded expert's work. Owner-confirmed name:
+// ColdExpertPath (never ColdPath, zero aliases).
+enum class ColdExpertPath { gpu_reads_ram = 0, gpu_and_cpu = 1, cpu = 2 };
+
+// Which order a candidate's prefill passes run in. Owner-confirmed name:
+// PrefillOrder (never PassOrder, zero aliases).
+enum class PrefillOrder { pass_by_pass = 0, layer_by_layer = 1 };
+
+// How L2 counted a quote's bytes (or a routing / access-pattern estimate):
+// its own formula, a measurement, or a guess. Estimates rank labeled; only
+// measurements (or proven conservative bounds) authorize execution.
+enum class BytesCountedBy { backend_formula = 0, measurement = 1, estimate = 2 };
+
+// Routing statistics: the rows each expert of each layer serves in one pass.
+// Separate from SpeedTable (it is not a time): sampled from router output,
+// estimated uniformly before any sample exists. L2 uses it to size cold
+// traffic; layer_work uses it to size per-expert CPU work.
+struct ExpertRowCounts {
+  // rows_per_expert[layer][expert]: the rows that expert serves in one pass.
+  std::vector<std::vector<double>> rows_per_expert;
+  // How the counts were established: uniform_estimate() tags estimate;
+  // router-measured counts tag measurement.
+  BytesCountedBy counted_by = BytesCountedBy::estimate;
+  // Uniform routing prior: every expert of every layer serves rows * top_k /
+  // n_experts rows. Declared here, defined in core/plan/speed_table.cpp.
+  static ExpertRowCounts uniform_estimate(int layers, int n_experts, double rows, int top_k);
+};
+
+// One layer's geometry for the shared per-block-kind work formulas in
+// models/layer_work.h: EVERY model fills the SAME struct from its real
+// per-layer descriptor (no per-model dims structs, no per-model formula
+// copies). Pure struct, zero implementation.
+struct LayerDims {
+  int hidden = 0;
+  int inter = 0;  // dense FFN intermediate (0 where the layer is MoE)
+  int n_heads = 0;
+  int n_kv = 0;
+  int head_dim = 0;
+  int sliding_window = 0;  // 0: full causal context
+  int attn_gate = FLYX_GATE_NONE;  // q row layout (gate doubles q's rows)
+  // Sparse QSA attention (all zero: dense): this layer's OWN per-layer
+  // compress ratio / indexer fields, never one global metadata group.
+  int qsa_sink = 0;        // kept prefix positions (0: dense attention)
+  int qsa_keep = 0;        // kept groups per row
+  int qsa_group = 0;       // positions per QSA group
+  int qsa_index_heads = 0;  // indexer heads (0: no indexer on this layer)
+  int qsa_index_dim = 0;   // indexer key width
+  // Recurrent mixer (false: attention).
+  bool recurrent = false;
+  int gdn_nk = 0;
+  int gdn_nv = 0;
+  int gdn_dk = 0;
+  int gdn_dv = 0;
+  int gdn_conv = 0;
+  // MoE FFN (n_experts == 0: dense).
+  int n_experts = 0;
+  int top_k = 0;
+  int expert_inter = 0;  // one expert's intermediate width
+  int shared_inter = 0;  // shared expert's intermediate width (0: none)
+  // Hyper-connections and PLE where the layer has them.
+  bool hc = false;
+  int hc_streams = 0;
+  int hc_rank = 0;
+  int hc_wide = 0;
+  bool has_ple = false;
+  int ple_embed = 0;
+  double ple_table_row_bytes = -1;  // one table row (r rows are billed, never the whole table)
+  // Real byte sizes (>= 0) or -1 to derive the same set from dimensions: the
+  // hook fills them from its real tensor weights, other callers leave them
+  // derived.
+  double attn_qkv_bytes = -1;
+  double attn_o_bytes = -1;
+  double attn_index_bytes = -1;
+  double dense_ffn_bytes = -1;
+  double moe_router_bytes = -1;
+  double moe_expert_one_bytes = -1;  // one routed expert's gate+up+down
+  double moe_shared_bytes = -1;
+  double gdn_proj_bytes = -1;  // QKV+gate+beta+alpha projections (+ input norm)
+  double gdn_conv_bytes = -1;  // conv1d weight
+  double gdn_out_bytes = -1;   // out projection (+ output norm)
+  double hc_mix_bytes = -1;    // one MIX block's down+up+inject (+ norm)
+  double ple_bytes = -1;       // table + key + value + conv weights
+};
+
+// L2-given placement for one layer: where its KV and experts live and how its
+// weights arrive. The same (rows, context) with a different placement yields
+// different work.
+struct LayerPlacementInput {
+  // KV layout: exact positions on the device, the CPU attention segment
+  // [cpu_kv_begin, cpu_kv_end), whether newly produced KV is written to host,
+  // and the KV bytes of one position.
+  int gpu_kv_positions = 0;
+  int cpu_kv_begin = 0;
+  int cpu_kv_end = 0;
+  bool write_kv_to_host = false;
+  double kv_bytes_per_pos = 0;
+  // Expert placement: resident experts of this layer, the cold experts, and
+  // how the cold ones compute. On a MoE layer both lists must be explicit,
+  // disjoint, and cover 0..n_experts-1 together: residency is never invented
+  // (no even/odd default, no assumed path).
+  std::vector<int> gpu_experts;
+  std::vector<int> cold_expert_indices;
+  ColdExpertPath cold_path = ColdExpertPath::gpu_reads_ram;
+  // Weight residence: streamed per use (with a buffer pool), read from disk,
+  // staged through pageable host memory, and the L2-quoted move sizes. The
+  // quoted sizes are optional: an engaged quote carries the bytes; a missing
+  // quote (nullopt) is unknown and never silently reads as 0. Where
+  // stream_weights is true, L2 must quote weight_upload_bytes (and
+  // disk_read_bytes + host_staging_bytes where weight_on_disk): nothing is
+  // ever synthesized from dimensions.
+  bool stream_weights = false;
+  bool weight_on_disk = false;
+  bool weight_pageable_host = false;
+  std::optional<double> weight_upload_bytes;
+  std::optional<double> host_staging_bytes;
+  std::optional<double> disk_read_bytes;
+  // Explicitly measured KV access positions, where L2/backend measured each
+  // physical host/CPU partition independently:
+  //   1. measured_gpu_pcie_kv_positions: distinct KV positions the GPU reads from host RAM over PCIe;
+  //   2. measured_cpu_positions: KV positions the CPU reads and computes on.
+  // Absent: that partition stays on its model/estimate and keeps its non-measurement tag.
+  std::optional<double> measured_gpu_pcie_kv_positions;
+  std::optional<double> measured_cpu_positions;
+};
+
+// The execution shape of one pass: r rows starting at context position p.
+struct ExecutionShape {
+  int rows = 0;                 // r: the rows this pass computes
+  int context_pos = 0;          // p: the first row's context position
+  int rows_per_pass = 0;        // the pass width (vertical streaming chunks)
+  int attention_q_tile_rows = 0;  // kernel tiling factor for host-KV PCIe reads (0: no tiling)
+  int cpu_threads = 0;          // CPU threads sharing parallel expert work
+  flyx_dtype weight_dtype = FLYX_DT_BF16;
+  flyx_dtype compute_dtype = FLYX_DT_BF16;
+  flyx_dtype kv_dtype = FLYX_DT_BF16;
+};
+
+// Everything layer_work needs for one layer.
+struct LayerWorkInput {
+  int layer_index = 0;
+  LayerPlacementInput placement;
+  ExecutionShape shape;
+  const ExpertRowCounts* expert_rows = nullptr;
+  // Optional (stage_id, kernel) variants supplied by the model or backend.
+  // Unlisted stages keep kernel empty and never match measured_stage_ms.
+  std::vector<std::pair<std::string, std::string>> stage_kernels;
+};
+
+// One stage in LayerWork::stages: a unit of work on one hardware timeline.
+// No layer-kind tag: L3 schedules stages by device and depends_on only.
+// Cross-pass KV visibility and weight-upload grouping are explicit typed
+// flags below: L3 never interprets stage_id strings to discover them.
+struct WorkStage {
+  enum class Device { gpu = 0, cpu = 1, pcie_h2d = 2, pcie_d2h = 3, disk = 4, host_ram_stage = 5 };
+
+  std::string stage_id;  // unique within the layer (e.g. "weight_upload")
+  Device device = Device::gpu;
+  flyx_dtype precision = FLYX_DT_BF16;
+  std::string kernel;  // kernel identity for measured_stage_ms matching (never empty for matching)
+  double bytes = 0;    // VRAM bytes (gpu), RAM bytes (cpu/host_ram_stage), move bytes (pcie_*/disk)
+  double flops = 0;
+  bool pinned_host = true;  // PCIe H2D/D2H rate selection
+  bool needs_copy_start = false;  // requires copy_start_ms when bytes > 0
+  bool needs_sync = false;        // requires sync_ms at the barrier/merge
+  bool waits_for_weight_buffer = false;   // weight streaming: waits for a free buffer slot
+  bool releases_weight_buffer = false;    // weight streaming: releases the slot when GPU use ends
+  bool waits_for_prev_layer_gpu = false;  // chains to the previous layer's GPU completion
+  // Explicit cross-pass / grouping identity (L3 uses ONLY these, never
+  // stage_id strings): weight-upload groups stream once, attention segments
+  // read the previous pass's KV, and kv_writeback provides it for the next.
+  bool is_weight_upload_group = false;
+  bool reads_prior_pass_kv = false;
+  bool writes_kv_for_next_pass = false;
+  // Optional per-expert CPU parallel work: CPU compute ONLY (transfers and
+  // the merge are separate stages and are never added here).
+  struct CpuWorkItem {
+    double bytes = 0;
+    double flops = 0;
+    flyx_dtype precision = FLYX_DT_BF16;
+  };
+  std::vector<CpuWorkItem> cpu_items;
+  // Indices into LayerWork::stages that finish before this stage starts.
+  std::vector<int> depends_on;
+};
+
+// One layer's work for r rows from position p: an ordered list of dependent
+// stages plus inspectable accounting. Combined layers (attention + MoE) emit
+// attention stages through attn_merge first, then router and experts.
+struct LayerWork {
+  int layer_index = 0;
+  std::vector<WorkStage> stages;
+  // Strictly disjoint attention pair counts summing to the exact total.
+  double gpu_attention_pairs = 0;
+  double cpu_attention_pairs = 0;
+  // Newly produced KV write-back, counted ONCE.
+  double kv_writeback_bytes = 0;
+  // Two independent physical host/CPU KV read partitions (bytes):
+  //   1. gpu_pcie_kv_bytes: KV the GPU reads from host RAM over PCIe;
+  //   2. cpu_ram_kv_bytes: KV the CPU reads and computes on.
+  double gpu_pcie_kv_bytes = 0;
+  double cpu_ram_kv_bytes = 0;
+  // Per-expert rows carried for inspection and tests.
+  std::vector<double> rows_per_expert;
+  // Validity: model inputs that are incomplete or out of range refuse cleanly
+  // here (valid = false with an explicit error) so L3 never prices them.
+  bool valid = true;
+  std::string error;
+  // How the routing counts (expert_rows) and each physical host/CPU KV access
+  // partition were established: a uniform prior or a modeled access pattern
+  // tags estimate and never authorizes execution; a partition tags
+  // measurement ONLY when that partition itself was observed. Modeled pair
+  // splits (and any whole-pattern summary containing an estimated partition)
+  // stay estimates.
+  BytesCountedBy routing_counted_by = BytesCountedBy::backend_formula;
+  BytesCountedBy access_pattern_counted_by = BytesCountedBy::backend_formula;
+  BytesCountedBy gpu_pcie_kv_counted_by = BytesCountedBy::backend_formula;
+  BytesCountedBy cpu_ram_kv_counted_by = BytesCountedBy::backend_formula;
+  // The execution shape this work prices: rows and first context position.
+  int rows = 0;
+  int context_pos = 0;
+};
+
+}  // namespace flyx::interfaces

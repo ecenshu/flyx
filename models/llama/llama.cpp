@@ -22,6 +22,7 @@
 #include "models/drafters/registry.h"
 #include "models/dv.h"
 #include "models/gguf.h"
+#include "models/layer_work.h"
 
 namespace flyx::models::llama {
 namespace {
@@ -123,6 +124,7 @@ class Llama final : public Model {
   bool build(const ModelFile& file, const ModelOptions& o, std::string* err);
   std::vector<flyx_node> prefill_program() const override;
   std::vector<flyx_node> round_program(int width, int d, bool given) const override;
+  interfaces::LayerWork layer_work(const interfaces::LayerWorkInput& in) const override;
 
  private:
   void add_layers(std::vector<flyx_node>* p) const;
@@ -259,6 +261,16 @@ bool Llama::build(const ModelFile& file, const ModelOptions& o, std::string* err
     }
   }
   finish(H, V);
+  // A Llama layer is attention + MLP: anything else is a bad file, refused
+  // at open rather than priced wrong per layer. The hook re-checks kinds and
+  // reads exact weight bytes from the description per call.
+  for (size_t i = 0; i < layers_.size(); i += 2) {
+    const flyx_block& ab = desc().blocks[layers_[i]];
+    const flyx_block& mb = desc().blocks[layers_[i + 1]];
+    if (ab.kind != FLYX_BLOCK_ATTN) return *err = "layer " + std::to_string(i / 2) + ": not an attention block", false;
+    if (mb.kind != FLYX_BLOCK_MLP)
+      return *err = "layer " + std::to_string(i / 2) + ": not an MLP block", false;
+  }
   return true;
 }
 
@@ -308,6 +320,70 @@ std::vector<flyx_node> Llama::round_program(int width, int d, bool given) const 
 std::unique_ptr<Model> open(const ModelFile& file, const ModelOptions& o, std::string* err) {
   auto m = std::make_unique<Llama>(file);
   return m->build(file, o, err) ? std::move(m) : nullptr;
+}
+
+// The layer's work from its ACTUAL built blocks and exact weight bytes: the
+// entry point inspects only the real per-layer flyx_blocks and tensor views
+// for in.layer_index, fills the shared LayerDims, and calls the shared
+// per-block-kind formulas. No per-model dims, no per-model formula copies.
+interfaces::LayerWork Llama::layer_work(const interfaces::LayerWorkInput& in) const {
+  interfaces::LayerWork out;
+  out.layer_index = in.layer_index;
+  out.rows = in.shape.rows;
+  out.context_pos = in.shape.context_pos;
+  const int n = int(layers_.size()) / 2;
+  if (in.layer_index < 0 || in.layer_index >= n) {
+    out.valid = false;
+    out.error =
+        "layer " + std::to_string(in.layer_index) + " out of range (0.." + std::to_string(n - 1) + ")";
+    return out;
+  }
+  const flyx_block& ab = desc().blocks[layers_[size_t(2 * in.layer_index)]];
+  const flyx_block& mb = desc().blocks[layers_[size_t(2 * in.layer_index + 1)]];
+  if (ab.kind != FLYX_BLOCK_ATTN || mb.kind != FLYX_BLOCK_MLP) {
+    out.valid = false;
+    out.error = "layer " + std::to_string(in.layer_index) + ": not an attention + MLP layer";
+    return out;
+  }
+  auto weight_bytes = [&](int w) -> double {
+    if (w < 0 || w >= desc().n_weights || !desc().weights[w].t) return -1;
+    return double(desc().weights[w].t->nbytes);
+  };
+  interfaces::LayerDims dims;
+  dims.hidden = ab.attn.hidden;
+  dims.inter = mb.mlp.inter;
+  dims.n_heads = ab.attn.n_heads;
+  dims.n_kv = ab.attn.n_kv;
+  dims.head_dim = ab.attn.head_dim;
+  dims.sliding_window = ab.attn.window;
+  dims.attn_gate = ab.attn.gate;
+  dims.attn_qkv_bytes = 0;
+  for (int w : {ab.attn.q, ab.attn.k, ab.attn.v}) {
+    const double b = weight_bytes(w);
+    if (b < 0) {
+      out.valid = false;
+      out.error = "layer " + std::to_string(in.layer_index) + ": unreadable attention weight";
+      return out;
+    }
+    dims.attn_qkv_bytes += b;
+  }
+  dims.attn_o_bytes = weight_bytes(ab.attn.o);
+  if (dims.attn_o_bytes < 0) {
+    out.valid = false;
+    out.error = "layer " + std::to_string(in.layer_index) + ": unreadable attention weight";
+    return out;
+  }
+  dims.dense_ffn_bytes = 0;
+  for (int w : {mb.mlp.gate, mb.mlp.up, mb.mlp.down}) {
+    const double b = weight_bytes(w);
+    if (b < 0) {
+      out.valid = false;
+      out.error = "layer " + std::to_string(in.layer_index) + ": unreadable MLP weight";
+      return out;
+    }
+    dims.dense_ffn_bytes += b;
+  }
+  return build_layer_work(in, dims);
 }
 
 }  // namespace flyx::models::llama
