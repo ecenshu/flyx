@@ -10,9 +10,8 @@
 // independent external-drafter sub-matrices, KV cells that are never
 // borrowable, PLE lookup tables, vision model parts, and on-demand
 // re-quoting, all from the same backend quotes. Rank-time L3 quote building
-// (issue_rank_quote: this class is QuoteIssuer's friend) reads
-// core/plan/rank_candidates.h; rank_candidates.h itself never includes this
-// header (it only forward-declares MemoryTable).
+// (issue_rank_quote) reads core/plan/rank_candidates.h; rank_candidates.h
+// itself never includes this header (it only forward-declares MemoryTable).
 //
 // What this file guarantees: the table never guesses a missing backend quote,
 // keeps capacity bytes and QSA PCIe traffic in separate books, counts money
@@ -84,7 +83,7 @@ struct MemoryEntry {
   // matmuls, runs at prefill when an image is present).
   enum class Kind { moe_expert, whole_layer, mtp_layer, drafter_part, kv_part, ple_part, vision_part };
   Kind kind = Kind::moe_expert;
-  bool borrowable = true;   // prefill may temporarily lend resident experts; KV never
+  bool borrowable = true;   // prefill may temporarily borrow resident experts; KV never
   int layer_group = 0;      // (n_experts, top_k) group from the backend plan
   int drafter_id = -1;      // -1: target matrix, >= 0: external drafter sub-matrix
   bool demotable = false;   // external drafters may be refused/demoted; target never
@@ -208,6 +207,8 @@ struct MemoryNeeded {
     int rows_per_pass = 0;
     uint64_t workspace_bytes = 0;
     uint64_t session_growth_bytes = 0;
+    uint64_t session_pinned_growth_bytes = 0;
+    std::optional<uint64_t> new_pinned_weight_bytes;
     bool workspace_quoted = false;  // true where backend workspace_quote(req) succeeded for this candidate
     uint64_t device_bytes = 0;         // weights + runtime on the device
     uint64_t pinned_ram_bytes = 0;    // weights + runtime pinned host
@@ -259,6 +260,7 @@ struct MemoryNeeded {
     interfaces::ColdExpertPath cold_path = interfaces::ColdExpertPath::gpu_reads_ram;
     std::optional<std::string> borrow_target;
     std::optional<std::string> prior_candidate_id;  // prior placement ID that sized move_bytes
+    bool prior_layout_matches = true;               // full source layout equality (all flyx_seq_layout fields)
     bool shadow_only = false;  // frozen shadow quote: never authorizes apply or settle
     std::string make_quote_id() const;
     struct MemoryToReserve {
@@ -267,6 +269,7 @@ struct MemoryNeeded {
       uint64_t new_workspace_bytes = 0;
       uint64_t session_growth_bytes = 0;
       uint64_t pinned = 0;
+      uint64_t new_pinned = 0;
       uint64_t pageable = 0;
       uint64_t session_device = 0;
       uint64_t session_pinned = 0;
@@ -302,6 +305,14 @@ struct QuoteRequest {
   bool pre_open = false;
   std::optional<std::string> borrow_target;
   std::optional<std::string> current_candidate_id;
+  // Full source layout for prior-session re-quotes (non-identical transitions).
+  // Prior seq_size / MTP / drafter bills are quoted on THIS layout (or, where
+  // unset, on the observed source bill already issued for current_candidate_id),
+  // never on the destination's layout: the destination's copy_host (or any
+  // other layout field) must not leak into the prior bill, or session growth
+  // bills too small and an over-full move admits. Where neither is known the
+  // quote refuses instead of guessing.
+  std::optional<flyx_seq_layout> source_layout;
   std::optional<uint64_t> return_bytes;  // fenced return space quote for L4
 };
 
@@ -504,6 +515,26 @@ class MemoryTable {
   MemoryTable(MemoryTable&&) = default;
   MemoryTable& operator=(MemoryTable&&) = default;
   std::optional<MemoryNeeded> memory_needed(const QuoteRequest& req, std::string* refuse_reason) const;
+  // Validate ONLY: barrier, issued-quote binding with live re-verification,
+  // and the full admission peak (upload + new workspace + session growth +
+  // return fence) against live budgets, plus host headroom. Takes NO move
+  // callback and NO backend move handle, so by its C++ type signature it
+  // CANNOT move anything: the pass-boundary pre-check entry. The actual move
+  // goes through apply_plan, which re-validates fully at move time (state
+  // may have changed since this pre-check).
+  bool check_plan(
+      uint64_t quote_version, const std::string& quote_id,
+      const std::function<bool()>& barrier_held,
+      std::string* refuse_reason = nullptr,
+      bool is_settle = false,
+      std::optional<uint64_t> return_fence_override = std::nullopt,
+      std::optional<uint64_t> live_device_free = std::nullopt,
+      std::optional<uint64_t> live_pinned_free = std::nullopt,
+      std::optional<uint64_t> live_pageable_free = std::nullopt,
+      std::optional<int> override_sessions = std::nullopt) const;
+  // Validate + move: re-validates fully at move time (never trusts the
+  // pass-boundary check_plan result), then runs apply_fn exactly once. The
+  // move callback runs the backend mechanics; validation never moves.
   bool apply_plan(
       uint64_t quote_version, const std::string& quote_id,
       const std::function<bool()>& barrier_held,
@@ -514,8 +545,7 @@ class MemoryTable {
       std::optional<uint64_t> live_device_free = std::nullopt,
       std::optional<uint64_t> live_pinned_free = std::nullopt,
       std::optional<uint64_t> live_pageable_free = std::nullopt,
-      std::optional<int> override_sessions = std::nullopt,
-      bool perform_move = true) const;
+      std::optional<int> override_sessions = std::nullopt) const;
 
  private:
   friend struct MemoryTableTestAccess;
@@ -565,6 +595,16 @@ class MemoryTable {
   std::optional<MemoryNeeded::CandidateQuote> read_issued_quote_checked(
       uint64_t quote_version, const std::string& quote_id, AvailableMemory* snap_after_out,
       std::string* refuse_reason = nullptr) const;
+  // Full move-time validation shared by check_plan (pass-boundary pre-check)
+  // and apply_plan (move): barrier, live quote re-verification, full
+  // admission peaks, and host headroom. Returns the validated quote for
+  // apply_plan's move callback.
+  std::optional<MemoryNeeded::CandidateQuote> validated_plan_for_apply(
+      uint64_t quote_version, const std::string& quote_id,
+      const std::function<bool()>& barrier_held, bool is_settle,
+      std::optional<uint64_t> return_fence_override, std::optional<uint64_t> live_device_free,
+      std::optional<uint64_t> live_pinned_free, std::optional<uint64_t> live_pageable_free,
+      std::optional<int> override_sessions, std::string* refuse_reason) const;
   // Apply lookup: verify an issued quote against live backend state.
   std::optional<MemoryNeeded::CandidateQuote> read_issued_quote(
       uint64_t quote_version, const std::string& quote_id, std::string* refuse_reason = nullptr) const;
@@ -642,8 +682,8 @@ class MemoryTable {
   using LayerWorkSource =
       std::function<std::optional<interfaces::LayerWork>(const interfaces::LayerWorkInput&)>;
   // Builds the L3 CandidateQuote for an AUTHORITATIVE bill (must equal the
-  // stored issued quote at this epoch, else refused) and mints its real L2
-  // IssuedQuote via the sealed QuoteIssuer (this class is its friend). The
+  // stored issued bill at this epoch, else refused) and mints its real L2
+  // IssuedQuote through the checked issue() factory. The
   // issued reference is bound to the exact bill inputs through the canonical
   // quote_id (placement, K/V layout incl. pinned/pageable host class, move
   // bytes, drafters) plus the authoritative stored bill this method

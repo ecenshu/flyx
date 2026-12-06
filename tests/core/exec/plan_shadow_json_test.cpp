@@ -238,13 +238,30 @@ int main() {
     }
   }
 
+  {  // Blocking 7: plan_shadow JSON wire dump preserves legacy "lent_scratch" key.
+    PlanRecord r;
+    r.present = true;
+    plan::Forecast f;
+    f.plan.prefill_path = plan::kMapped;
+    f.plan.decode_path = plan::kMapped;
+    f.plan.pass_rows = 1024;
+    f.plan.borrowed_scratch = true;
+    f.feasible = true;
+    f.layout.fits = true;
+    r.matched.push_back(f);
+    const std::string j = plan_record_json(r, false);
+    check(j.find("\"lent_scratch\":true") != std::string::npos &&
+              j.find("\"borrowed_scratch\"") == std::string::npos,
+          "Blocking 7: plan_shadow wire dump preserves lent_scratch key");
+  }
+
   {  // Canonical placement comparison: display strings never compare.
     auto make_old = [] {
       plan::Forecast f;
       f.plan.prefill_path = plan::kMapped;
       f.plan.decode_path = plan::kMapped;
       f.plan.pass_rows = 1024;
-      f.plan.lent_scratch = false;
+      f.plan.borrowed_scratch = false;
       f.layout.device_positions = 0;
       f.layout.hosted = 0;
       f.layout.strata_from = 0;
@@ -303,13 +320,13 @@ int main() {
       const auto m = flyx::compare_placements(old, 1, 8, interfaces::PrefillOrder::pass_by_pass, nq);
       check(m.has_value() && *m == false, "canonical differs on split prefill-decode path");
     }
-    // Differs on lent scratch.
+    // Differs on borrowed scratch.
     {
       auto old = make_old();
-      old.plan.lent_scratch = true;
+      old.plan.borrowed_scratch = true;
       auto nq = make_new();
       const auto m = flyx::compare_placements(old, 1, 8, interfaces::PrefillOrder::pass_by_pass, nq);
-      check(m.has_value() && *m == false, "canonical differs on lent scratch");
+      check(m.has_value() && *m == false, "canonical differs on borrowed scratch");
     }
     // Differs on order.
     {
@@ -502,10 +519,10 @@ int main() {
 
     const std::string normal_id = plan::format_candidate_id(
         1, 0, 0, 0, 0, interfaces::PrefillOrder::pass_by_pass, interfaces::ColdExpertPath::gpu_reads_ram, std::nullopt, 256);
-    const std::string loaned_id =
+    const std::string borrowed_id =
         plan::format_candidate_id(1, 0, 0, 0, 0, interfaces::PrefillOrder::pass_by_pass,
-                                  interfaces::ColdExpertPath::gpu_reads_ram, std::optional<std::string>("prefill_loan"), 512);
-    check(loaned_id != normal_id, "loaned id differs from normal (borrow target)");
+                                  interfaces::ColdExpertPath::gpu_reads_ram, std::optional<std::string>("prefill_borrow"), 512);
+    check(borrowed_id != normal_id, "borrowed id differs from normal (borrow target)");
 
     ShadowSnapshot base_snap;
     base_snap.generation = 7;
@@ -520,7 +537,7 @@ int main() {
 
     EnvGuard new_planner_guard(env::kUseNewPlanner, "1");
 
-    // (a) Loan returned before request end: loaned wall never binds to normal; unavailable + empty top.
+    // (a) Borrow returned before request end: borrowed wall never binds to normal; unavailable + empty top.
     {
       g_fake = {};
       PlanShadow ps;
@@ -528,14 +545,14 @@ int main() {
       ps.set_shadow_snapshot(base_snap);
       auto b = ps.begin(&api, fake_bm, 0, 256, 0);
       check(b.ok && b.shadow_version == 7, "begin captures generation 7 (case a)");
-      b.prefill_loaned = true;
-      b.pass_timings = {{loaned_id, 0, 256, 10.0, 7}};
+      b.prefill_borrowed = true;
+      b.pass_timings = {{borrowed_id, 0, 256, 10.0, 7}};
       ps.advance_shadow_version();
       const PlanRecord r = ps.end(&api, fake_bm, b, 0, 256, 1, 10.0, 0, 1, 0, 0.0);
       check(r.present && r.top_candidates.empty() && r.planner_comparison.active &&
                 r.planner_comparison.new_choice.empty() && !r.planner_comparison.agrees.has_value() &&
                 r.planner_comparison.status == "unavailable",
-            "real PlanShadow::end rejects loaned/returned request as unavailable with empty top");
+            "real PlanShadow::end rejects borrowed/returned request as unavailable with empty top");
     }
 
     // (b) Generation changes mid-capture inside PlanShadow::end() -> invalid -> unavailable.
@@ -545,7 +562,7 @@ int main() {
       check(ps.init(ls), "PlanShadow::init succeeds (case b)");
       ps.set_shadow_snapshot(base_snap);
       auto b = ps.begin(&api, fake_bm, 0, 256, 0);
-      b.prefill_loaned = false;
+      b.prefill_borrowed = false;
       b.pass_timings = {{normal_id, 0, 256, 10.0, 7}};
       g_fake.ps = &ps;
       g_fake.bump_in_memory = true;
@@ -563,7 +580,7 @@ int main() {
       check(ps.init(ls), "PlanShadow::init succeeds (case c)");
       ps.set_shadow_snapshot(base_snap);
       auto b = ps.begin(&api, fake_bm, 0, 256, 0);
-      b.prefill_loaned = false;
+      b.prefill_borrowed = false;
       b.pass_timings.clear();
       const PlanRecord r = ps.end(&api, fake_bm, b, 0, 256, 1, 10.0, 1, 2, 1, 5.0);
       check(r.present && r.top_candidates.empty() && r.planner_comparison.active &&
@@ -572,7 +589,7 @@ int main() {
             "real PlanShadow::end never attaches aggregate prefill_ms when pass_timings is empty");
     }
 
-    // (d) Bound non-loaned pass timed at timing time with matching id/pos/rows & unchanged generation.
+    // (d) Bound non-borrowed pass timed at timing time with matching id/pos/rows & unchanged generation.
     // The stub model supplies no LayerWork and the shadow holds no measured
     // SpeedTable samples, so no L3 quote can price: the request publishes
     // unavailable with empty top (never a fabricated rank). The snapshot
@@ -583,7 +600,7 @@ int main() {
       check(ps.init(ls), "PlanShadow::init succeeds (case d)");
       ps.set_shadow_snapshot(base_snap);
       auto b = ps.begin(&api, fake_bm, 0, 256, 0);
-      b.prefill_loaned = false;
+      b.prefill_borrowed = false;
       b.pass_timings = {{normal_id, 0, 256, 10.0, 7}};
       const PlanRecord r = ps.end(&api, fake_bm, b, 0, 256, 1, 10.0, 1, 2, 1, 5.0);
       check(r.present && r.top_candidates.empty() && r.planner_comparison.active &&
@@ -602,7 +619,7 @@ int main() {
       check(ps.init(ls), "PlanShadow::init succeeds (case e)");
       ps.set_shadow_snapshot(base_snap);
       auto b = ps.begin(&api, fake_bm, 0, 256, 0);
-      b.prefill_loaned = false;
+      b.prefill_borrowed = false;
       b.pass_timings = {{normal_id, 0, 256, 10.0, 7}};
       g_fake.ps = &ps;
       g_fake.bump_in_cold_routes = true;
@@ -620,7 +637,7 @@ int main() {
       check(ps.init(ls), "PlanShadow::init succeeds (case f)");
       ps.set_shadow_snapshot(base_snap);
       auto b = ps.begin(&api, fake_bm, 0, 256, 0);
-      b.prefill_loaned = false;
+      b.prefill_borrowed = false;
       b.pass_timings = {{normal_id, 0, 256, 10.0, 7}};
       ps.run_before_saving_for_test([&]() { ps.advance_shadow_version(); });
       const PlanRecord r = ps.end(&api, fake_bm, b, 0, 256, 1, 10.0, 1, 2, 1, 5.0);
@@ -644,7 +661,7 @@ int main() {
       check(ps.shadow_version() == 8, "delayed gen-7 snapshot never rolls generation 8 backwards");
       auto b = ps.begin(&api, fake_bm, 0, 256, 0);
       b.shadow_version = 7;  // a request bound before the bump
-      b.prefill_loaned = false;
+      b.prefill_borrowed = false;
       b.pass_timings = {{normal_id, 0, 256, 10.0, 7}};
       const PlanRecord r = ps.end(&api, fake_bm, b, 0, 256, 1, 10.0, 1, 2, 1, 5.0);
       check(r.present && r.top_candidates.empty() && r.planner_comparison.active &&

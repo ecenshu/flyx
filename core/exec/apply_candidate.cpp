@@ -25,7 +25,7 @@ bool validate_request_and_backend(const ApplyRequest& req, const ApplyBackend& b
   return true;
 }
 
-bool validate_quote_binding(const ApplyRequest& req, const MemoryNeeded::CandidateQuote& q, bool allow_borrow,
+bool validate_quote_binding(const ApplyRequest& req, const MemoryNeeded::CandidateQuote& q,
                             std::string* reason) {
   auto fail = [&](const std::string& msg) {
     if (reason) *reason = msg;
@@ -44,8 +44,9 @@ bool validate_quote_binding(const ApplyRequest& req, const MemoryNeeded::Candida
     return fail("desired candidate_id '" + req.desired.candidate_id + "' != quote '" + q.candidate_id + "'");
   if (q.pre_open != req.reservation.pre_open)
     return fail("pre-open mismatch between quote and reservation");
-  if (!allow_borrow && q.borrow_target.has_value())
-    return fail("borrowing is not supported in PR 2 (deferred to PR 3 Track D): candidate carries borrow_target");
+  // Track D: borrowing now executes through L4. L2-issued borrow quotes
+  // (borrow_target present) are admitted or refused atomically here; the old
+  // PR 2 refusal ("borrowing is not supported") is deleted.
   if (q.shadow_only)
     return fail("frozen shadow quote cannot authorize apply or settle: live authority ledger required");
   if (req.quote.has_value() && *req.quote != q)
@@ -101,7 +102,7 @@ void publish_from_snapshot(const ApplyBackend::Snapshot& snap, const std::string
   out->published_quote_version = snap.quote_version;
   out->published_device_free = *snap.device_free;
   out->published_host_free = std::nullopt;
-  out->published_host_pinned_free = *snap.host_pinned_free;
+  out->published_host_pinned_free = snap.host_pinned_free;
   out->published_host_pageable_free = *snap.host_pageable_free;
   out->return_reserved = false;
 }
@@ -150,7 +151,7 @@ ApplyResult run_apply_or_settle(const ApplyRequest& req, const ApplyBackend& bac
                     std::to_string(req.reservation.quote_version) + ", backend at " +
                     std::to_string(before->quote_version) + "; L2 re-quotes");
   }
-  if (!before->device_free || !before->host_pinned_free || !before->host_pageable_free) {
+  if (!before->device_free || !before->host_pageable_free) {
     return rejected(is_settle ? "backend cannot report pre-settle budgets"
                               : "backend cannot report pre-move budgets");
   }
@@ -161,7 +162,6 @@ ApplyResult run_apply_or_settle(const ApplyRequest& req, const ApplyBackend& bac
     override_sessions = before->committed_sessions;
   }
 
-  const bool perform_move = is_settle ? !req.another_request_open : req.move_requested;
   const std::function<bool()> barrier_cb =
       applying_path ? backend.barrier_held : std::function<bool()>([] { return true; });
 
@@ -170,7 +170,7 @@ ApplyResult run_apply_or_settle(const ApplyRequest& req, const ApplyBackend& bac
   const bool applied_ok = backend.memory_table->apply_plan(
       req.reservation.quote_version, req.reservation.quote_id, barrier_cb,
       [&](const MemoryNeeded::CandidateQuote& q, std::string* refuse_reason) -> bool {
-        if (!validate_quote_binding(req, q, /*allow_borrow=*/false, refuse_reason)) {
+        if (!validate_quote_binding(req, q, refuse_reason)) {
           out.active = ChosenCandidate{};
           out.published_quote_version = 0;
           return false;
@@ -233,13 +233,27 @@ ApplyResult run_apply_or_settle(const ApplyRequest& req, const ApplyBackend& bac
           if (refuse_reason) *refuse_reason = "insufficient pageable reservation: admitted below quote need";
           return false;
         }
-        if (*before->host_pinned_free != UINT64_MAX && req.reservation.pinned_ram_bytes > *before->host_pinned_free) {
-          if (refuse_reason) {
-            *refuse_reason = is_settle ? "settle pinned headroom short"
-                                       : (req.reservation.pre_open ? "pre-open pinned headroom short"
-                                                                   : "pinned headroom short");
+        const uint64_t extra_pinned_res =
+            req.reservation.pinned_ram_bytes > need->pinned ? req.reservation.pinned_ram_bytes - need->pinned : 0;
+        const uint64_t check_pinned =
+            need->new_pinned > UINT64_MAX - extra_pinned_res ? UINT64_MAX : need->new_pinned + extra_pinned_res;
+        if (check_pinned > 0) {
+          if (!before->host_pinned_free) {
+            if (refuse_reason) {
+              *refuse_reason = is_settle ? "settle pinned headroom unknown"
+                                         : (req.reservation.pre_open ? "pre-open pinned headroom unknown"
+                                                                     : "pinned headroom unknown");
+            }
+            return false;
           }
-          return false;
+          if (*before->host_pinned_free != UINT64_MAX && check_pinned > *before->host_pinned_free) {
+            if (refuse_reason) {
+              *refuse_reason = is_settle ? "settle pinned headroom short"
+                                         : (req.reservation.pre_open ? "pre-open pinned headroom short"
+                                                                     : "pinned headroom short");
+            }
+            return false;
+          }
         }
         if (*before->host_pageable_free != UINT64_MAX &&
             req.reservation.pageable_ram_bytes > *before->host_pageable_free) {
@@ -259,7 +273,7 @@ ApplyResult run_apply_or_settle(const ApplyRequest& req, const ApplyBackend& bac
             (!is_settle && !req.move_requested && req.another_request_open)) {
           if (!is_settle && !validate_deferred_return_source(q, *before, refuse_reason)) return false;
           out.status = ApplyStatus::return_later;
-          out.reason = "lent pages stay at recorded split: another request open, return due after last close";
+          out.reason = "borrowed pages stay at recorded split: another request open, return due after last close";
           out.return_reserved = true;
           handled = true;
           return true;
@@ -327,7 +341,7 @@ ApplyResult run_apply_or_settle(const ApplyRequest& req, const ApplyBackend& bac
           }
           if (is_settle) {
             out.status = ApplyStatus::return_later;
-            out.reason = "return still due: backend holds lent pages (rc=" + std::to_string(rc) + ")";
+            out.reason = "return still due: backend holds borrowed pages (rc=" + std::to_string(rc) + ")";
             out.return_reserved = true;
             handled = true;
             return true;
@@ -384,7 +398,8 @@ ApplyResult run_apply_or_settle(const ApplyRequest& req, const ApplyBackend& bac
           handled = true;
           return true;
         }
-        if (!after->device_free || !after->host_pinned_free || !after->host_pageable_free) {
+        if (!after->device_free || !after->host_pageable_free ||
+            (before->host_pinned_free.has_value() && !after->host_pinned_free.has_value())) {
           out = isolated(is_settle ? "settle budget missing" : "post-move budget missing");
           handled = true;
           return true;
@@ -397,10 +412,9 @@ ApplyResult run_apply_or_settle(const ApplyRequest& req, const ApplyBackend& bac
       is_settle,
       req.reservation.return_bytes,
       *before->device_free,
-      *before->host_pinned_free,
+      before->host_pinned_free,
       *before->host_pageable_free,
-      override_sessions,
-      perform_move);
+      override_sessions);
 
   if (!applied_ok) return rejected(apply_err);
   if (!handled) return rejected("apply_plan did not produce an outcome");

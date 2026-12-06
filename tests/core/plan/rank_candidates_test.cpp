@@ -64,23 +64,7 @@ void operator delete[](void* p, std::size_t) noexcept { test_free(p); }
 void operator delete(void* p, const std::nothrow_t&) noexcept { test_free(p); }
 void operator delete[](void* p, const std::nothrow_t&) noexcept { test_free(p); }
 
-namespace flyx::plan {
-struct QuoteIssuerTestAccess {
-  static IssuedQuote mint(uint64_t epoch, std::string quote_id) {
-    return QuoteIssuer::issue_quote(epoch, std::move(quote_id));
-  }
-  static IssuedQuote mint_replacement(uint64_t epoch, std::string quote_id, const Placement& prefill_placement,
-                                      const PhaseQuote& new_decode,
-                                      const std::optional<PlacementChangeQuote>& new_edge,
-                                      int remaining_decode_tokens) {
-    return QuoteIssuer::issue_replacement_quote(epoch, std::move(quote_id), prefill_placement, new_decode, new_edge,
-                                                remaining_decode_tokens);
-  }
-};
-}  // namespace flyx::plan
-
 namespace {
-
 bool near(double a, double b, double eps = 1e-6) {
   return std::fabs(a - b) <= eps * std::max(1.0, std::fabs(b));
 }
@@ -225,19 +209,20 @@ interfaces::LayerWorkInput layer_input(int layer, int rows, int pos, int rows_pe
   return in;
 }
 
-// Fake L2 quote issuer for PR 1 tests: reaches sealed QuoteIssuer ONLY via
-// explicit QuoteIssuerTestAccess friend helper (PR 2's MemoryTable becomes the real friend).
+// Fake L2 quote issuer for PR 1 tests: calls the checked IssuedQuote
+// factories directly (no seal, no friend gate; authority at apply time comes
+// from L2's live re-validation, not from who minted the value).
 struct FakeQuoteIssuer {
   static plan::IssuedQuote mint(uint64_t epoch, std::string quote_id) {
-    return plan::QuoteIssuerTestAccess::mint(epoch, std::move(quote_id));
+    return plan::IssuedQuote::issue(epoch, std::move(quote_id));
   }
   static plan::IssuedQuote mint_replacement(uint64_t epoch, std::string quote_id,
                                             const plan::Placement& prefill_placement,
                                             const plan::PhaseQuote& new_decode,
                                             const std::optional<plan::PlacementChangeQuote>& new_edge,
                                             int remaining_decode_tokens) {
-    return plan::QuoteIssuerTestAccess::mint_replacement(epoch, std::move(quote_id), prefill_placement, new_decode,
-                                                         new_edge, remaining_decode_tokens);
+    return plan::IssuedQuote::issue_replacement(epoch, std::move(quote_id), prefill_placement, new_decode, new_edge,
+                                                remaining_decode_tokens);
   }
 };
 
@@ -2657,10 +2642,10 @@ int main(int argc, char** argv) {
       check(ranked.empty() && refused_with(refused, "cached prompt"),
             "cached reply with no replay or tail recomputation refuses instead of ranking at 0 ms");
     }
-    // (4) Pre-delivery prefill loan return (generation.cpp:648-663) IS priced
+    // (4) Pre-delivery prefill borrow return (generation.cpp:648-663) IS priced
     // into TTFT, while post-delivery prefill_to_decode transitions stay excluded.
     {
-      auto run_loan_return = [&](bool before_first_token) {
+      auto run_borrow_return = [&](bool before_first_token) {
         plan::RankInputs in;
         in.speed = test_speed();
         in.request_work.prompt_rows = 64;
@@ -2672,7 +2657,7 @@ int main(int argc, char** argv) {
         plan::Placement dec = pre;
         dec.gpu_layers = 1;
         plan::CandidateQuote q =
-            make_quote("loan", pre, dec, llama_passes(1, 64, 64, 0, false), single_interval(1, 64, 8, 1, 1.0), 1, "ql");
+            make_quote("borrow", pre, dec, llama_passes(1, 64, 64, 0, false), single_interval(1, 64, 8, 1, 1.0), 1, "ql");
         plan::PlacementChangeQuote e = zero_edge(pre, dec);
         e.return_bytes = 64ULL << 20;
         e.measured_elapsed_ms = 7.0;
@@ -2682,12 +2667,12 @@ int main(int argc, char** argv) {
         in.candidates.push_back(std::move(q));
         return plan::rank_candidates(in);
       };
-      const auto pre_del = run_loan_return(true);
-      const auto post_del = run_loan_return(false);
-      check(pre_del.size() == 1 && post_del.size() == 1, "both pre-delivery and post-delivery loan transitions rank");
+      const auto pre_del = run_borrow_return(true);
+      const auto post_del = run_borrow_return(false);
+      check(pre_del.size() == 1 && post_del.size() == 1, "both pre-delivery and post-delivery borrow transitions rank");
       if (pre_del.size() == 1 && post_del.size() == 1) {
         check(near(pre_del[0].ttft_ms, *pre_del[0].prefill_ms + 7.0, 1e-9),
-              "pre-delivery prefill loan return (generation.cpp:648-663) is priced into TTFT");
+              "pre-delivery prefill borrow return (generation.cpp:648-663) is priced into TTFT");
         check(near(post_del[0].ttft_ms, *post_del[0].prefill_ms, 1e-9),
               "post-delivery prefill_to_decode transition stays excluded from TTFT");
         check(near(pre_del[0].whole_ms.value_or(0), post_del[0].whole_ms.value_or(-1), 1e-9),
@@ -4210,10 +4195,10 @@ int main(int argc, char** argv) {
     }
   }
 
-  {  // Commit 6 Round 4 Regression 4: Sealed QuoteIssuer + bound decode intervals, rows/round, & bills.
-    static_assert(std::is_final_v<plan::QuoteIssuer>, "QuoteIssuer must be final so arbitrary callers cannot derive");
-    static_assert(!std::is_default_constructible_v<plan::QuoteIssuer>, "QuoteIssuer ctor must stay private");
-    static_assert(!std::is_copy_constructible_v<plan::QuoteIssuer>, "QuoteIssuer cannot be copied");
+  {  // Commit 6 Round 4 Regression 4: bound decode intervals, rows/round, & bills.
+    // (Track D: the sealed QuoteIssuer is deleted; the checked issue()
+    // factories plus matches_replacement keep the exact binding. Authority at
+    // apply time comes from L2's live re-validation, not from the seal.)
     const plan::Placement pre = make_placement(64, interfaces::PrefillOrder::pass_by_pass,
                                                interfaces::ColdExpertPath::gpu_reads_ram);
     plan::Placement dec = pre;

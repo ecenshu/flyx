@@ -189,6 +189,7 @@ std::string MemoryNeeded::CandidateQuote::make_quote_id() const {
   }
   out += "|PRIOR" + (prior_candidate_id.has_value() ? ("v:" + borrow_target_to_id_text(*prior_candidate_id))
                                                  : std::string("none"));
+  if (prior_candidate_id.has_value() && !prior_layout_matches) out += "|PLM0";
   out += "|ID" + candidate_id;
   return out;
 }
@@ -223,6 +224,7 @@ std::optional<MemoryNeeded::CandidateQuote::MemoryToReserve> MemoryNeeded::Candi
     out.return_fence = *return_bytes;
     out.new_workspace_bytes = workspace_bytes;
     out.session_growth_bytes = out.session_device;
+    out.new_pinned = sat_add(pinned_ram_bytes, out.session_pinned);
   } else {
     const uint64_t sessions = uint64_t(effective_sessions);
     out.session_device = sat_mul(session.device_bytes, sessions);
@@ -230,9 +232,18 @@ std::optional<MemoryNeeded::CandidateQuote::MemoryToReserve> MemoryNeeded::Candi
     out.session_pageable = sat_mul(session.pageable_ram_bytes, sessions);
     out.quoted_context_bytes = sat_add(sat_add(out.session_device, out.session_pinned), out.session_pageable);
     out.return_fence = return_bytes.value_or(0);
-    const bool is_stay = prior_candidate_id.has_value() && *prior_candidate_id == candidate_id;
+    const bool is_stay = prior_candidate_id.has_value() && *prior_candidate_id == candidate_id && prior_layout_matches;
     out.new_workspace_bytes = is_stay ? 0 : workspace_bytes;
     out.session_growth_bytes = is_stay ? 0 : sat_mul(session_growth_bytes, sessions);
+    if (!prior_candidate_id.has_value()) {
+      out.new_pinned = sat_add(pinned_ram_bytes, out.session_pinned);
+    } else if (is_stay) {
+      out.new_pinned = 0;
+    } else {
+      const uint64_t weight_new_pinned =
+          pinned_ram_bytes == 0 ? 0 : new_pinned_weight_bytes.value_or(pinned_ram_bytes);
+      out.new_pinned = sat_add(weight_new_pinned, sat_mul(session_pinned_growth_bytes, sessions));
+    }
   }
   out.device_admission = sat_add(sat_add(device_bytes, out.session_device), workspace_bytes);
   out.device_total = sat_add(out.device_admission, out.return_fence);
@@ -251,6 +262,71 @@ void sync_ledger_epoch(uint64_t current_epoch, uint64_t* ledger_epoch,
     if (requests) requests->clear();
     *ledger_epoch = current_epoch;
   }
+}
+
+bool same_seq_layout(const flyx_seq_layout& a, const flyx_seq_layout& b) {
+  return a.max_ctx == b.max_ctx && a.device_positions == b.device_positions &&
+         a.method == b.method && a.method_arg == b.method_arg &&
+         a.copy_host == b.copy_host && a.strata_from == b.strata_from;
+}
+
+uint64_t sat_add_u64_local(uint64_t a, uint64_t b) {
+  return a > UINT64_MAX - b ? UINT64_MAX : a + b;
+}
+
+bool ordered_device_peak_fits(const MemoryNeeded::CandidateQuote& q,
+                              const MemoryNeeded::CandidateQuote::MemoryToReserve& need,
+                              uint64_t vram_free, uint64_t fence, bool is_settle,
+                              bool include_fence, std::string* refuse_reason) {
+  auto refuse = [&](const std::string& msg) {
+    if (refuse_reason) *refuse_reason = msg;
+    return false;
+  };
+  if (q.pre_open) {
+    if (is_settle) return refuse("pre-open reservation cannot call settle_return");
+    const uint64_t total = include_fence ? sat_add_u64_local(need.device_admission, fence) : need.device_admission;
+    if (total > vram_free) {
+      return refuse(include_fence ? "pre-open device headroom short: admission plus return exceeds backend"
+                                  : "insufficient live VRAM: stored admission exceeds live free_vram, nothing moved");
+    }
+    return true;
+  }
+  if (!include_fence && !q.prior_candidate_id.has_value()) {
+    if (need.device_admission > vram_free) {
+      return refuse("insufficient live VRAM: stored admission exceeds live free_vram, nothing moved");
+    }
+    return true;
+  }
+  if (is_settle) {
+    if (!q.upload_bytes.has_value()) {
+      return refuse("unknown upload_bytes: settle_return requires explicit quoted upload_bytes");
+    }
+    const uint64_t settle_peak =
+        sat_add_u64_local(sat_add_u64_local(*q.upload_bytes, need.new_workspace_bytes), need.session_growth_bytes);
+    if (settle_peak > vram_free) {
+      return refuse("settle device headroom short: upload, workspace, and session growth exceed backend");
+    }
+    return true;
+  }
+  if (include_fence && !q.upload_bytes.has_value()) {
+    return refuse("unknown upload_bytes: non-pre-open move requires explicit quoted upload_bytes");
+  }
+  const uint64_t upload = q.upload_bytes.value_or(0);
+  const uint64_t pre_shrink_peak = sat_add_u64_local(upload, need.session_growth_bytes);
+  const uint64_t post_shrink_avail =
+      q.borrow_target.has_value() ? sat_add_u64_local(vram_free, q.download_bytes.value_or(0)) : vram_free;
+  const uint64_t no_fence_peak = sat_add_u64_local(pre_shrink_peak, need.new_workspace_bytes);
+  if (pre_shrink_peak > vram_free || no_fence_peak > post_shrink_avail) {
+    return refuse(include_fence ? "device headroom short: upload, workspace, session growth, and return exceed backend"
+                                : "insufficient live VRAM: incremental peak exceeds live free_vram, nothing moved");
+  }
+  if (include_fence) {
+    const uint64_t with_fence_peak = sat_add_u64_local(no_fence_peak, fence);
+    if (with_fence_peak > post_shrink_avail) {
+      return refuse("device headroom short: upload, workspace, session growth, and return exceed backend");
+    }
+  }
+  return true;
 }
 
 }  // namespace
@@ -774,30 +850,45 @@ std::optional<MemoryNeeded::CandidateQuote> MemoryTable::read_issued_quote_check
     last_snapshot_ = snap_after;
     return refuse("live bill state changed: weight, session, workspace, traffic, or move bytes changed");
   }
-  // Cold opens must fit the full resident admission footprint (plus return
-  // fence) in live VRAM; post-open stays check zero incremental allocation, and
-  // post-open transitions check fresh incremental upload + new workspace +
-  // session growth against live free_vram.
+  // One unified ordered peak check: cold opens fit admission in live VRAM, and
+  // post-open borrows credit shrink download_bytes first before checking
+  // workspace against post-shrink free VRAM.
   {
     std::string adm_reason;
     const auto need = stored.memory_to_reserve(&adm_reason);
     if (!need) return refuse(adm_reason);
-    const bool is_cold_open = stored.pre_open || !stored.prior_candidate_id.has_value();
-    if (is_cold_open) {
-      if (need->device_admission > snap_after->free_vram) {
-        return refuse("insufficient live VRAM: stored admission exceeds live free_vram, nothing moved");
-      }
-    } else {
-      const uint64_t inc_known =
-          sat_add_u64(stored.upload_bytes.value_or(0),
-                      sat_add_u64(need->new_workspace_bytes, need->session_growth_bytes));
-      if (inc_known > snap_after->free_vram) {
-        return refuse("insufficient live VRAM: incremental peak exceeds live free_vram, nothing moved");
-      }
+    std::string peak_err;
+    if (!ordered_device_peak_fits(stored, *need, snap_after->free_vram, 0, /*is_settle=*/false,
+                                  /*include_fence=*/false, &peak_err)) {
+      return refuse(peak_err);
     }
   }
   if (snap_after_out) *snap_after_out = *snap_after;
   return stored;
+}
+
+bool MemoryTable::check_plan(
+    uint64_t quote_version, const std::string& quote_id,
+    const std::function<bool()>& barrier_held,
+    std::string* refuse_reason,
+    bool is_settle,
+    std::optional<uint64_t> return_fence_override,
+    std::optional<uint64_t> live_device_free,
+    std::optional<uint64_t> live_pinned_free,
+    std::optional<uint64_t> live_pageable_free,
+    std::optional<int> override_sessions) const {
+  // Validate ONLY: no move callback exists on this entry, so by construction
+  // nothing here can move. The eventual move re-validates fully inside
+  // apply_plan (state may have changed since this pre-check).
+  if (refuse_reason) refuse_reason->clear();
+  if (shadow_only_) {
+    if (refuse_reason) *refuse_reason = "frozen shadow quote cannot authorize apply or settle: live authority ledger required";
+    return false;
+  }
+  return validated_plan_for_apply(quote_version, quote_id, barrier_held, is_settle, return_fence_override,
+                                  live_device_free, live_pinned_free, live_pageable_free, override_sessions,
+                                  refuse_reason)
+      .has_value();
 }
 
 bool MemoryTable::apply_plan(
@@ -810,37 +901,57 @@ bool MemoryTable::apply_plan(
     std::optional<uint64_t> live_device_free,
     std::optional<uint64_t> live_pinned_free,
     std::optional<uint64_t> live_pageable_free,
-    std::optional<int> override_sessions,
-    bool perform_move) const {
+    std::optional<int> override_sessions) const {
   if (refuse_reason) refuse_reason->clear();
   auto refuse = [&](const std::string& reason) {
     if (refuse_reason) *refuse_reason = reason;
     return false;
   };
   if (shadow_only_) return refuse("frozen shadow quote cannot authorize apply or settle: live authority ledger required");
-  if (!barrier_held || !barrier_held()) return refuse("sole-request barrier lost during apply: nothing moved");
   if (!apply_fn) return refuse("missing apply callback");
+  // Re-validate fully at move time: state may have changed since the
+  // pass-boundary check_plan pre-check (barrier, bills, headroom).
+  auto resolved = validated_plan_for_apply(quote_version, quote_id, barrier_held, is_settle, return_fence_override,
+                                           live_device_free, live_pinned_free, live_pageable_free,
+                                           override_sessions, refuse_reason);
+  if (!resolved) return false;
+  if (!barrier_held()) return refuse("sole-request barrier lost before move: nothing moved");
+  return apply_fn(*resolved, refuse_reason);
+}
+
+std::optional<MemoryNeeded::CandidateQuote> MemoryTable::validated_plan_for_apply(
+    uint64_t quote_version, const std::string& quote_id,
+    const std::function<bool()>& barrier_held, bool is_settle,
+    std::optional<uint64_t> return_fence_override, std::optional<uint64_t> live_device_free,
+    std::optional<uint64_t> live_pinned_free, std::optional<uint64_t> live_pageable_free,
+    std::optional<int> override_sessions, std::string* refuse_reason) const {
+  auto refuse_quote = [&](const std::string& reason) -> std::optional<MemoryNeeded::CandidateQuote> {
+    if (refuse_reason) *refuse_reason = reason;
+    return std::nullopt;
+  };
+  if (!barrier_held || !barrier_held()) return refuse_quote("sole-request barrier lost during apply: nothing moved");
 
   AvailableMemory snap_after;
   const auto resolved = read_issued_quote_checked(quote_version, quote_id, &snap_after, refuse_reason);
-  if (!resolved) return false;
-  if (!barrier_held()) return refuse("sole-request barrier lost during quote re-verification: nothing moved");
-  if (resolved->shadow_only) return refuse("frozen shadow quote cannot authorize apply or settle: live authority ledger required");
+  if (!resolved) return std::nullopt;
+  if (!barrier_held()) return refuse_quote("sole-request barrier lost during quote re-verification: nothing moved");
+  if (resolved->shadow_only)
+    return refuse_quote("frozen shadow quote cannot authorize apply or settle: live authority ledger required");
 
   const std::optional<int> effective_sessions =
       override_sessions.has_value() ? std::optional<int>(std::max(*override_sessions, resolved->committed_sessions))
                                     : std::nullopt;
   const auto need = resolved->memory_to_reserve(refuse_reason, effective_sessions);
-  if (!need) return false;
+  if (!need) return std::nullopt;
   if (return_fence_override.has_value() && resolved->return_bytes.has_value() &&
       *return_fence_override < need->return_fence) {
-    return refuse("insufficient return reservation: below quote return_bytes");
+    return refuse_quote("insufficient return reservation: below quote return_bytes");
   }
 
   const uint64_t vram_free = live_device_free.has_value() ? std::min(*live_device_free, snap_after.free_vram)
-                                                          : snap_after.free_vram;
+                                                           : snap_after.free_vram;
   const uint64_t fence = return_fence_override.has_value() ? std::max(*return_fence_override, need->return_fence)
-                                                           : need->return_fence;
+                                                            : need->return_fence;
   auto min_host_room = [](std::optional<uint64_t> snap_room, std::optional<uint64_t> caller_room)
       -> std::optional<uint64_t> {
     if (!snap_room.has_value()) return caller_room;
@@ -852,44 +963,32 @@ bool MemoryTable::apply_plan(
   const auto pinned_room = min_host_room(snap_after.pinned_host_budget, live_pinned_free);
   const auto pageable_room = min_host_room(snap_after.pageable_host_budget, live_pageable_free);
 
-  if (perform_move) {
-    if (resolved->pre_open) {
-      if (is_settle) return refuse("pre-open reservation cannot call settle_return");
-      if (sat_add_u64(need->device_admission, fence) > vram_free) {
-        return refuse("pre-open device headroom short: admission plus return exceeds backend");
-      }
-    } else if (is_settle) {
-      if (fence == 0) return refuse("no return space fenced: nothing to settle");
-      if (!resolved->upload_bytes.has_value()) {
-        return refuse("unknown upload_bytes: settle_return requires explicit quoted upload_bytes");
-      }
-      const uint64_t settle_peak =
-          sat_add_u64(sat_add_u64(*resolved->upload_bytes, need->new_workspace_bytes), need->session_growth_bytes);
-      if (settle_peak > vram_free) {
-        return refuse("settle device headroom short: upload, workspace, and session growth exceed backend");
-      }
-    } else {
-      if (!resolved->upload_bytes.has_value()) {
-        return refuse("unknown upload_bytes: non-pre-open move requires explicit quoted upload_bytes");
-      }
-      const uint64_t inc_peak =
-          sat_add_u64(sat_add_u64(*resolved->upload_bytes, need->new_workspace_bytes),
-                      sat_add_u64(need->session_growth_bytes, fence));
-      if (inc_peak > vram_free) {
-        return refuse("device headroom short: upload, workspace, session growth, and return exceed backend");
-      }
+  // Move-time admission peaks, always enforced (no deferred-validation
+  // bypass): one ordered peak check shared across check_plan and apply_plan.
+  {
+    if (is_settle && !resolved->pre_open && fence == 0) {
+      return refuse_quote("no return space fenced: nothing to settle");
+    }
+    std::string peak_err;
+    if (!ordered_device_peak_fits(*resolved, *need, vram_free, fence, is_settle, /*include_fence=*/true, &peak_err)) {
+      return refuse_quote(peak_err);
     }
   }
-  if (pinned_room.has_value() && *pinned_room != UINT64_MAX && need->pinned > *pinned_room) {
-    return refuse(is_settle ? "settle pinned headroom short"
-                            : (resolved->pre_open ? "pre-open pinned headroom short" : "pinned headroom short"));
+  if (need->new_pinned > 0) {
+    if (!pinned_room.has_value()) {
+      return refuse_quote("pinned headroom unknown");
+    }
+    if (*pinned_room != UINT64_MAX && need->new_pinned > *pinned_room) {
+      return refuse_quote(is_settle ? "settle pinned headroom short"
+                                    : (resolved->pre_open ? "pre-open pinned headroom short" : "pinned headroom short"));
+    }
   }
   if (pageable_room.has_value() && *pageable_room != UINT64_MAX && need->pageable > *pageable_room) {
-    return refuse(is_settle ? "settle pageable headroom short"
-                            : (resolved->pre_open ? "pre-open pageable headroom short" : "pageable headroom short"));
+    return refuse_quote(is_settle ? "settle pageable headroom short"
+                                  : (resolved->pre_open ? "pre-open pageable headroom short"
+                                                        : "pageable headroom short"));
   }
-  if (!barrier_held()) return refuse("sole-request barrier lost before move: nothing moved");
-  return apply_fn(*resolved, refuse_reason);
+  return resolved;
 }
 
 bool MemoryTable::is_current(const MemoryNeeded& quote) const {
@@ -1025,9 +1124,64 @@ std::optional<MemoryNeeded> MemoryTable::quote_one(const QuoteRequest& req,
   const std::string new_id =
       format_candidate_id(req.gpu_layers, req.gpu_experts_per_layer, seq->device_positions, seq->copies,
                           effective_switch, req.order, req.cold_path, req.borrow_target, req.rows_per_pass);
+  // Resolve the prior source layout BEFORE deciding whether this transition is a
+  // no-op stay: two distinct layouts (e.g. differing in max_ctx, method,
+  // method_arg, or copy_host) can share the exact same candidate_id.
+  int prior_l = 0, prior_e = 0, prior_d = 0, prior_h = 0, prior_s = 0, prior_r = 0;
+  interfaces::PrefillOrder prior_order = interfaces::PrefillOrder::pass_by_pass;
+  interfaces::ColdExpertPath prior_cold = interfaces::ColdExpertPath::gpu_reads_ram;
+  std::optional<std::string> prior_borrow;
+  flyx_seq_layout resolved_source_layout{};
+  bool have_source_layout = false;
+  bool same_layout_as_prior = !req.current_candidate_id.has_value() || req.pre_open;
+  const MemoryNeeded::CandidateQuote* observed_prior = nullptr;
+  if (!req.pre_open && req.current_candidate_id.has_value()) {
+    if (!parse_candidate_id(*req.current_candidate_id, &prior_l, &prior_e, &prior_d, &prior_h, &prior_s,
+                            &prior_order, &prior_cold, &prior_borrow, &prior_r)) {
+      return refuse("invalid prior_candidate_id: cannot determine source session allocation");
+    }
+    if (req.source_layout.has_value()) {
+      resolved_source_layout = *req.source_layout;
+      have_source_layout = true;
+      same_layout_as_prior = same_seq_layout(resolved_source_layout, req.layout);
+    } else {
+      flyx_seq_layout first_observed_layout{};
+      bool saw_observed = false;
+      for (const auto& [qid, bill] : issued_quotes_) {
+        if (bill.candidate_id != *req.current_candidate_id) continue;
+        const flyx_seq_layout this_layout{
+            bill.max_ctx, bill.device_positions, bill.kv_storage_method,
+            bill.kv_storage_method_value, bill.kv_host_copy_mode, bill.kv_full_precision_rows};
+        if (!saw_observed) {
+          observed_prior = &bill;
+          first_observed_layout = this_layout;
+          saw_observed = true;
+        } else if (!same_seq_layout(this_layout, first_observed_layout)) {
+          return refuse("ambiguous prior bill: source candidate quoted under more than one layout at this epoch");
+        }
+      }
+      if (observed_prior != nullptr) {
+        resolved_source_layout.max_ctx = observed_prior->max_ctx;
+        resolved_source_layout.device_positions = prior_d;
+        resolved_source_layout.method = observed_prior->kv_storage_method;
+        resolved_source_layout.method_arg = observed_prior->kv_storage_method_value;
+        resolved_source_layout.copy_host = observed_prior->kv_host_copy_mode;
+        resolved_source_layout.strata_from = observed_prior->kv_full_precision_rows;
+        have_source_layout = true;
+        same_layout_as_prior =
+            observed_prior->max_ctx == req.layout.max_ctx &&
+            observed_prior->device_positions == seq->device_positions &&
+            observed_prior->kv_storage_method == req.layout.method &&
+            observed_prior->kv_storage_method_value == req.layout.method_arg &&
+            observed_prior->kv_host_copy_mode == req.layout.copy_host &&
+            observed_prior->kv_full_precision_rows == effective_switch;
+      }
+    }
+  }
+  const bool id_matches = req.current_candidate_id.has_value() && *req.current_candidate_id == new_id;
+  const bool identical = !req.pre_open && id_matches && have_source_layout && same_layout_as_prior;
   std::optional<uint64_t> download_bytes;
   std::optional<uint64_t> upload_bytes;
-  const bool identical = req.current_candidate_id.has_value() && *req.current_candidate_id == new_id;
   if (identical) {
     download_bytes = 0;
     upload_bytes = 0;
@@ -1278,46 +1432,93 @@ std::optional<MemoryNeeded> MemoryTable::quote_one(const QuoteRequest& req,
   qc.session.pinned_ram_bytes = sat_add_u64(sess_pinned, extra_session.pinned_ram_bytes);
   qc.session.pageable_ram_bytes = sat_add_u64(sess_pageable, extra_session.pageable_ram_bytes);
   uint64_t per_session_growth_bytes = 0;
-  if (!req.pre_open && req.current_candidate_id.has_value() && !identical) {
-    int prior_l = 0, prior_e = 0, prior_d = 0, prior_h = 0, prior_s = 0, prior_r = 0;
-    interfaces::PrefillOrder prior_order = interfaces::PrefillOrder::pass_by_pass;
-    interfaces::ColdExpertPath prior_cold = interfaces::ColdExpertPath::gpu_reads_ram;
-    std::optional<std::string> prior_borrow;
-    if (!parse_candidate_id(*req.current_candidate_id, &prior_l, &prior_e, &prior_d, &prior_h, &prior_s,
-                            &prior_order, &prior_cold, &prior_borrow, &prior_r)) {
-      return refuse("invalid prior_candidate_id: cannot determine source session allocation");
+  uint64_t per_session_pinned_growth_bytes = 0;
+  std::optional<uint64_t> new_pinned_weight_bytes;
+  if (!req.pre_open && req.current_candidate_id.has_value()) {
+    if (!identical) {
+      if (!have_source_layout) {
+        return refuse(
+            "unknown prior layout: source layout never observed for this current_candidate_id "
+            "(pass source_layout or quote the source first), never inherited from the destination");
+      }
+      QuoteRequest prior_req = req;
+      prior_req.layout = resolved_source_layout;
+      prior_req.gpu_layers = prior_l;
+      prior_req.gpu_experts_per_layer = prior_e;
+      prior_req.kv_full_precision_rows = prior_s;
+      prior_req.order = prior_order;
+      prior_req.cold_path = prior_cold;
+      prior_req.borrow_target = prior_borrow;
+      prior_req.rows_per_pass = prior_r;
+      prior_req.current_candidate_id = std::nullopt;
+      prior_req.source_layout = std::nullopt;
+      const auto prior_seq = backend_.seq_size(prior_req);
+      if (!prior_seq) {
+        return refuse("no seq_size quote for prior candidate: session growth unknown, never 0");
+      }
+      uint64_t prior_seq_pinned = 0;
+      uint64_t prior_seq_pageable = 0;
+      if (!split_seq_host_bytes(*prior_seq, &prior_seq_pinned, &prior_seq_pageable, refuse_reason)) return std::nullopt;
+      uint64_t prior_extra_sess = 0;
+      uint64_t prior_extra_sess_pinned = 0;
+      uint64_t prior_extra_weight_pinned = 0;
+      bool prior_weight_pinned_known = true;
+      if (has_mtp) {
+        const auto prior_mtp = backend_.mtp_quote(prior_req);
+        if (!prior_mtp) return refuse("no MTP quote for prior candidate: session growth unknown, never 0");
+        prior_extra_sess = sat_add_u64(prior_extra_sess, prior_mtp->session.device_bytes);
+        prior_extra_sess_pinned = sat_add_u64(prior_extra_sess_pinned, prior_mtp->session.pinned_ram_bytes);
+        prior_extra_weight_pinned = sat_add_u64(prior_extra_weight_pinned, prior_mtp->pinned_ram_bytes);
+      }
+      for (int id : active_drafters) {
+        const auto prior_dq = backend_.drafter_quote(id, prior_req);
+        if (!prior_dq) return refuse("no drafter quote for prior candidate: session growth unknown, never 0");
+        prior_extra_sess = sat_add_u64(prior_extra_sess, prior_dq->session.device_bytes);
+        prior_extra_sess_pinned = sat_add_u64(prior_extra_sess_pinned, prior_dq->session.pinned_ram_bytes);
+        prior_extra_weight_pinned = sat_add_u64(prior_extra_weight_pinned, prior_dq->pinned_ram_bytes);
+      }
+      const uint64_t prior_per_sess = sat_add_u64(prior_seq->device, prior_extra_sess);
+      const uint64_t prior_per_sess_pinned = sat_add_u64(prior_seq_pinned, prior_extra_sess_pinned);
+      per_session_growth_bytes =
+          qc.session.device_bytes > prior_per_sess ? qc.session.device_bytes - prior_per_sess : 0;
+      per_session_pinned_growth_bytes =
+          qc.session.pinned_ram_bytes > prior_per_sess_pinned ? qc.session.pinned_ram_bytes - prior_per_sess_pinned : 0;
+      if (qc.pinned_ram_bytes > 0) {
+        uint64_t prior_weight_pinned = prior_extra_weight_pinned;
+        if (backend_.main_model_memory) {
+          if (const auto prior_main = backend_.main_model_memory(prior_req)) {
+            prior_weight_pinned = sat_add_u64(prior_weight_pinned, prior_main->pinned_ram_bytes);
+          } else {
+            prior_weight_pinned_known = false;
+          }
+        } else {
+          prior_weight_pinned_known = false;
+        }
+        if (prior_weight_pinned_known && has_table && backend_.ple_quote) {
+          if (const auto prior_ple = backend_.ple_quote(prior_req)) {
+            prior_weight_pinned = sat_add_u64(
+                prior_weight_pinned, sat_add_u64(prior_ple->pinned_ram_bytes, prior_ple->disk_staging_pinned_bytes));
+          } else {
+            prior_weight_pinned_known = false;
+          }
+        }
+        if (prior_weight_pinned_known && has_vision && backend_.vision_quote) {
+          if (const auto prior_vis = backend_.vision_quote(prior_req)) {
+            prior_weight_pinned = sat_add_u64(prior_weight_pinned, prior_vis->pinned_ram_bytes);
+          } else {
+            prior_weight_pinned_known = false;
+          }
+        }
+        if (prior_weight_pinned_known) {
+          new_pinned_weight_bytes =
+              qc.pinned_ram_bytes > prior_weight_pinned ? qc.pinned_ram_bytes - prior_weight_pinned : 0;
+        }
+      }
     }
-    QuoteRequest prior_req = req;
-    prior_req.gpu_layers = prior_l;
-    prior_req.gpu_experts_per_layer = prior_e;
-    prior_req.layout.device_positions = prior_d;
-    prior_req.kv_full_precision_rows = prior_s;
-    prior_req.layout.strata_from = prior_s;
-    prior_req.order = prior_order;
-    prior_req.cold_path = prior_cold;
-    prior_req.borrow_target = prior_borrow;
-    prior_req.rows_per_pass = prior_r;
-    prior_req.current_candidate_id = std::nullopt;
-    const auto prior_seq = backend_.seq_size(prior_req);
-    if (!prior_seq) {
-      return refuse("no seq_size quote for prior candidate: session growth unknown, never 0");
-    }
-    uint64_t prior_extra_sess = 0;
-    if (has_mtp) {
-      const auto prior_mtp = backend_.mtp_quote(prior_req);
-      if (!prior_mtp) return refuse("no MTP quote for prior candidate: session growth unknown, never 0");
-      prior_extra_sess = sat_add_u64(prior_extra_sess, prior_mtp->session.device_bytes);
-    }
-    for (int id : active_drafters) {
-      const auto prior_dq = backend_.drafter_quote(id, prior_req);
-      if (!prior_dq) return refuse("no drafter quote for prior candidate: session growth unknown, never 0");
-      prior_extra_sess = sat_add_u64(prior_extra_sess, prior_dq->session.device_bytes);
-    }
-    const uint64_t prior_per_sess = sat_add_u64(prior_seq->device, prior_extra_sess);
-    per_session_growth_bytes =
-        qc.session.device_bytes > prior_per_sess ? qc.session.device_bytes - prior_per_sess : 0;
   }
   qc.session_growth_bytes = per_session_growth_bytes;
+  qc.session_pinned_growth_bytes = per_session_pinned_growth_bytes;
+  qc.new_pinned_weight_bytes = new_pinned_weight_bytes;
   qc.qsa_decode_pcie_traffic = PcieTraffic{seq->qsa_round_bytes, Phase::decode, BytesPer::row,
                                       qsa_decode_counted_by, qsa_decode_scope};
   qc.qsa_prefill_pcie_traffic = PcieTraffic{seq->qsa_prompt_bytes, Phase::prefill, BytesPer::row,
@@ -1349,15 +1550,14 @@ std::optional<MemoryNeeded> MemoryTable::quote_one(const QuoteRequest& req,
   qc.cold_path = req.cold_path;
   qc.borrow_target = req.borrow_target;
   qc.prior_candidate_id = req.current_candidate_id;
+  qc.prior_layout_matches = same_layout_as_prior;
   qc.shadow_only = shadow_only_;
   qc.quote_id = qc.make_quote_id();
   out.candidates = {qc};
   // Host totals AFTER folding every target, MTP, drafter, PLE, and disk
   // staging byte (capacity and session). Missing pinned/pageable rooms refuse
-  // where the folded need is nonzero; non-pageable PLE and combined OS room
-  // are checked with the multi-session multiplier. The session multiplier is
-  // the caller's explicit committed_sessions (>= 1, validated above): no
-  // silent "0 bills as 1".
+  // where NEW pinned bytes (or non-pageable PLE / cold open) are needed;
+  // moves needing zero new pinned bytes succeed even when pinned room is unknown.
   const uint64_t sessions = uint64_t(req.committed_sessions);
   auto sat_mul_u64 = [](uint64_t a, uint64_t b) {
     if (a == 0 || b == 0) return uint64_t{0};
@@ -1365,16 +1565,17 @@ std::optional<MemoryNeeded> MemoryTable::quote_one(const QuoteRequest& req,
   };
   const uint64_t sess_pinned_total = sat_mul_u64(qc.session.pinned_ram_bytes, sessions);
   const uint64_t sess_pageable_total = sat_mul_u64(qc.session.pageable_ram_bytes, sessions);
-  if ((qc.pinned_ram_bytes > 0 || qc.session.pinned_ram_bytes > 0) && !snapshot.pinned_host_budget)
+  const auto qneed = qc.memory_to_reserve(refuse_reason);
+  if (!qneed) return std::nullopt;
+  if (qneed->new_pinned > 0 && !snapshot.pinned_host_budget)
     return refuse("no host budget quote: pinned host room unknown, never unbounded");
   if ((qc.pageable_ram_bytes > 0 || qc.session.pageable_ram_bytes > 0) && !snapshot.pageable_host_budget)
     return refuse("no pageable host budget quote: pageable room unknown, never unbounded");
-  // Complete host totals (weights + session, already folding target, MTP,
-  // drafters, PLE, vision, and sessions) against their own rooms.
+  // Incremental pinned bill (weights + session delta; full footprint on cold/pre-open)
+  // and complete pageable bill against their own rooms.
   {
-    const uint64_t all_pinned_need = sat_add_u64(qc.pinned_ram_bytes, sess_pinned_total);
     if (snapshot.pinned_host_budget && *snapshot.pinned_host_budget != UINT64_MAX &&
-        all_pinned_need > *snapshot.pinned_host_budget)
+        qneed->new_pinned > *snapshot.pinned_host_budget)
       return refuse("over pinned host budget: weights, session, PLE and vision exceed pinned room");
     const uint64_t all_pageable_need = sat_add_u64(qc.pageable_ram_bytes, sess_pageable_total);
     if (snapshot.pageable_host_budget && *snapshot.pageable_host_budget != UINT64_MAX &&
@@ -1384,14 +1585,14 @@ std::optional<MemoryNeeded> MemoryTable::quote_one(const QuoteRequest& req,
   if (ple_non_pageable) {
     const uint64_t ple_host = sat_add_u64(ple_pinned, ple_pageable);
     if (ple_host > 0) {
-      if (!snapshot.pinned_host_budget)
+      if (!snapshot.pinned_host_budget &&
+          (qneed->new_pinned > 0 || req.pre_open || !req.current_candidate_id.has_value()))
         return refuse("no host budget quote: pinned host room unknown, never unbounded");
       if (!snapshot.pageable_host_budget)
         return refuse("no pageable host budget quote: pageable room unknown, never unbounded");
     }
-    const uint64_t all_pinned_need = sat_add_u64(qc.pinned_ram_bytes, sess_pinned_total);
     const uint64_t all_pageable_need = sat_add_u64(qc.pageable_ram_bytes, sess_pageable_total);
-    const uint64_t total_pinned_need = sat_add_u64(all_pinned_need, ple_pageable);
+    const uint64_t total_pinned_need = sat_add_u64(qneed->new_pinned, ple_pageable);
     if (snapshot.pinned_host_budget && *snapshot.pinned_host_budget != UINT64_MAX &&
         total_pinned_need > *snapshot.pinned_host_budget)
       return refuse("PLE table over pinned host budget: non-pageable table bounded by pinned ceiling");
@@ -1825,7 +2026,9 @@ std::optional<CandidateQuote> MemoryTable::issue_rank_quote(
     if (checked_add3_u64(bills.device_bytes, bills.session.device_bytes, bills.workspace_bytes, &admission) &&
         admission <= snap.free_vram) {
       fits = true;
-      const uint64_t pinned_need = sat_add_u64(bills.pinned_ram_bytes, bills.session.pinned_ram_bytes);
+      const auto rank_need = bills.memory_to_reserve(nullptr);
+      const uint64_t pinned_need =
+          rank_need ? rank_need->new_pinned : sat_add_u64(bills.pinned_ram_bytes, bills.session.pinned_ram_bytes);
       const uint64_t pageable_need = sat_add_u64(bills.pageable_ram_bytes, bills.session.pageable_ram_bytes);
       if (snap.pinned_host_budget && *snap.pinned_host_budget != UINT64_MAX &&
           pinned_need > *snap.pinned_host_budget)
@@ -2019,7 +2222,8 @@ std::optional<CandidateQuote> MemoryTable::issue_rank_quote(
   // known and differs. Unknown current with no proven stay refuses: a switch
   // price is never assumed free.
   std::optional<PlacementChangeQuote> current_to_prefill;
-  const bool stay = bills.prior_candidate_id.has_value() && *bills.prior_candidate_id == bills.candidate_id;
+  const bool stay = bills.prior_candidate_id.has_value() && *bills.prior_candidate_id == bills.candidate_id &&
+                    bills.prior_layout_matches;
   if (!stay) {
     if (!geo.current_placement)
       return refuse("unknown current placement: current->prefill switch unpriced, never assumed free");
@@ -2049,7 +2253,7 @@ std::optional<CandidateQuote> MemoryTable::issue_rank_quote(
     }
   }
 
-  IssuedQuote issued = QuoteIssuer::issue_quote(epoch_, bills.quote_id);
+  IssuedQuote issued = IssuedQuote::issue(epoch_, bills.quote_id);
   if (!issued.valid()) return refuse("L2 quote issue failed: empty quote_id or zero epoch");
   CandidateQuote out;
   out.epoch = epoch_;
@@ -2086,7 +2290,7 @@ std::optional<CandidateQuote> MemoryTable::issue_rank_replacement_quote(
   if (!fresh) return std::nullopt;
   if (!(fresh->prefill.placement == old.prefill.placement) && !new_edge)
     return refuse("placement changed without a prefill->decode edge");
-  IssuedQuote replacement = QuoteIssuer::issue_replacement_quote(
+  IssuedQuote replacement = IssuedQuote::issue_replacement(
       epoch_, new_bills.quote_id, old.prefill.placement, fresh->decode, new_edge, geo.remaining_decode_tokens);
   if (!replacement.valid()) return refuse("L2 replacement issue failed: edge, span, or bills mismatch");
   auto requoted =

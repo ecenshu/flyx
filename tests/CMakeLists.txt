@@ -242,11 +242,12 @@ flyx_add_unit_test(memory_size_calculator_test core/plan/memory_size_calculator_
 flyx_add_unit_test(rank_candidates_test core/plan/rank_candidates_test.cpp)
 flyx_add_unit_test(memory_table_test core/plan/memory_table_test.cpp)
 flyx_add_unit_test(apply_candidate_test core/exec/apply_candidate_test.cpp)
+flyx_add_unit_test(borrow_atomicity_test core/exec/borrow_atomicity_test.cpp)
 flyx_add_unit_test(request_plan_test core/plan/request_plan_test.cpp)
 flyx_add_unit_test(pass_width_test core/plan/pass_width_test.cpp)
 flyx_add_unit_test(load_fit_test core/plan/load_fit_test.cpp)
 flyx_add_unit_test(file_fit_test core/plan/file_fit_test.cpp)
-flyx_add_unit_test(prefill_loan_test core/plan/prefill_loan_test.cpp)
+flyx_add_unit_test(prefill_borrow_test core/plan/prefill_borrow_test.cpp)
 flyx_add_unit_test(prefill_chunk_test core/exec/prefill_chunk_test.cpp)
 flyx_add_unit_test(golden_test e2e/golden_test.cpp)
 flyx_add_unit_test(gguf_test core/modelfile/gguf_test.cpp)
@@ -606,6 +607,9 @@ add_test(NAME rank_candidates COMMAND rank_candidates_test)
 add_test(NAME memory_table COMMAND memory_table_test)
 # The L4 apply_candidate entry skeleton: applied/rejected/return_later/isolated (pure CPU, no CUDA).
 add_test(NAME apply_candidate COMMAND apply_candidate_test)
+# Borrow/return atomicity fault matrix (Track D): every borrow/return change
+# through L4 ends in exactly one of the four states (pure CPU, no CUDA).
+add_test(NAME borrow_atomicity COMMAND borrow_atomicity_test)
 # A request's plan: a request priced on two plans by its prefill passes' and decode rounds' link bytes, and the rule
 # that moves to the faster one where it pays for the move (no model, no GPU).
 add_test(NAME request_plan COMMAND request_plan_test)
@@ -619,9 +623,9 @@ add_test(NAME load_fit COMMAND load_fit_test)
 # file's header, kept in host memory or mapped from the disk; the weights past the GPU in host memory) on 16 GB cards
 # with 32 and 64 GB of RAM (no model, no GPU).
 add_test(NAME file_fit COMMAND file_fit_test)
-# Prefill loans: temporarily lending cold resident experts during prefill to widen passes, priced with separate lend
+# Prefill borrows: temporarily borrowing cold resident experts during prefill to widen passes, priced with separate borrow
 # and return rates, workspace alloc/free overhead, host budget, and kJointTie (no model, no GPU).
-add_test(NAME prefill_loan COMMAND prefill_loan_test)
+add_test(NAME prefill_borrow COMMAND prefill_borrow_test)
 # The rows of a prefill pass of an automatic size: by the memory the weights leave and the model's MoE blocks (no
 # model, no GPU).
 add_test(NAME prefill_chunk COMMAND prefill_chunk_test)
@@ -838,7 +842,7 @@ if(TARGET flyx-cuda)
   # position and copy of the tiny model's session in host memory, the tokens of the driver's allocation.
   flyx_register_test(cuda_host_arena_hosted cuda_loader_test host-arena-hosted ${ASSETS}/tiny.flyx)
   set_tests_properties(cuda_host_arena_hosted PROPERTIES FIXTURES_REQUIRED assets)
-  # The page-locked room is the smaller of DXGI's lend and the machine's remaining commit: a session the commit room
+  # The page-locked room is the smaller of DXGI's borrow and the machine's remaining commit: a session the commit room
   # cannot hold is short of it, so the load places a shorter context instead of reserving one the driver refuses.
   flyx_register_test(cuda_pinned_commit_bound cuda_loader_test pinned-commit)
   # Draft-only experts' description (no device): the weights chosen, their views' sizes, their blocks.
