@@ -83,9 +83,13 @@ extern "C" {
  *         has_expert_scale / expert_scale, has_mlp / mlp, has_post_norm / post_norm and has_out_norm / out_norm /
  *         out_scale; FLYX_BLOCK_KV_SHARED_MTP (flyx_kv_shared_mtp_block) and FLYX_BLOCK_PER_LAYER_INPUT
  *         (flyx_per_layer_input_block); FLYX_RUN_SAMPLED (FLYX_NODE_RUN's arg1).  The blocks of a description
- *         change their layout, so no table of an earlier ABI is taken (FLYX_BACKEND_ABI_VERSION_MIN). */
-#define FLYX_BACKEND_ABI_VERSION 91u
-#define FLYX_BACKEND_ABI_VERSION_MIN 91u
+ *         change their layout, so no table of an earlier ABI is taken.
+ * ABI 92: flyx_rel_attn_block::lora (flyx_rel_linear), flyx_moe_block::lora (its routed experts' gate, up and down)
+ *         and flyx_head_block::lora: a PEFT adapter beside a relative attention's linears, a sparse MoE's experts
+ *         and the head.  The blocks change their layout again.  A backend of any other ABI is refused
+ *         (flyx_backend_abi_compatible): the core and its backends are built together, at one ABI, and none reads an
+ *         older table. */
+#define FLYX_BACKEND_ABI_VERSION 92u
 #define FLYX_BACKEND_ENTRY "flyx_backend_get_api"
 /* How a backend library exports its entry. */
 #if defined(_WIN32)
@@ -302,6 +306,13 @@ typedef enum {
   FLYX_LIN_GATE = 4, FLYX_LIN_UP = 5, FLYX_LIN_DOWN = 6,
   FLYX_LINS = 7
 } flyx_linear;
+
+/* A relative attention's linears, in the order its array of adapters lists them (ABI 92). */
+typedef enum {
+  FLYX_REL_LIN_Q = 0, FLYX_REL_LIN_K = 1, FLYX_REL_LIN_V = 2, FLYX_REL_LIN_O = 3,
+  FLYX_REL_LIN_GATE = 4, FLYX_REL_LIN_REL = 5,
+  FLYX_REL_LINS = 6
+} flyx_rel_linear;
 
 /* A gated delta net's linears, in the order its array of adapters lists them (ABI 50). */
 typedef enum {
@@ -575,6 +586,10 @@ typedef struct {
   int32_t vocab_out;                   /* ABI 45: unpadded vocab exposed to sampling (0 = vocab) */
   float softcap;                       /* ABI 45: final logit softcap (0 = none) */
   int32_t pad0;
+  /* ABI 92: the head's own adapter (a PEFT adapter: --lora), logits = w h + scale b (a h) before the softcap, a
+   * [rank, hidden], b [vocab, rank] (every row of w's, the padding's too).  The target's logits take it; a drafter
+   * that borrows this head may draft from w alone (its drafts, never the tokens decoding gives).  rank 0: none. */
+  flyx_lora lora;
 } flyx_head_block;
 
 /* Multi-token prediction (python/reference/flyx_ref/mtp.py): from the
@@ -932,6 +947,11 @@ typedef struct {
   int32_t loop_rank;                   /* 0 on pass 0; rank of low-rank loop controllers */
   int32_t loop_ctrl_down[3], loop_ctrl_gain[3], loop_ctrl_forget[3]; /* Q, K, V controllers */
   int32_t kv, sconv;                   /* state indices: FLYX_STATE_KV and FLYX_STATE_SHORTCONV */
+  /* ABI 92: the block's own adapters on q, k, v, o, gate and rel (flyx_rel_linear order; a PEFT adapter: --lora), as
+   * an attention block's: y = W x + scale b (a x) on the rows the linear reads (q, gate and rel the q input's norm, k
+   * and v their own), one rank and scale on those that have one, rank 0 on the others.  A block that shares its
+   * weights with another visit of the layer (a looped pass) shares these too. */
+  flyx_lora lora[FLYX_REL_LINS];
 } flyx_rel_attn_block;
 
 /* An expert's activation on its gate and up rows (ABI 86), and an MLP block's (ABI 91: SWIGLU or GELU_TANH,
@@ -995,6 +1015,14 @@ typedef struct {
   flyx_norm out_norm;
   int32_t out_scale;
   int32_t pad1;
+  /* ABI 92: the routed experts' own adapters on gate, up and down (flyx_linear's order from FLYX_LIN_GATE; a PEFT
+   * adapter: --lora), one rank and scale on those that have one, rank 0 on the others.  Expert e's
+   *   gate_e(h) = W_gate[e] h + scale b[e] (a h)        a [rank, H] every expert's, b [E, I, rank] an expert's own
+   *   up_e(h)   likewise
+   *   down_e(t) = W_down[e] t + scale b (a[e] t)        a [E, rank, I] an expert's own, b [H, rank] every expert's
+   * before the biases and the activation as the weights' products are; whether gate and up are stored fused or apart.
+   * The router and the shared expert have none. */
+  flyx_lora lora[3];
 } flyx_moe_block;
 
 /* One layer of a DSpark parallel block drafter (ABI 45): per-layer context tap mix + K/V projection,
@@ -1505,9 +1533,6 @@ typedef struct {
   uint64_t pinned_staging_bytes;
 } flyx_dense_stream_estimate;
 
-/* cold_pad value for estimates whose cold_path describes resolved allocations, including fallback. */
-enum { FLYX_ESTIMATE_COLD_PATH_RESOLVED = 1 };
-
 /* Pre-flight device memory estimate before open() allocates (ABI 48).
  * Storage estimates are in bytes for the current device, model and open options. */
 typedef struct {
@@ -1549,9 +1574,8 @@ typedef struct {
   /* ABI 72: the cold-expert path (1 mapped, 2 hybrid, 3 the CPU path; 0: no cold experts or unknown) and the streaming
    * reference rates in bytes/s (0: not measured): pinned host-to-device copies (`link_rate`) and streaming CPU
    * cold-expert dots in the options' order (`cold_dot_rate`). `expert_path=auto` also uses visit-level (1-row/4-row)
-   * and concurrent hybrid rates internally to choose `cold_path`. FLYX_ESTIMATE_COLD_PATH_RESOLVED in cold_pad means
-   * cold_path includes placement fallbacks; older backends leave cold_pad at zero and can report the configured path
-   * even after a fallback. */
+   * and concurrent hybrid rates internally to choose `cold_path`, which describes the allocations as resolved,
+   * placement fallbacks included.  cold_pad: padding, zero. */
   int32_t cold_path, cold_pad;
   double link_rate, cold_dot_rate;
   /* ABI 74: for QSA layers, host K/V bytes per position under the active qsa_host_store (0 when QSA host offload is
@@ -2128,14 +2152,14 @@ typedef struct flyx_backend_api {
    * layer's experts (hot-expert ranking); returns non-zero when unknown or on error. NULL = unknown. */
   int (*router_hits)(flyx_bmodel* m, int32_t layer, uint64_t* out_distinct, uint64_t* out_rows,
                      uint64_t* per_expert, int32_t n_per_expert);
-  /* ABI 90 optional tail. Success quotes/binds the exact supplied split. */
+  /* ABI 90: optional. Success quotes/binds the exact supplied split. */
   int (*estimate_load_layout)(const flyx_model_desc* desc, const flyx_open_layout_options* opts,
                               uint64_t free_vram, uint64_t total_vram, flyx_load_estimate* out,
                               flyx_dense_stream_estimate* dense);
   int (*open_layout)(const flyx_model_desc* desc, const flyx_open_layout_options* opts, flyx_bmodel** out);
   /* Read exact bound target-layer counts, one entry per layer. */
   int (*opened_expert_split)(flyx_bmodel* m, int32_t* out, uint32_t count);
-  /* ABI 90 optional tail. Size and bind offload staging against the same
+  /* ABI 90: optional. Size and bind offload staging against the same
    * free pinned room observed before allocation, in bytes. Zero is a known
    * exhausted budget. A backend's explicit pinned budget option still applies. */
   int (*estimate_load_layout_with_pinned_room)(const flyx_model_desc* desc, const flyx_open_layout_options* opts,
@@ -2145,78 +2169,29 @@ typedef struct flyx_backend_api {
                                     uint64_t free_pinned_ram_bytes, flyx_bmodel** out);
 } flyx_backend_api;
 
-/* ABI compatibility: a table of FLYX_BACKEND_ABI_VERSION_MIN .. FLYX_BACKEND_ABI_VERSION is taken, one of an
- * earlier ABI refused.  ABI 91 changes the layout of the blocks a description holds (flyx_embed_block,
- * flyx_attn_block, flyx_mlp_block and flyx_moe_block grow, and flyx_block with them), which a backend reads as it
- * was built: one built for ABI 88, 89 or 90 would read every block after the first at the wrong offset, and none of
- * the fields a Gemma 4 block sets, so the minimum is 91.  A table holds the entries through router_hits; the
- * exact-load tail past it is size-checked separately.  (ABI 89 and 90 took the tables of ABI 88 on, which end at
- * warm_prefill_rows and free_pinned_ram_bytes: they added optional entries and changed no layout.  An ABI that does
- * the same may keep the minimum and check the older tables' sizes here.) */
+/* A backend of this ABI, its whole table: the core and its backends are built together, and a table of any other ABI
+ * or size is refused, never read in part. */
 static inline int flyx_backend_abi_compatible(const flyx_backend_api* api) {
-  if (!api) return 0;
-  if (api->abi_version < FLYX_BACKEND_ABI_VERSION_MIN || api->abi_version > FLYX_BACKEND_ABI_VERSION) return 0;
-  return api->struct_size >= (uint32_t)(offsetof(flyx_backend_api, router_hits) + sizeof(api->router_hits));
+  return api && api->abi_version == FLYX_BACKEND_ABI_VERSION && api->struct_size == (uint32_t)sizeof(flyx_backend_api);
 }
-/* True only where the ABI 89 free pinned memory hook is present and non-NULL.
- * Every table flyx_backend_abi_compatible takes has the entry (the minimum is ABI 91),
- * so of those only one whose entry is NULL falls back to the legacy host_pinned pair;
- * the version and size checks below answer for a table that was never checked. */
+/* Whether the backend has these optional hooks (NULL: it does not offer them). */
 static inline int flyx_backend_has_free_pinned_mem(const flyx_backend_api* api) {
-  if (!api) return 0;
-  if (api->abi_version < 89u) return 0;
-  if (api->struct_size <
-      (uint32_t)(offsetof(flyx_backend_api, free_pinned_ram_bytes) + sizeof(api->free_pinned_ram_bytes)))
-    return 0;
-  return api->free_pinned_ram_bytes != 0;
+  return api && api->free_pinned_ram_bytes != 0;
 }
-/* True only where the ABI 90 per-layer readiness hook is present and non-NULL. */
-static inline int flyx_backend_has_layer_ready(const flyx_backend_api* api) {
-  if (!api) return 0;
-  if (api->abi_version < 90u) return 0;
-  if (api->struct_size < (uint32_t)(offsetof(flyx_backend_api, layer_ready) + sizeof(api->layer_ready)))
-    return 0;
-  return api->layer_ready != 0;
-}
-/* True only where the ABI 90 post-open placement observation hook is present and non-NULL. */
+static inline int flyx_backend_has_layer_ready(const flyx_backend_api* api) { return api && api->layer_ready != 0; }
 static inline int flyx_backend_has_opened_placement(const flyx_backend_api* api) {
-  if (!api) return 0;
-  if (api->abi_version < 90u) return 0;
-  if (api->struct_size <
-      (uint32_t)(offsetof(flyx_backend_api, opened_placement) + sizeof(api->opened_placement)))
-    return 0;
-  return api->opened_placement != 0;
+  return api && api->opened_placement != 0;
 }
-/* True only where the ABI 90 per-expert host-copy observation hook is present and non-NULL. */
 static inline int flyx_backend_has_expert_host_copy(const flyx_backend_api* api) {
-  if (!api) return 0;
-  if (api->abi_version < 90u) return 0;
-  if (api->struct_size <
-      (uint32_t)(offsetof(flyx_backend_api, expert_host_copy) + sizeof(api->expert_host_copy)))
-    return 0;
-  return api->expert_host_copy != 0;
+  return api && api->expert_host_copy != 0;
 }
-/* True only where the ABI 90 router-hit observation hook is present and non-NULL. */
-static inline int flyx_backend_has_router_hits(const flyx_backend_api* api) {
-  if (!api) return 0;
-  if (api->abi_version < 90u) return 0;
-  if (api->struct_size <
-      (uint32_t)(offsetof(flyx_backend_api, router_hits) + sizeof(api->router_hits)))
-    return 0;
-  return api->router_hits != 0;
-}
-
+static inline int flyx_backend_has_router_hits(const flyx_backend_api* api) { return api && api->router_hits != 0; }
 static inline int flyx_backend_has_exact_load(const flyx_backend_api* api) {
-  return api && api->abi_version >= 90u &&
-         api->struct_size >= (uint32_t)(offsetof(flyx_backend_api, opened_expert_split) + sizeof(api->opened_expert_split)) &&
-         api->estimate_load_layout && api->open_layout && api->opened_expert_split;
+  return api && api->estimate_load_layout && api->open_layout && api->opened_expert_split;
 }
-
 static inline int flyx_backend_has_pinned_load(const flyx_backend_api* api) {
-  return flyx_backend_has_exact_load(api) &&
-         api->struct_size >= (uint32_t)(offsetof(flyx_backend_api, open_layout_with_pinned_room) +
-                                       sizeof(api->open_layout_with_pinned_room)) &&
-         api->estimate_load_layout_with_pinned_room && api->open_layout_with_pinned_room;
+  return flyx_backend_has_exact_load(api) && api->estimate_load_layout_with_pinned_room &&
+         api->open_layout_with_pinned_room;
 }
 
 typedef const flyx_backend_api* (*flyx_backend_entry_fn)(void);
