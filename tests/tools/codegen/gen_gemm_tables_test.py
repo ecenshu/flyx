@@ -110,8 +110,112 @@ keys = 1024
 hb = 2
 """
 text, err = generate({"a": OWN + FLASH, "b": INHERITS})
-check(text and entries(text, "kFlashGqa") == ["{0, 24, 4, 256, 128, 1024, 2}"],
+check(text and entries(text, "kFlashGqa") == ["{0, 24, 4, 256, 128, 1024, 2, 1, 511, 0}"],
       "a staged FP8 attention rule names one SKU and one shape", err)
+
+FLASH_RANGE = """
+[[flash_gqa]]
+fp8 = true
+nh = 24
+nkv = 4
+hd = 256
+rows = [1, 176]
+keys = 32832
+hb = 2
+partial_history = true
+[[flash_gqa]]
+fp8 = true
+nh = 24
+nkv = 4
+hd = 256
+rows = [177, 272]
+keys = 32832
+hb = 3
+"""
+text, err = generate({"a": OWN + FLASH_RANGE, "b": INHERITS})
+check(text and entries(text, "kFlashGqa") == [
+          "{0, 24, 4, 256, 0, 32832, 2, 1, 176, 1}",
+          "{0, 24, 4, 256, 0, 32832, 3, 177, 272, 0}",
+      ],
+      "grouped attention rules support measured row-count crossover ranges and partial_history opt-in", err)
+
+GDN_RULE = """
+[gdn]
+round_max_rows = 3
+prep_group_from = 28
+prep_group_step = 2
+gated_norm_group_from = 12
+gated_norm_group_step = 2
+"""
+text, err = generate({"a": OWN + GDN_RULE, "b": INHERITS})
+check(text and entries(text, "kGdnRules") == ["{0, 3, 28, 2, 12, 2}"] and "kGdnRuleCount = 1;" in text,
+      "[gdn] emits GPU-scoped thresholds and does not leak to inheriting SKUs", err)
+for bad_gdn, says in (
+    (GDN_RULE.replace("round_max_rows = 3", "round_max_rows = 9"), "within 1..8"),
+    (GDN_RULE.replace("prep_group_step = 2", "prep_group_step = 3"), "prep_group_step"),
+    (GDN_RULE.replace("gated_norm_group_step = 2", "gated_norm_group_step = 8"), "gated_norm_group_step"),
+    (FLASH + "partial_history = 1\n", "partial_history takes true or false"),
+):
+    _, err = generate({"a": OWN + bad_gdn})
+    check(err is not None and says in err, f"refused invalid gdn/flash_gqa rule ({says})", err)
+
+ATTENTION_ROWS = """
+[[attention_rows]]
+rows = [1, 4]
+max_warps = 8
+min_blocks = 1
+
+[[attention_rows]]
+rows = [5, 6]
+max_warps = 6
+min_blocks = 2
+
+[[attention_rows]]
+rows = [9, 12]
+max_warps = 8
+min_blocks = 2
+"""
+text, err = generate({"a": OWN + ATTENTION_ROWS, "b": INHERITS})
+check(text and entries(text, "kAttentionRows") == ["{0, 1, 4, 8, 1}", "{0, 5, 6, 6, 2}", "{0, 9, 12, 8, 2}"]
+      and "kAttentionRowsCount = 3;" in text,
+      "attention rows allow gaps and emit no rules for the inheriting SKU", err)
+text, err = generate({"a": 'sku = "a"\nattention_rows = []\n', "b": INHERITS})
+check(text and entries(text, "kAttentionRows") == ["{-1, 0, 0, 0, 0}"] and "kAttentionRowsCount = 0;" in text,
+      "an empty attention table emits zero selectable rules", err)
+for before, after, error in [
+    ("[9, 12]", "[6, 12]", "overlapping attention_rows range"),
+    ("[9, 12]", "[9, 17]", "row range within 1..16"),
+    ("[9, 12]", "[true, 12]", "row range within 1..16"),
+    ("max_warps = 6", "max_warps = 4", "is not compiled"),
+    ("min_blocks = 1", "min_blocks = true", "is not compiled"),
+]:
+    _, err = generate({"a": OWN + ATTENTION_ROWS.replace(before, after)})
+    check(err is not None and error in err, f"refused attention rows rule with {after}", err)
+
+FLASH_SPLIT = """
+[[flash_gqa_split]]
+nh = 24
+nkv = 4
+hd = 256
+prefix_min = 8192
+rows = [17, 728]
+hb = 2
+splits = 7
+
+[[flash_gqa_split]]
+nh = 24
+nkv = 4
+hd = 256
+prefix_min = 8192
+rows = [729, 1048576]
+hb = 2
+splits = 2
+"""
+text, err = generate({"a": OWN + FLASH_SPLIT, "b": INHERITS})
+check(text and entries(text, "kFlashGqaSplit") == [
+          "{0, 24, 4, 256, 8192, 17, 728, 2, 7}",
+          "{0, 24, 4, 256, 8192, 729, 1048576, 2, 2}",
+      ], "grouped split-KV attention emits non-overlapping row bands per SKU and shape", err)
 
 PLACEMENT = """
 [[strata_placement]]
@@ -661,6 +765,8 @@ refusals = {
     "a false default marker": ("[rules]\nblocks_round = [{ defaults = false }]\n", "must end"),
     "a grouped attention configuration that is not compiled": (FLASH.replace("hb = 2", "hb = 4"), "not compiled"),
     "two grouped attention winners for one shape": (FLASH + FLASH.replace("hb = 2", "hb = 6"), "duplicate flash_gqa"),
+    "split-KV configuration with too many partitions": (FLASH_SPLIT.replace("splits = 7", "splits = 9"), "not compiled"),
+    "split-KV configuration with overlapping shape": (FLASH_SPLIT + FLASH_SPLIT, "overlapping flash_gqa_split"),
     "pdl that is not true or false": ('pdl = "yes"\n', "pdl takes true or false"),
     "skinny_l1 that is not true or false": ("skinny_l1 = 1\n", "skinny_l1 takes true or false"),
     "moe_bf16_k64 that is not true or false": ('moe_bf16_k64 = "yes"\n', "moe_bf16_k64 takes true or false"),
@@ -733,6 +839,29 @@ with tempfile.TemporaryDirectory() as d:
 check(text is not None, f"the {len(committed)} committed tables generate", err)
 if text is not None:
     skus = [re.match(r'\{"([^"]+)", kDevices(\d+), (\d+),', e) for e in entries(text, "kSkus")]
+    sid = next(i for i, match in enumerate(skus) if match and match.group(1) == "rtx5070ti")
+    check([r for r in entries(text, "kAttentionRows") if r.startswith(f"{{{sid},")] == [
+              f"{{{sid}, 1, 4, 8, 1}}", f"{{{sid}, 5, 6, 6, 2}}", f"{{{sid}, 7, 8, 8, 2}}",
+              f"{{{sid}, 9, 12, 6, 2}}", f"{{{sid}, 13, 16, 8, 2}}",
+          ], "RTX 5070 Ti emits the five measured FP8 decode ranges")
+    check([r for r in entries(text, "kFlashGqaSplit") if r.startswith(f"{{{sid},")] == [
+              f"{{{sid}, 24, 4, 256, 6144, 17, 736, 2, 7}}",
+              f"{{{sid}, 24, 4, 256, 6144, 737, 1048576, 2, 2}}",
+          ], "RTX 5070 Ti emits the two measured FP8 split-KV prefill bands")
+    check([r for r in entries(text, "kGdnRules") if r.startswith(f"{{{sid},")] == [
+              f"{{{sid}, 3, 28, 2, 12, 2}}",
+          ], "RTX 5070 Ti emits its measured GPU-scoped [gdn] thresholds")
+    check([r for r in entries(text, "kFlashGqa") if r.startswith(f"{{{sid},")] == [
+              f"{{{sid}, 24, 4, 256, 0, 32832, 2, 1, 176, 1}}",
+              f"{{{sid}, 24, 4, 256, 0, 32832, 3, 177, 272, 1}}",
+              f"{{{sid}, 24, 4, 256, 0, 32832, 2, 273, 1048576, 1}}",
+          ], "RTX 5070 Ti enables partial_history on its measured [[flash_gqa]] bands")
+    sid_5090 = next(i for i, match in enumerate(skus) if match and match.group(1) == "rtx5090")
+    check([r for r in entries(text, "kGdnRules") if r.startswith(f"{{{sid_5090},")] == [],
+          "non-target SKU (RTX 5090) emits zero [gdn] override rules")
+    rtx5090_gqa = [r for r in entries(text, "kFlashGqa") if r.startswith(f"{{{sid_5090},")]
+    check(bool(rtx5090_gqa) and all(r.endswith(", 0}") for r in rtx5090_gqa),
+          "non-target SKU (RTX 5090) keeps partial_history = 0 on all [[flash_gqa]] rules", rtx5090_gqa)
     names = {}
     for path in committed:
         t = gen._load_toml(path)

@@ -696,7 +696,76 @@ __device__ __forceinline__ void fold_runs(EachOut&& each_out, float* y, int ldy,
 // Blocks of 64 columns two an SM, so at most 128 registers a thread: the tiles of 128 rows then keep some values on
 // the stack (16 to 176 bytes a thread), and lifting the cap (one block an SM, up to 252 registers, nothing on the
 // stack) was 2 to 27% slower for every type measured but Q5_1's most crowded configuration.
+// The mixed grid uses the usual tile and weight decode, including in its last CTA for each N tile.
+// Every warp participates in staging weights and in the barriers. Only whole 16-row activation
+// groups can skip work: a live group's ldmatrix still needs zero padding up to its last lane.
 template <class F, int BN, int QK, int BM>
+__device__ __forceinline__ void gemm_blocks_q8_step_one(const Q8Smem<F, BN, QK, BM>& sm, float (&acc0)[4][4], int kq,
+                                                        int ke, int q, int wm, int wn, int g, int t, int lane) {
+  constexpr int SUB = F::kSub, HALVES = 32 / SUB, RW = BM / 4;
+  constexpr bool MINS = Q8Smem<F, BN, QK, BM>::MINS;
+#pragma unroll
+  for (int s = 0; s < QK / 32; ++s) {
+    if (kq + 32 * s >= ke) break;
+    uint32_t af[4], bf[4][2];
+    const int ra = wm * RW + (lane & 15);
+    ldmatrix_x4(af, &sm.a[ra][q8_row_at<QK>(ra, 2 * s + (lane >> 4))]);
+    const int kw = q * QK + 32 * s;
+#pragma unroll
+    for (int ni = 0; ni < 4; ++ni) {
+      const int c = wn * 32 + ni * 8 + (lane & 7);
+      ldmatrix_x2(bf[ni], &sm.b[c][q8_col_at(c, kw + 16 * ((lane >> 3) & 1))]);
+    }
+    float da[2], sums[2][2];
+#pragma unroll
+    for (int h = 0; h < 2; ++h) {
+      const int r = wm * RW + g + 8 * h;
+      da[h] = sm.da[r][s];
+      if constexpr (MINS) sums[h][0] = sm.ds[r][2 * s], sums[h][1] = sm.ds[r][2 * s + 1];
+    }
+#pragma unroll
+    for (int u = 0; u < HALVES; ++u) {
+      const int sub = kw / SUB + u;
+      float2 f[4], m[4];
+#pragma unroll
+      for (int ni = 0; ni < 4; ++ni) {
+        const int c = wn * 32 + ni * 8 + 2 * t;
+        f[ni] = *reinterpret_cast<const float2*>(&sm.wf[sub][c]);
+        if constexpr (MINS) m[ni] = *reinterpret_cast<const float2*>(&sm.wm[sub][c]);
+        else m[ni] = make_float2(0.f, 0.f);
+      }
+      int C[4][4];
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 860
+      constexpr bool from_zero = SUB == 32;
+#else
+      constexpr bool from_zero = false;
+#endif
+#pragma unroll
+      for (int ni = 0; ni < 4; ++ni) {
+        if constexpr (from_zero) {
+          mma_s8_k32_zero(C[ni], af, bf[ni]);
+        } else {
+          C[ni][0] = C[ni][1] = C[ni][2] = C[ni][3] = kMagicBits;
+          if (SUB == 32) mma_s8_k32(C[ni], af, bf[ni]);
+          else mma_s8_k16(C[ni], af[2 * u], af[2 * u + 1], bf[ni][u]);
+        }
+      }
+#pragma unroll
+      for (int ni = 0; ni < 4; ++ni)
+#pragma unroll
+        for (int e = 0; e < 4; ++e) {
+          const int h = e >> 1;
+          const float fj = e & 1 ? f[ni].y : f[ni].x, mj = e & 1 ? m[ni].y : m[ni].x;
+          const float sum = from_zero ? __int2float_rn(C[ni][e]) : __int_as_float(C[ni][e]) - kMagic;
+          acc0[ni][e] = fmaf(sum, da[h] * fj, acc0[ni][e]);
+          if constexpr (MINS)
+            acc0[ni][e] = fmaf(SUB == 16 ? sums[h][u] : sums[h][0] + sums[h][1], mj, acc0[ni][e]);
+        }
+    }
+  }
+}
+
+template <class F, int BN, int QK, int BM, bool Tail = false>
 __global__ void __launch_bounds__(4 * BN, BN == 64 ? 2 : 1)
 k_gemm_blocks_q8(Tables T, const uint8_t* A, const float* d_a, const uint8_t* __restrict__ W,
                  const uint16_t* __restrict__ D, int N, int K, float* __restrict__ y, int ldy, int M, int accumulate,
@@ -721,6 +790,8 @@ k_gemm_blocks_q8(Tables T, const uint8_t* A, const float* d_a, const uint8_t* __
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
   const int wm = warp / WN, wn = warp % WN, g = lane >> 2, t = lane & 3;
   const int m0 = blockIdx.x * BM, n0 = blockIdx.y * BN, blocks = K / UNIT;  // the tiles of rows side by side
+  const int staged_rows = (M - m0 + 15) & ~15;
+  auto live_group = [&](int mi) { return !Tail || wm * RW + mi * 16 < staged_rows; };
   float acc[MI][4][4];
 #pragma unroll
   for (int mi = 0; mi < MI; ++mi)
@@ -782,6 +853,8 @@ k_gemm_blocks_q8(Tables T, const uint8_t* A, const float* d_a, const uint8_t* __
 #pragma unroll
     for (int i = 0; i < PIECES; ++i) {
       const int idx = tid + i * THREADS, pr = idx / PR, pc = idx % PR;
+      if constexpr (Tail)
+        if (pr >= staged_rows) continue;
       *reinterpret_cast<uint4*>(&sm.a[pr][q8_row_at<QK>(pr, pc)]) = piece[i];
       if (!(pc & 1)) sm.da[pr][pc >> 1] = pd[i];
       if constexpr (MINS) {  // d times the sum of the piece's 16 values
@@ -831,72 +904,76 @@ k_gemm_blocks_q8(Tables T, const uint8_t* A, const float* d_a, const uint8_t* __
         if (kq + QK < ke) load_rows(kq + QK);
       }
       __syncthreads();
-      if (kq < ke) {
+      if (kq < ke && live_group(0)) {
+        if constexpr (Tail && MI > 1)
+          if (!live_group(1)) gemm_blocks_q8_step_one<F, BN, QK, BM>(sm, acc[0], kq, ke, q, wm, wn, g, t, lane);
+        if (!Tail || MI == 1 || live_group(1)) {
 #pragma unroll
-        for (int s = 0; s < QK / 32; ++s) {
-          if (kq + 32 * s >= ke) break;
-          uint32_t af[MI][4], bf[4][2];
-#pragma unroll
-          for (int mi = 0; mi < MI; ++mi) {
-            const int r = wm * RW + mi * 16 + (lane & 15);
-            ldmatrix_x4(af[mi], &sm.a[r][q8_row_at<QK>(r, 2 * s + (lane >> 4))]);
-          }
-          const int kw = q * QK + 32 * s;  // of the window
-#pragma unroll
-          for (int ni = 0; ni < 4; ++ni) {
-            const int c = wn * 32 + ni * 8 + (lane & 7);
-            ldmatrix_x2(bf[ni], &sm.b[c][q8_col_at(c, kw + 16 * ((lane >> 3) & 1))]);
-          }
-          float da[MI][2], sums[MI][2][2];  // the rows' scales; their sums of 16 times them
-#pragma unroll
-          for (int mi = 0; mi < MI; ++mi)
-#pragma unroll
-            for (int h = 0; h < 2; ++h) {
-              const int r = wm * RW + mi * 16 + g + 8 * h;
-              da[mi][h] = sm.da[r][s];
-              if constexpr (MINS) sums[mi][h][0] = sm.ds[r][2 * s], sums[mi][h][1] = sm.ds[r][2 * s + 1];
-            }
-#pragma unroll
-          for (int u = 0; u < HALVES; ++u) {
-            const int sub = kw / SUB + u;
-            float2 f[4], m[4];
-#pragma unroll
-            for (int ni = 0; ni < 4; ++ni) {
-              const int c = wn * 32 + ni * 8 + 2 * t;
-              f[ni] = *reinterpret_cast<const float2*>(&sm.wf[sub][c]);
-              if constexpr (MINS) m[ni] = *reinterpret_cast<const float2*>(&sm.wm[sub][c]);
-              else m[ni] = make_float2(0.f, 0.f);
-            }
+          for (int s = 0; s < QK / 32; ++s) {
+            if (kq + 32 * s >= ke) break;
+            uint32_t af[MI][4], bf[4][2];
 #pragma unroll
             for (int mi = 0; mi < MI; ++mi) {
-              int C[4][4];
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 860
-              constexpr bool from_zero = SUB == 32;  // the sums from zero, converted (kMagic's note)
-#else
-              constexpr bool from_zero = false;
-#endif
+              const int r = wm * RW + mi * 16 + (lane & 15);
+              ldmatrix_x4(af[mi], &sm.a[r][q8_row_at<QK>(r, 2 * s + (lane >> 4))]);
+            }
+            const int kw = q * QK + 32 * s;  // of the window
 #pragma unroll
-              for (int ni = 0; ni < 4; ++ni) {
-                if constexpr (from_zero) {
-                  mma_s8_k32_zero(C[ni], af[mi], bf[ni]);
-                } else {
-                  C[ni][0] = C[ni][1] = C[ni][2] = C[ni][3] = kMagicBits;
-                  if (SUB == 32) mma_s8_k32(C[ni], af[mi], bf[ni]);
-                  else mma_s8_k16(C[ni], af[mi][2 * u], af[mi][2 * u + 1], bf[ni][u]);
-                }
+            for (int ni = 0; ni < 4; ++ni) {
+              const int c = wn * 32 + ni * 8 + (lane & 7);
+              ldmatrix_x2(bf[ni], &sm.b[c][q8_col_at(c, kw + 16 * ((lane >> 3) & 1))]);
+            }
+            float da[MI][2], sums[MI][2][2];  // the rows' scales; their sums of 16 times them
+#pragma unroll
+            for (int mi = 0; mi < MI; ++mi)
+#pragma unroll
+              for (int h = 0; h < 2; ++h) {
+                const int r = wm * RW + mi * 16 + g + 8 * h;
+                da[mi][h] = sm.da[r][s];
+                if constexpr (MINS) sums[mi][h][0] = sm.ds[r][2 * s], sums[mi][h][1] = sm.ds[r][2 * s + 1];
               }
 #pragma unroll
-              for (int ni = 0; ni < 4; ++ni)
+            for (int u = 0; u < HALVES; ++u) {
+              const int sub = kw / SUB + u;
+              float2 f[4], m[4];
 #pragma unroll
-                for (int e = 0; e < 4; ++e) {
-                  const int h = e >> 1;
-                  const float fj = e & 1 ? f[ni].y : f[ni].x, mj = e & 1 ? m[ni].y : m[ni].x;
-                  const float sum = from_zero ? __int2float_rn(C[ni][e]) : __int_as_float(C[ni][e]) - kMagic;
-                  acc[mi][ni][e] = fmaf(sum, da[mi][h] * fj, acc[mi][ni][e]);
-                  if constexpr (MINS)
-                    acc[mi][ni][e] = fmaf(SUB == 16 ? sums[mi][h][u] : sums[mi][h][0] + sums[mi][h][1], mj,
-                                          acc[mi][ni][e]);
+              for (int ni = 0; ni < 4; ++ni) {
+                const int c = wn * 32 + ni * 8 + 2 * t;
+                f[ni] = *reinterpret_cast<const float2*>(&sm.wf[sub][c]);
+                if constexpr (MINS) m[ni] = *reinterpret_cast<const float2*>(&sm.wm[sub][c]);
+                else m[ni] = make_float2(0.f, 0.f);
+              }
+#pragma unroll
+              for (int mi = 0; mi < MI; ++mi) {
+                int C[4][4];
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 860
+                constexpr bool from_zero = SUB == 32;  // the sums from zero, converted (kMagic's note)
+#else
+                constexpr bool from_zero = false;
+#endif
+#pragma unroll
+                for (int ni = 0; ni < 4; ++ni) {
+                  if constexpr (from_zero) {
+                    mma_s8_k32_zero(C[ni], af[mi], bf[ni]);
+                  } else {
+                    C[ni][0] = C[ni][1] = C[ni][2] = C[ni][3] = kMagicBits;
+                    if (SUB == 32) mma_s8_k32(C[ni], af[mi], bf[ni]);
+                    else mma_s8_k16(C[ni], af[mi][2 * u], af[mi][2 * u + 1], bf[ni][u]);
+                  }
                 }
+#pragma unroll
+                for (int ni = 0; ni < 4; ++ni)
+#pragma unroll
+                  for (int e = 0; e < 4; ++e) {
+                    const int h = e >> 1;
+                    const float fj = e & 1 ? f[ni].y : f[ni].x, mj = e & 1 ? m[ni].y : m[ni].x;
+                    const float sum = from_zero ? __int2float_rn(C[ni][e]) : __int_as_float(C[ni][e]) - kMagic;
+                    acc[mi][ni][e] = fmaf(sum, da[mi][h] * fj, acc[mi][ni][e]);
+                    if constexpr (MINS)
+                      acc[mi][ni][e] = fmaf(SUB == 16 ? sums[mi][h][u] : sums[mi][h][0] + sums[mi][h][1], mj,
+                                            acc[mi][ni][e]);
+                  }
+              }
             }
           }
         }
@@ -1094,16 +1171,63 @@ void launch_q8(const BlockMat& W, int K, float* y, int ldy, int rows, bool accum
                                         runs, L.st))
       return;
   }
-  const int64_t tiles = int64_t(ceil_div(rows, BM)) * ceil_div(W.rows, BN);
+  const int m_tiles = ceil_div(rows, BM), n_tiles = ceil_div(W.rows, BN);
+  const int64_t tiles = int64_t(m_tiles) * n_tiles;
   const bool fits = runs > 1 && tiles <= kQ8Tiles;
   float* parts = size_t(runs) * rows * W.rows <= sc.q8_parts_cap ? sc.q8_parts : nullptr;  // else in order
   static const int slots = resident_blocks(k_gemm_blocks_q8<F, BN, QK, BM>, 4 * BN, sizeof(S));
   const bool side = fits && (spread == 1 || (spread < 0 && side_by_side(tiles, runs, slots)));
-  // a column's weights read once by each of its tiles of rows (and runs of K, side by side)
-  const dim3 grid(ceil_div(rows, BM), ceil_div(W.rows, BN), side ? runs : 1);
-  k_gemm_blocks_q8<F, BN, QK, BM><<<grid, 4 * BN, sizeof(S), L.st>>>(
-      block_tables(), reinterpret_cast<const uint8_t*>(sc.q8), sc.q8_scale, W.data, W.scales, W.rows, K, y, ldy, rows,
-      int(accumulate), runs, parts, sc.q8_count);
+  // Banding is considered only for whole passes of at least 1,024 rows (the `rows >= 1024` below). That is a
+  // measured enable threshold on the pass's total rows, not a minimum for each band: the Fix 1 measurements
+  // (Qwen3.8-27B IQ3_XXS prefill on an RTX 5070 Ti, 48 MiB L2) cover 1,024 to 16,384 rows, and the shorter
+  // prompts of the sweep stay on the stock single launch. A band's size and count come from
+  // gemm_blocks_q8_band_tiles (the L2 working set), not from the threshold, and the tiles are then balanced over
+  // the bands, so a band can hold fewer than 1,024 rows: 1,025 rows are 9 tiles in two bands of 640 and 385 rows,
+  // 1,057 rows of 640 and 417. Each band re-reads the packed weights from DRAM once; on the 5070 Ti the cap is 8
+  // tiles or more for K <= 17408, so exactly 1,024 rows run as one band.
+  int bands = 1;
+  if (rows >= 1024 && !side && n_tiles > 1) {
+    static const int64_t local_per_cta = [] {
+      cudaFuncAttributes fa{};
+      if (cudaFuncGetAttributes(&fa, k_gemm_blocks_q8<F, BN, QK, BM>) == cudaSuccess)
+        return int64_t(fa.localSizeBytes) * (4 * BN);
+      cudaGetLastError();
+      return int64_t(-1);
+    }();
+    const int max_band_tiles =
+        local_per_cta < 0 ? 0 : gemm_blocks_q8_band_tiles(F::kDtype, n_tiles, K, BM, BN, slots, size_t(local_per_cta));
+    if (max_band_tiles && max_band_tiles < m_tiles)
+      bands = ceil_div(m_tiles, max_band_tiles);
+  }
+  // Balance the tiles across the bands so a short final band can use more of the GPU. Every band starts
+  // on a tile boundary and uses the same kernel, and only the final tile can be partial.
+  const int tiles_per_band = m_tiles / bands, extra_tiles = m_tiles % bands;
+  const auto tables = block_tables();
+  int last_count = 0;
+  bool last_tail = false;
+  for (int band = 0, first = 0; first < rows; ++band) {
+    const int band_tiles = tiles_per_band + (band < extra_tiles);
+    const int count = band == bands - 1 ? rows - first : band_tiles * BM;
+    const dim3 grid(band_tiles, n_tiles, side ? runs : 1);
+    const auto* a = reinterpret_cast<const uint8_t*>(sc.q8) + size_t(first) * K;
+    const auto* da = sc.q8_scale + size_t(first) * (K / 32);
+    auto* out = y + size_t(first) * ldy;
+    const int tail_rows = count % BM;
+    const bool use_tail = tail_rows && tail_rows <= BM - 16;
+    if (use_tail) {
+      static const bool tail_attr = set_dynamic_smem(k_gemm_blocks_q8<F, BN, QK, BM, true>, sizeof(S));
+      (void)tail_attr;
+      k_gemm_blocks_q8<F, BN, QK, BM, true><<<grid, 4 * BN, sizeof(S), L.st>>>(
+          tables, a, da, W.data, W.scales, W.rows, K, out, ldy, count, int(accumulate), runs, parts, sc.q8_count);
+    } else {
+      k_gemm_blocks_q8<F, BN, QK, BM><<<grid, 4 * BN, sizeof(S), L.st>>>(
+          tables, a, da, W.data, W.scales, W.rows, K, out, ldy, count, int(accumulate), runs, parts, sc.q8_count);
+    }
+    last_count = count;
+    last_tail = use_tail;
+    first += count;
+  }
+  gemm_blocks_q8_record_launch({bands, BM, last_count, last_tail});
 }
 
 template <class F>

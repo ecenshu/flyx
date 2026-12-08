@@ -6,6 +6,7 @@
 #include "backends/cuda/runtime/strata_probe.h"
 #include "backends/cuda/runtime/window_ring.h"
 #include "backends/cuda/backend.h"
+#include "backends/cuda/kernels/attention_prefill.h"
 #include "backends/cuda/kernels/moe_blocks_ops.h"
 #include "backends/cuda/runtime/offload/mapped_experts.h"
 #include "flyx/gemm_tables.inc"
@@ -364,8 +365,8 @@ void alloc_rows(const flyx_bmodel* m, int R, bool prefill, RowBufs* b, Alloc&& a
   if (n.lora) b->lora = f(size_t(R) * n.lora);  // live beside every buffer below: a layer's linears read it
   if (n.lora_part) b->lora_part = f(size_t(std::min(R, kLoraEarlyRows)) * n.lora_part);
   // Prefill attention runs on tensor cores (no partials) above FLYX_MAX_ROWS rows, every head dim the backend
-  // loads (attention_block_head_dim) included; the split kernel then only takes a last chunk of at most that many
-  // rows (at head dim 512 a pass the tensor-core kernel does not take too, a slice at a time: attention()).
+  // loads (attention_block_head_dim) included; short prefills, tuned split-KV prefills, and head dim 512 fallback
+  // slices share this workspace.
   size_t part = 0;
   for (const Block& blk : m->blocks) {
     if (const auto* a = std::get_if<AttnBlock>(&blk)) {
@@ -379,6 +380,11 @@ void alloc_rows(const flyx_bmodel* m, int R, bool prefill, RowBufs* b, Alloc&& a
       part = std::max(part, prefill ? attention_partial_floats(flash ? std::min(R, FLYX_MAX_ROWS) : R, a->nh, a->hd,
                                                                kPrefillSplits)
                                     : attention_partial_floats(R, a->nh, a->hd, splits));
+      if (prefill && flash && !a->window && !a->sinks && a->index_state < 0 && a->kv >= 0 &&
+          size_t(a->kv) < m->states.kv.size() && m->states.kv[a->kv].fp8) {
+        part = std::max(part,
+                        flash_gqa_split_partial_floats(m->opt.kernels.tuning, a->nh, a->nkv, a->hd, R, m->max_ctx));
+      }
       if (prefill && a->index_state >= 0)
         part = std::max(part, attention_partial_floats(std::min(R, FLYX_MAX_ROWS), a->nh, a->hd, kQsaDecodeSplits));
     } else if (const auto* r = std::get_if<RelAttnBlock>(&blk)) {
@@ -511,6 +517,7 @@ void alloc_rows(const flyx_bmodel* m, int R, bool prefill, RowBufs* b, Alloc&& a
     b->gdn_o = base_b;
     b->qbuf = base_b;
     b->part = base_b + q_off;
+    b->part_cap_floats = part;
     if (n.attn_state > 0) b->attn_state = separate_state ? b->part + part_span : base_b + q_off;
     if (n.split_state > 0) b->split_state = b->part + part_span;
   } else {
@@ -958,6 +965,36 @@ size_t prefill_rows_bytes(const flyx_bmodel* m, int rows) {
   const size_t gran = vmm_granularity();
   return (prefill_set_bytes(m, rows, 0) + gran - 1) / gran * gran + m->qsa_stage_cap_bytes +
          prefill_inputs_bytes(m, rows);
+}
+
+void prefill_rows_quote(const flyx_bmodel* m, uint64_t* out_fixed, uint64_t* out_row) {
+  const bool flash = m->opt.kernels.attention != kAttnSplit;
+  const int w_max = m->max_ctx > 0 ? std::min(kMaxPrefillRows, std::max(4096, m->max_ctx)) : kMaxPrefillRows;
+  std::vector<int> widths;
+  if (flash) {
+    for (const Block& blk : m->blocks) {
+      if (const auto* a = std::get_if<AttnBlock>(&blk);
+          a && !a->window && !a->sinks && a->index_state < 0 && a->kv >= 0 &&
+          size_t(a->kv) < m->states.kv.size() && m->states.kv[a->kv].fp8) {
+        flash_gqa_split_append_critical_widths(m->opt.kernels.tuning, a->nh, a->nkv, a->hd, w_max, m->max_ctx,
+                                               widths);
+      }
+    }
+  }
+  if (widths.empty()) {
+    const uint64_t narrow = prefill_rows_bytes(m, 256), wide = prefill_rows_bytes(m, 1024);
+    *out_row = wide > narrow ? (wide - narrow) / 768 : 0;
+    *out_fixed = narrow - std::min<uint64_t>(narrow, 256 * *out_row);
+    return;
+  }
+  for (int w : {FLYX_MAX_ROWS, FLYX_MAX_ROWS + 1, 256, 512, 1024, 2048, 4096}) widths.push_back(w);
+  const size_t gran = vmm_granularity();
+  prefill_linear_upper_envelope(
+      std::move(widths), w_max, uint64_t(gran),
+      [&](int w) -> uint64_t {
+        return uint64_t(prefill_set_bytes(m, w, 0) + m->qsa_stage_cap_bytes + prefill_inputs_bytes(m, w));
+      },
+      [&](int w) -> uint64_t { return uint64_t(prefill_rows_bytes(m, w)); }, out_fixed, out_row);
 }
 
 int32_t warm_prefill_rows(flyx_bmodel* m, int32_t longest, int32_t align, int32_t prefilled, int32_t* out,

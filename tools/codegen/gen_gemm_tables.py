@@ -32,6 +32,8 @@ those types; a list of types that table's has none of goes before its rules for
 every other type.  The result is checked as any table's.
 A table's optional [[flash_gqa]] entries select heads per block
 for FP8 attention by the exact head shape, row count and staged key-window length.
+[[attention_rows]] entries select launch bounds by row range for FP8 attention
+with one warp per row and no split-window state. Only the named SKU uses them.
 [[strata_placement]] entries spread the resident low-bit copies across the
 interior layers of a measured host-to-device transfer layout.
 
@@ -150,7 +152,8 @@ ROUND_KEYS = ("rows", "columns", "ahead", "warps", "staged", "parts")
 ROUND_DEFAULTS = {"warps": 8, "staged": 0, "parts": 1}  # a block of 8 warps; the rows read from global memory
 # The types k_round_blocks_warps takes (gemm_blocks_round_impl.cuh: WarpsType).
 WARPS_TYPES = frozenset({"IQ4_XS", "Q4_K", "Q5_K", "Q6_K"})
-ROUND_ROWS = (1, 2, 4, 8, 16)  # the rows a dp4a round kernel holds; a round runs the fewest that take its rows
+WARPS8_TYPES = frozenset({"IQ4_XS", "Q4_K", "Q5_K"})
+ROUND_ROWS = (1, 2, 4, 8, 12, 16)  # the rows a dp4a round kernel holds; a round runs the fewest that take its rows
 
 
 def round_key(d: dict) -> tuple:
@@ -415,7 +418,7 @@ def round_rules(rules, where, c: Compiled, default_rounds=None):
     warps, k_round_blocks_warps, for the types it takes: WARPS_TYPES).
     (types, lo, hi, n_min, n_max, cfg or -1, kernel: 0 dp4a, 1 rows, 2 columns, 3 split, 4 split columns, 5 warps)."""
     held = lambda rows: next(r for r in ROUND_ROWS if r >= rows)  # noqa: E731
-    engines = {None: 0, "rows": 1, "columns": 2, "split": 3, "split_columns": 4, "warps": 5}
+    engines = {None: 0, "rows": 1, "columns": 2, "split": 3, "split_columns": 4, "warps": 5, "split1": 6, "warps8": 7}
     out, generic = [], False
     for i, r in enumerate(rules):
         if "defaults" in r:
@@ -430,15 +433,17 @@ def round_rules(rules, where, c: Compiled, default_rounds=None):
         n_min, n_max = int(r.get("n_min", 0)), int(r.get("n_max", INF))
         engine = r.get("tensor_cores")
         kernel = int(r.get("kernel", held(hi)))
-        if (any(t not in GGML_TYPES for t in types) or not 1 <= lo <= hi <= 16 or held(lo) != held(hi)
+        if (any(t not in GGML_TYPES for t in types) or not 1 <= lo <= hi <= 16
+                or not (held(lo) == held(hi) or (lo >= 9 and hi <= 16 and (engine is not None or "kernel" in r or (lo == 9 and hi == 16))))
                 or kernel not in ROUND_ROWS or kernel < hi or not 0 <= n_min < n_max or engine not in engines
                 or (engine == "split_columns" and hi > 8)
                 or (engine == "warps" and (not types or any(t not in WARPS_TYPES for t in types)))
+                or (engine == "warps8" and (not types or any(t not in WARPS8_TYPES for t in types)))
                 or (engine is not None and any(k in r for k in ("kernel", "columns", "ahead", "warps", "staged", "parts")))):
             raise SystemExit(f"{where}: a blocks_round rule names known types, rows within one kernel's (1, 2, 3-4, "
-                             f"5-8, 9-16), a kernel that holds them and n_min < n_max, and either a dp4a "
-                             f"configuration or tensor_cores = \"rows\", \"columns\", \"split\", "
-                             f"\"split_columns\" (at most 8 rows) or \"warps\" (types {sorted(WARPS_TYPES)}): {r}")
+                             f"5-8, 9-12, 13-16), a kernel that holds them and n_min < n_max, and either a dp4a "
+                             f"configuration or tensor_cores = \"rows\", \"columns\", \"split\", \"split1\", "
+                             f"\"split_columns\" (at most 8 rows), \"warps\" (types {sorted(WARPS_TYPES)}) or \"warps8\" (types {sorted(WARPS8_TYPES)}): {r}")
         cfg = -1
         if engine is None:
             k = round_key({**r, "rows": kernel})
@@ -677,19 +682,99 @@ def shape_rules(path, t, sid, c: Compiled):
 
 def flash_gqa_rules(path, table, sid):
     rules = []
-    fields = ("nh", "nkv", "hd", "rows", "keys", "hb")
+    fields = ("nh", "nkv", "hd", "keys", "hb")
+    required = {"fp8", "rows", *fields}
+    allowed = required | {"partial_history"}
     for rule in table.get("flash_gqa", []):
-        if set(rule) != {"fp8", *fields} or rule["fp8"] is not True:
-            raise SystemExit(f"{path}: flash_gqa takes fp8 = true and {', '.join(fields)}")
+        if not required.issubset(rule) or not set(rule).issubset(allowed) or rule["fp8"] is not True:
+            raise SystemExit(f"{path}: flash_gqa takes fp8 = true, rows, {', '.join(fields)}, and optional partial_history")
         if any(type(rule[f]) is not int or not 0 < rule[f] <= INF for f in fields):
             raise SystemExit(f"{path}: flash_gqa dimensions and hb must be positive integers")
-        nh, nkv, hd, rows, keys, hb = (rule[f] for f in fields)
+        partial_history = rule.get("partial_history", False)
+        if type(partial_history) is not bool:
+            raise SystemExit(f"{path}: flash_gqa partial_history takes true or false, not {partial_history!r}")
+        nh, nkv, hd, keys, hb = (rule[f] for f in fields)
+        raw_rows = rule["rows"]
+        if type(raw_rows) is int and 0 < raw_rows <= INF:
+            exact_rows = raw_rows
+            row_min, row_max = (1, 511) if raw_rows < 512 else (512, INF)
+        elif (isinstance(raw_rows, list) and len(raw_rows) == 2
+              and all(type(v) is int and 0 < v <= INF for v in raw_rows) and raw_rows[0] <= raw_rows[1]):
+            row_min, row_max = raw_rows
+            exact_rows = row_min if row_min == row_max else 0
+        else:
+            raise SystemExit(f"{path}: flash_gqa rows must be a positive int or [lo, hi]")
         if (nh, nkv, hd) != (24, 4, 256) or hb not in (2, 3, 6):
             raise SystemExit(f"{path}: flash_gqa configuration is not compiled")
-        shape = (sid, nh, nkv, hd, rows, keys)
-        if any(r[:-1] == shape for r in rules):
-            raise SystemExit(f"{path}: duplicate flash_gqa rule for {shape[1:]}")
-        rules.append((*shape, hb))
+        if any(r[0] == sid and r[1] == nh and r[2] == nkv and r[3] == hd and r[5] == keys
+               and r[7] <= row_max and row_min <= r[8] for r in rules):
+            raise SystemExit(f"{path}: duplicate flash_gqa rule for {(nh, nkv, hd, raw_rows, keys)}")
+        rules.append((sid, nh, nkv, hd, exact_rows, keys, hb, row_min, row_max, int(partial_history)))
+    return rules
+
+
+def gdn_rules(path, table, sid):
+    entry = table.get("gdn")
+    if entry is None:
+        return []
+    fields = ("round_max_rows", "prep_group_from", "prep_group_step", "gated_norm_group_from", "gated_norm_group_step")
+    if not isinstance(entry, dict) or set(entry) != set(fields):
+        raise SystemExit(f"{path}: [gdn] takes {', '.join(fields)}")
+    if any(type(entry[f]) is not int for f in fields):
+        raise SystemExit(f"{path}: [gdn] fields must be integers")
+    rmax, p_from, p_step, gn_from, gn_step = (entry[f] for f in fields)
+    if not 1 <= rmax <= 8:
+        raise SystemExit(f"{path}: [gdn] round_max_rows must be within 1..8")
+    if not 1 <= p_from <= INF or p_step not in (1, 2, 4):
+        raise SystemExit(f"{path}: [gdn] prep_group_from >= 1 and prep_group_step in (1, 2, 4)")
+    if not 1 <= gn_from <= INF or gn_step not in (1, 2, 4):
+        raise SystemExit(f"{path}: [gdn] gated_norm_group_from >= 1 and gated_norm_group_step in (1, 2, 4)")
+    return [(sid, rmax, p_from, p_step, gn_from, gn_step)]
+
+
+def attention_rows_rules(path, table, sid):
+    entries = table.get("attention_rows", [])
+    if not isinstance(entries, list):
+        raise SystemExit(f"{path}: attention_rows takes an array of tables")
+    rules = []
+    for rule in entries:
+        if not isinstance(rule, dict) or set(rule) != {"rows", "max_warps", "min_blocks"}:
+            raise SystemExit(f"{path}: attention_rows takes rows, max_warps and min_blocks")
+        rows = rule["rows"]
+        if (not isinstance(rows, list) or len(rows) != 2 or any(type(r) is not int for r in rows)
+                or not 1 <= rows[0] <= rows[1] <= 16):
+            raise SystemExit(f"{path}: attention_rows takes a row range within 1..16")
+        lo, hi = rows
+        config = (rule["max_warps"], rule["min_blocks"])
+        if any(type(v) is not int for v in config) or config not in ((8, 1), (6, 2), (8, 2)):
+            raise SystemExit(f"{path}: attention_rows configuration {config} is not compiled")
+        if any(r[1] <= hi and lo <= r[2] for r in rules):
+            raise SystemExit(f"{path}: overlapping attention_rows range {rows}")
+        rules.append((sid, lo, hi, *config))
+    return rules
+
+
+def flash_gqa_split_rules(path, table, sid):
+    rules = []
+    int_fields = ("nh", "nkv", "hd", "prefix_min", "hb", "splits")
+    all_fields = set(int_fields) | {"rows"}
+    for rule in table.get("flash_gqa_split", []):
+        if set(rule) != all_fields or any(type(rule[f]) is not int or not 0 < rule[f] <= INF for f in int_fields):
+            raise SystemExit(f"{path}: flash_gqa_split takes positive integers for {', '.join(int_fields)} and rows = [lo, hi]")
+        rows = rule["rows"]
+        if (not isinstance(rows, list) or len(rows) != 2 or any(type(r) is not int for r in rows)
+                or not 17 <= rows[0] <= rows[1] <= INF):
+            raise SystemExit(f"{path}: flash_gqa_split takes a row range within 17..{INF}")
+        row_min, row_max = rows
+        nh, nkv, hd, prefix_min, hb, splits = (rule[f] for f in int_fields)
+        if hd != 256 or nh % nkv or hb not in (2, 3, 6) or not 2 <= splits <= 8:
+            raise SystemExit(f"{path}: flash_gqa_split configuration is not compiled")
+        if prefix_min < 128 * splits:
+            raise SystemExit(f"{path}: flash_gqa_split needs a long prefix")
+        shape = sid, nh, nkv, hd
+        if any(r[:len(shape)] == shape and r[5] <= row_max and row_min <= r[6] for r in rules):
+            raise SystemExit(f"{path}: overlapping flash_gqa_split row range {rows} for {shape[1:]}")
+        rules.append((*shape, prefix_min, row_min, row_max, hb, splits))
     return rules
 
 
@@ -854,6 +939,10 @@ def compute_reachability(c: Compiled, skus, sku_archs, rules, families):
                                     round_tc[bi][di] |= (1 << 5) | (1 << 3) | (1 << 0)
                                 elif eng == 5:
                                     round_tc[bi][di] |= 1 << (6 if rows <= 8 else 7)
+                                elif eng == 6:
+                                    round_tc[bi][di] |= (1 << (8 if rows <= 8 else 9)) | (1 << (0 if rows <= 8 else 1))
+                                elif eng == 7:
+                                    round_tc[bi][di] |= 1 << (10 if rows <= 8 else 11)
                                 break
         # moe_gate_up (exact first-match by type and rows; band 0: rows == 1, band 1: rows >= 2)
         for sid in bskus:
@@ -873,9 +962,11 @@ def compute_reachability(c: Compiled, skus, sku_archs, rules, families):
     }
 
 
-def emit(c: Compiled, skus, rules, families, archs=(), flash_gqa=(), strata_placement=(), sku_archs=None, expert_prefill=()) -> str:
+def emit(c: Compiled, skus, rules, families, archs=(), flash_gqa=(), strata_placement=(), sku_archs=None,
+         expert_prefill=(), attention_rows=(), flash_gqa_split=(), gdn=()) -> str:
     """families: (sku, {family: rules}), the skus' first, the defaults (sku -1) last; archs: (cc, sku)."""
-    out = ["// Generated by tools/codegen/gen_gemm_tables.py from backends/cuda/variants: do not edit.", "#pragma once", "",
+    out = ["// Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0",
+           "// Generated by tools/codegen/gen_gemm_tables.py from backends/cuda/variants: do not edit.", "#pragma once", "",
            '#include "flyx/backend_abi.h"', ""]
 
     def emit_xmacro(macro: str, comment: str, items):
@@ -944,11 +1035,31 @@ def emit(c: Compiled, skus, rules, families, archs=(), flash_gqa=(), strata_plac
         out.append("    {-1, 0, 0, 0, 0, 0, 0, -1},")
     out.append("};")
     out.append(f"inline constexpr int kRuleCount = {len(rules)};")
-    out.append("struct FlashGqaRule { int sku, nh, nkv, hd, rows, keys, hb; };  // FP8 staged key windows")
+    out.append("struct FlashGqaRule { int sku, nh, nkv, hd, rows, keys, hb, row_min, row_max, partial_history; };  // FP8 staged key windows")
     out.append("inline constexpr FlashGqaRule kFlashGqa[] = {")
     out += [f"    {{{', '.join(str(v) for v in r)}}}," for r in flash_gqa]
     if not flash_gqa:
-        out.append("    {-1, 0, 0, 0, 0, 0, 0},")
+        out.append("    {-1, 0, 0, 0, 0, 0, 0, 0, 0, 0},")
+    out.append("};")
+    out.append("struct GdnRule { int sku, round_max_rows, prep_group_from, prep_group_step, gated_norm_group_from, gated_norm_group_step; };")
+    out.append("inline constexpr GdnRule kGdnRules[] = {")
+    out += [f"    {{{', '.join(str(v) for v in r)}}}," for r in gdn]
+    if not gdn:
+        out.append("    {-1, 0, 0, 0, 0, 0},")
+    out.append("};")
+    out.append(f"inline constexpr int kGdnRuleCount = {len(gdn)};")
+    out.append("struct AttentionRowsRule { int sku, lo, hi, max_warps, min_blocks; };")
+    out.append("inline constexpr AttentionRowsRule kAttentionRows[] = {")
+    out += [f"    {{{', '.join(str(v) for v in r)}}}," for r in attention_rows]
+    if not attention_rows:
+        out.append("    {-1, 0, 0, 0, 0},")
+    out.append("};")
+    out.append(f"inline constexpr int kAttentionRowsCount = {len(attention_rows)};")
+    out.append("struct FlashGqaSplitRule { int sku, nh, nkv, hd, prefix_min, row_min, row_max, hb, splits; };")
+    out.append("inline constexpr FlashGqaSplitRule kFlashGqaSplit[] = {")
+    out += [f"    {{{', '.join(str(v) for v in r)}}}," for r in flash_gqa_split]
+    if not flash_gqa_split:
+        out.append("    {-1, 0, 0, 0, 0, 0, 0, 0, 0},")
     out.append("};")
     out.append("struct StrataPlacement { int sku, copies, host, bits, nkv, hd, min_capacity, edge_host; };")
     out.append("inline constexpr StrataPlacement kStrataPlacement[] = {")
@@ -1087,7 +1198,7 @@ def emit(c: Compiled, skus, rules, families, archs=(), flash_gqa=(), strata_plac
     emit_mat("kReachRoundDp4a", reach["round_dp4a"])
     emit_mat("kReachRoundStack", reach["round_stack"])
     emit_mat("kReachRoundGlu", reach["round_glu"])
-    emit_mat("kReachRoundTc", reach["round_tc"])  # bits: 0:mma8 1:mma16 2:cols8 3:split8 4:split16 5:split_cols8 6:warps8 7:warps16
+    emit_mat("kReachRoundTc", reach["round_tc"])  # bits: 0:mma8 1:mma16 2:cols8 3:split8 4:split16 5:split_cols8 6:warps8 7:warps16 8:split1_8 9:split1_16 10:warps8_8 11:warps8_16
     emit_mat("kReachBlocksQ8", reach["blocks_q8"])
     # bit i: moe_dp4a configuration i for fused gate|up ([arch_bucket][rows > 1][ggml_type])
     out.append(f"inline constexpr unsigned kReachMoeDp4a[{n_buckets}][2][{len(GGML_TYPES)}] = {{")
@@ -1147,7 +1258,7 @@ def main(argv=None) -> int:
     defaults = family_rules(cand["defaults"], f"{a.candidates} [defaults]", c, every=True)
 
     skus, sku_archs, rules, families, archs, flash_gqa, strata_placement = [], [], [], [], [], [], []
-    expert_prefill = []
+    expert_prefill, attention_rows, flash_gqa_split, gdn = [], [], [], []
     tables = [(p, _load_toml(p)) for p in sorted(a.tables)]
     names = [t["sku"] for _, t in tables]
     if len(set(names)) != len(names):
@@ -1186,6 +1297,9 @@ def main(argv=None) -> int:
             archs.append((cc, sid))
         rules += shape_rules(path, t, sid, c)
         flash_gqa += flash_gqa_rules(path, t, sid)
+        gdn += gdn_rules(path, t, sid)
+        attention_rows += attention_rows_rules(path, t, sid)
+        flash_gqa_split += flash_gqa_split_rules(path, t, sid)
         strata_placement += strata_placement_rules(path, t, sid)
         rules_d, where = t.get("rules", {}), f"{path} [rules]"
         if "blocks_q8_of" in rules_d:
@@ -1220,7 +1334,8 @@ def main(argv=None) -> int:
     families.append((-1, defaults))
 
     os.makedirs(os.path.dirname(os.path.abspath(a.out)), exist_ok=True)
-    text = emit(c, skus, rules, families, archs, flash_gqa, strata_placement, sku_archs, expert_prefill)
+    text = emit(c, skus, rules, families, archs, flash_gqa, strata_placement, sku_archs, expert_prefill,
+                attention_rows, flash_gqa_split, gdn)
     existing = None
     if os.path.exists(a.out):
         with open(a.out, encoding="utf-8") as f:

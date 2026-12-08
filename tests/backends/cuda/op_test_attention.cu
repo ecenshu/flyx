@@ -4,6 +4,7 @@
 #include <stdexcept>
 #include "tests/backends/cuda/op_test.cuh"
 #include "backends/cuda/blocks.h"
+#include "backends/cuda/kernels/attention_prefill.h"
 #include "backends/cuda/runtime/strata_snapshot.h"
 
 namespace flyx::optest {
@@ -718,6 +719,38 @@ void test_attention_fp8(int hd, int rot, int nh, int nkv, int rows, int ctx, dou
       for (int hb : {2, 6})
         expect_windows<uint8_t>("attention, fp8 grouped, " + std::to_string(hb) + " heads/block " + tag, dq, dK, dV,
                                 dKs, dVs, nh, nkv, hd, rows, ctx + rows, P, dqkv + nh * hd, ld, whole, hb);
+      // A history-only window [0, 16) of a pass whose rows end in a short query tile (a GPU whose table has no
+      // partial_history rule takes the plain grouped kernel there: its last tile keeps the whole-row-block guard).
+      // Every query sees all 16 keys; the output is the reference over those keys, whichever kernel takes the window.
+      if (rows % 16 != 0 && ctx >= 16) {
+        Vec window_out(out.size());
+        for (int r = 0; r < rows; ++r)
+          for (int h = 0; h < nh; ++h) {
+            double* o = &window_out[(size_t(r) * nh + h) * hd];
+            ops::attend(&q[(size_t(r) * nh + h) * hd], Kr.data(), Vr.data(), 16, nkv, hd, h / (nh / nkv),
+                        1.0 / std::sqrt(hd), o);
+            for (int d = 0; d < hd; ++d) o[d] *= ops::sigmoid(qkv[size_t(r) * ld + nh * hd + h * hd + d]);
+          }
+        FlashWindow fw;
+        fw.k_lo = 0;
+        fw.k_hi = 16;
+        fw.history = true;
+        for (int hb : {2, 3, 6})
+          for (const bool partial_history : {false, true}) {
+            CK(cudaMemset(dout, 0, out.size() * sizeof(float)));
+            const bool ran = attention_flash_gqa_cfg(hb, dq, kv, nh, nkv, hd, rows, float(1.0 / std::sqrt(hd)), P,
+                                                     dqkv + nh * hd, ld, dout, nh * hd, TL, 0, fw, partial_history);
+            const std::string what = std::string("attention, fp8 grouped, ") + std::to_string(hb) +
+                                     " heads/block, history window [0,16) of a short tail tile, " +
+                                     (partial_history ? "partial_history rule" : "no rule (the plain kernel)") + " " + tag;
+            if (!ran) {
+              std::printf("  FAIL %s: configuration unavailable\n", what.c_str());
+              ++g_fail;
+              continue;
+            }
+            expect(what, down(dout, out.size()), window_out, 3e-3);
+          }
+      }
       // Edge cases for deferred FP8 V scaling across FlashWindow boundaries:
       // zero-V window (kGqaVeUnset), tiny-scale window (1e-20), growing-scale window (1e+10),
       // and a masked future key with huge V scale (1e+35) that must never yield 0 * +INF = NaN.
@@ -757,6 +790,41 @@ void test_attention_fp8(int hd, int rot, int nh, int nkv, int rows, int ctx, dou
       for (int hb : {2, 3, 6})
         expect_windows<uint8_t>("attention, fp8 multi-binade, " + std::to_string(hb) + " heads/block " + tag, dq, dK,
                                 dV, dKs, dVs_edge, nh, nkv, hd, rows, total_k, P, dqkv + nh * hd, ld, got_edge, hb);
+      if (ctx >= 7 * kAttnMinSplitKeys && rows > FLYX_MAX_ROWS) {
+        const float scale = float(1.0 / std::sqrt(hd));
+        float* scratch = dev<float>(attention_partial_floats(rows, nh, hd, 7));
+        auto expect_bits = [&](const char* name, const Vec& actual, const Vec& expected) {
+          const bool same = std::memcmp(actual.data(), expected.data(), actual.size() * sizeof(double)) == 0;
+          std::printf("  %-4s %s %s\n", same ? "ok" : "FAIL", name, tag.c_str());
+          if (!same) ++g_fail;
+        };
+        for (int nsplit : {7, 2}) {
+          auto run = [&](int hb, int first, int count, const KvRef& cache) {
+            const size_t offset = size_t(first) * nh * hd;
+            if (!attention_flash_gqa_split(hb, dq + offset, cache, nh, nkv, hd, count, ctx, nsplit, scale, P,
+                                           dqkv + size_t(first) * ld + nh * hd, ld, dout + offset, nh * hd,
+                                           scratch, TL, first))
+              ++g_fail;
+          };
+          Vec first_config;
+          for (int hb : {2, 3, 6}) {
+            run(hb, 0, rows, kv);
+            const Vec split_all = down(dout, out.size());
+            expect("attention, FP8 grouped split-KV s" + std::to_string(nsplit) + " " + tag, split_all, out, 3e-3);
+            if (first_config.empty()) first_config = split_all;
+            else expect_bits("attention, FP8 split-KV head packing: same bits", split_all, first_config);
+            for (int cut : {16, 17, 32, 33}) {
+              run(hb, 0, cut, kv);
+              run(hb, cut, rows - cut, kv);
+              expect_bits("attention, FP8 split-KV across row tiles: same bits", down(dout, out.size()), split_all);
+            }
+            run(hb, 0, rows, kv_edge);
+            expect("attention, FP8 split-KV s" + std::to_string(nsplit) + " masked large V scale " + tag,
+                   down(dout, out.size()), out_edge, 3e-3);
+          }
+        }
+        CK(cudaFree(scratch));
+      }
       CK(cudaFree(dVs_edge));
     }
   }
