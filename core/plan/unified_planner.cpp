@@ -595,7 +595,7 @@ class PrefillPricer {
   // plan's own order and sub-batch (UnifiedExecutionLoop::prepare_step binds the plan), any other on its own pass
   // shape (project_prefill_pass); rows, position and context the pass's (PlanAllocator's manifest_request).
   ManifestRequest pass_request(const PrefillPass& p, const HandPlanShape& shape) const {
-    const bool whole_first = p.index == 0 && !p.narrowed;
+    const bool whole_first = p.index == 0 && !p.narrowed && p.order == shape.order;
     ManifestOrder order = p.order;
     int sub = p.sub_rows;
     if (whole_first) {
@@ -2802,11 +2802,17 @@ UnifiedPlan UnifiedPlanner::plan_request(const PlanRequest& req, const UnifiedPl
   const int min_sh = std::min({rows, max_sub, wide_floor});
   std::vector<HandPlanShape> cands = req.candidate_shapes;
   if (cands.empty()) {
+    // Multi-slice layer_by_layer manifests assume slice_rows(rows, sub_rows) from row 0; when pos_begin is not a
+    // multiple of prefill_align (> 1), layer_major_boundaries shifts sub-pass cuts onto alignment boundaries (and may
+    // add a slice), so plan-active layer_by_layer admission refuses unaligned starts (backends/cuda/regions/plan.cpp).
+    const bool unaligned_start =
+        req.work.prefill_passes && req.work.prefill_passes->align > 1 &&
+        (req.work.prefill_passes->begin % req.work.prefill_passes->align) != 0;
     cands = default_candidate_shapes(rows, min_sh, max_sub);
     std::erase_if(cands, [&](const HandPlanShape& sh) {
       if (sh.order != ManifestOrder::layer_by_layer) return false;
       const int pass = sh.pass_rows > 0 ? sh.pass_rows : rows;
-      return !req.state.allow_layer_by_layer || int64_t(pass) > int64_t(sh.sub_rows) * 8;
+      return !req.state.allow_layer_by_layer || unaligned_start || int64_t(pass) > int64_t(sh.sub_rows) * 8;
     });
   }
 
@@ -3270,9 +3276,25 @@ UnifiedPlan UnifiedPlanner::plan_request(const PlanRequest& req, const UnifiedPl
     target.prefill_depth_probe_won = depth_probe_won;
   };
   if (cands.empty()) solved.error = "UnifiedPlanner::plan: no candidate shape has a budget";
+  auto kernel_width_of = [rows](const HandPlanShape& sh) {
+    const int pass_r = (sh.pass_rows > 0 && sh.pass_rows < rows) ? sh.pass_rows : rows;
+    return (sh.order == ManifestOrder::layer_by_layer && sh.sub_rows > 0 && sh.sub_rows < pass_r) ? sh.sub_rows
+                                                                                                   : pass_r;
+  };
   size_t solved_idx = cands.size();  // the automatic search's winner in cands (cands.size(): none)
+  int failed_pinned_w_kern = INT_MAX;
+  int fixed_pinned_narrow_tries = 0;
   for (size_t ci = 0; ci < cands.size(); ++ci) {
     const HandPlanShape& shape = cands[ci];
+    // Once a fixed-tier shape fails pinned residency, only a strictly narrower kernel width (smaller
+    // workspace VRAM -> more device-resident weights) can shrink the pinned peak; skip equal/wider widths
+    // and bound the fallback probes so an unsolvable pinned budget falls back to stay_home promptly.
+    if (automatic && req.candidate_shapes.empty() && req.state.weight_tiers_fixed() &&
+        failed_pinned_w_kern < INT_MAX) {
+      if (kernel_width_of(shape) >= failed_pinned_w_kern) continue;
+      if (fixed_pinned_narrow_tries >= 2) break;
+      ++fixed_pinned_narrow_tries;
+    }
     if (walk_budget_total && solver_walks_spent >= walk_budget_total) {
       solver_search_truncated = true;
       break;
@@ -3288,9 +3310,9 @@ UnifiedPlan UnifiedPlanner::plan_request(const PlanRequest& req, const UnifiedPl
     solver_search_truncated = solved.budget_exhausted;
     if (solved.ok) solved_idx = ci;
     if (solved.ok || solver_search_truncated || !automatic) break;
-    // A fixed host layout cannot shrink the first pageable layer by changing the row width.
-    // Fall back to mapped access when the staging ring cannot be funded.
-    if (solved.fail_kind == ResidencyFailKind::pinned && req.state.weight_tiers_fixed()) break;
+    if (solved.fail_kind == ResidencyFailKind::pinned && req.state.weight_tiers_fixed()) {
+      failed_pinned_w_kern = std::min(failed_pinned_w_kern, kernel_width_of(shape));
+    }
   }
   // The ranking above estimates each shape's pinned-RAM spill; a winner that spills to pageable RAM or needs a stage
   // ring pays bounce copies and a pinned allocation the estimate may misjudge.  Quote the first narrower kernel width

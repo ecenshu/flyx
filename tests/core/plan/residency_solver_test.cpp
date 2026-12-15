@@ -1342,6 +1342,145 @@ void test_pre_phase2_load_relieves_pageable_spill_via_single_copy() {
         "fixed pageable backing stays in place when all staging is hidden");
   check(fixed.resident_weight_bytes < res.resident_weight_bytes,
         "fixed host tiers do not promote extra pinned weights to relieve spill");
+
+  // When a live pinned budget tightens below published fixed pinned weights (e.g., WDDM pressure or
+  // newly evicted single-copy GPU residents with no pinned slab), demote only the minimum excess
+  // streamed pinned weights (preferring GPU-only single-copy objects) while never promoting existing
+  // pageable weights.
+  auto tight_pin = in;
+  tight_pin.budgets.device_bytes = 40 * MiB;  // forces streaming across layers
+  tight_pin.budgets.pinned_bytes = 70 * MiB;  // below 80 MiB fixed-pinned + stage ring
+  tight_pin.budgets.ram_bytes = 300 * MiB;
+  tight_pin.decode_held_peak_bytes = 0;
+  tight_pin.move_in_source.assign(16, plan::kMoveInNoDeviceCopy);
+  tight_pin.move_in_source[2] = plan::kMoveInDeviceOnly;
+  tight_pin.move_in_source[3] = plan::kMoveInDeviceOnly;
+  const auto demoted = plan::solve_prefill_residency(tight_pin);
+  check(demoted.ok && demoted.walk_result.host_peak_bytes <= tight_pin.budgets.pinned_bytes,
+        "fixed host tiers demote minimum streamed pinned weights when live pinned budget tightens");
+  if (demoted.ok) {
+    bool kept_existing_pg = true;
+    for (int l = 8; l < 16; ++l) {
+      if (demoted.walk_plan.keep[size_t(l)] == Keep::streamed && demoted.walk_plan.host_pageable[size_t(l)] == 0) {
+        kept_existing_pg = false;
+      }
+    }
+    check(kept_existing_pg, "pinned-shortfall demotion never promotes already-pageable weights");
+    const bool preferred_dev_only =
+        demoted.walk_plan.host_pageable[2] == 1 || demoted.walk_plan.host_pageable[3] == 1;
+    check(preferred_dev_only, "pinned-shortfall demotion prefers newly evicted device-only objects first");
+  }
+
+  // Multi-layer fixed-tier demotion must spread demoted objects across steps (minimizing stage-ring
+  // growth) and converge in O(1) walks rather than iterating one object at a time through a single step.
+  {
+    constexpr int kLayers = 20;
+    constexpr int kExpertsPerLayer = 16;
+    constexpr int kTotalObjs = kLayers * kExpertsPerLayer;
+    ResourceManifest ml_m;
+    for (int l = 0; l < kLayers; ++l) {
+      std::vector<StepUse> uses;
+      uses.reserve(kExpertsPerLayer);
+      for (int e = 0; e < kExpertsPerLayer; ++e) {
+        const int id = add_obj(ml_m, ("eg" + std::to_string(e)).c_str(), ObjectKind::expert_group, OwnerKind::layer, l,
+                               2 * MiB, e);
+        uses.push_back({id, 0, 2 * MiB, Access::read});
+      }
+      ml_m.steps.push_back(
+          make_step(("L" + std::to_string(l)).c_str(), StepKind::layer, l, l, 1024, 16 * MiB, std::move(uses)));
+    }
+    ResidencySolverInput ml;
+    ml.manifest = &ml_m;
+    ml.shape = {1024, ManifestOrder::pass_by_pass, 0, 1024};
+    ml.budgets.device_bytes = 160 * MiB;    // fits ~3 layers + streaming ring + 16 MiB ws (forces streaming)
+    ml.budgets.pinned_bytes = 360 * MiB;    // total weights = 640 MiB -> ~184+ MiB pinned shortfall
+    ml.budgets.ram_bytes = 1024 * MiB;
+    ml.held_granule_bytes = 2 * MiB;
+    ml.pack_resident_weights_in_pool = true;
+    ml.fixed_host_pageable.assign(kTotalObjs, 0);
+    ml.speeds.step_compute_ms.assign(kLayers, 50.0);
+    ml.speeds.pcie_h2d_bytes_per_ms = double(50 * MiB);
+    ml.speeds.pcie_d2h_bytes_per_ms = double(50 * MiB);
+    ml.speeds.stage_bytes_per_ms = double(20 * MiB);
+    ml.candidate_pull_ahead = {1};
+    ml.candidate_stage_ahead = {2};
+    ml.certify_small_domain = false;
+    ml.emit_hand_plan_json = false;
+    const auto ml_res = plan::solve_prefill_residency(ml);
+    check(ml_res.ok && ml_res.walk_result.host_peak_bytes <= ml.budgets.pinned_bytes,
+          "multi-layer fixed-tier demotion fits tight pinned budget");
+    check(ml_res.walk_result.pageable_bytes > 0,
+          "multi-layer fixed-tier demotion actually spills excess pinned weights to pageable");
+    check(ml_res.walks_evaluated <= 6,
+          "multi-layer fixed-tier demotion converges in O(1) walks without single-layer stage-ring stall");
+    check(ml_res.walk_result.stage_ring_bytes <= 64 * MiB,
+          "multi-layer fixed-tier demotion water-fills across steps to keep stage_ring small");
+
+    // When VRAM has enough room to satisfy the fixed pinned budget via single-copy GPU residency
+    // (like decode residents kept on GPU across prefill), allocate_residency must relieve the
+    // pinned deficit on GPU with 0 pageable demotions instead of demoting weights on the 0-resident seed.
+    auto ml_gpu = ml;
+    ml_gpu.budgets.device_bytes = 420 * MiB;  // fits ~10 layers (320 MiB) + streaming ring + ws
+    ml_gpu.budgets.pinned_bytes = 400 * MiB;  // 640 MiB all-streamed overflows, but <= 320 MiB streamed fits!
+    ml_gpu.decode_resident_in_other_phase.assign(kTotalObjs, 1);
+    ml_gpu.moves_off_device_in_other_phase.assign(kTotalObjs, 0);
+    const auto ml_gpu_res = plan::solve_prefill_residency(ml_gpu);
+    check(ml_gpu_res.ok && ml_gpu_res.walk_result.host_peak_bytes <= ml_gpu.budgets.pinned_bytes,
+          "fixed-tier solve uses GPU residency when VRAM can eliminate the pinned shortfall");
+    check(ml_gpu_res.walk_result.pageable_bytes == 0,
+          "fixed-tier solve avoids unnecessary pageable demotions when GPU residency fits pinned_bytes");
+    check(ml_gpu_res.resident_weight_bytes >= 240 * MiB,
+          "fixed-tier solve keeps single-copy residents on GPU instead of evicting and spilling to pageable");
+
+    // When single-copy GPU-only objects are seeded with pageable spill homes (as load placement does)
+    // and allocate_residency's initial promotion overshoots device_bytes due to startup arena credit
+    // plus remaining streamed layers, the solver must trim only the overflowing tail of promoted
+    // residents instead of collapsing to the 0-resident seed and spilling all single-copy weights.
+    auto ml_trim = ml;
+    ml_trim.budgets.device_bytes = 360 * MiB;  // fits ~8 layers (256 MiB) + 64 MiB ring + 16 MiB ws
+    ml_trim.budgets.pinned_bytes = 512 * MiB;  // 0-resident seed IS feasible (pageable spill fits!)
+    ml_trim.budgets.ram_bytes = 1024 * MiB;
+    ml_trim.fixed_host_pageable.assign(kTotalObjs, 1);  // single-copy spill homes seeded pageable
+    ml_trim.decode_resident_in_other_phase.assign(kTotalObjs, 1);
+    ml_trim.moves_off_device_in_other_phase.assign(kTotalObjs, 0);
+    ml_trim.move_in_source.assign(kTotalObjs, plan::kMoveInDeviceOnly);
+    ml_trim.price_move_in = true;
+    const auto ml_trim_res = plan::solve_prefill_residency(ml_trim);
+    check(ml_trim_res.ok && ml_trim_res.held_vram_bytes <= ml_trim.budgets.device_bytes,
+          "VRAM-overshoot trim produces a feasible plan inside device_bytes");
+    check(ml_trim_res.resident_weight_bytes >= 200 * MiB,
+          "VRAM-overshoot trim retains the fitting GPU-resident prefix instead of collapsing to 0 residents");
+    check(ml_trim_res.walk_result.pageable_bytes < 440 * MiB,
+          "VRAM-overshoot trim avoids spilling all single-copy GPU weights to pageable RAM");
+
+    // A small pinned deficit on the 0-resident seed must only promote the minimum pinned-host bytes
+    // needed to clear the deficit, leaving remaining VRAM for higher-value single-copy GPU residents
+    // (seeded pageable) rather than letting all cold pinned objects crowd them out.
+    auto ml_pin_crowd = ml;
+    ml_pin_crowd.budgets.device_bytes = 420 * MiB;  // fits ~10 layers (320 MiB) + 64 MiB ring + 16 MiB ws
+    ml_pin_crowd.budgets.pinned_bytes = 350 * MiB;  // small pinned shortfall on 0-resident seed (~26 MiB)
+    ml_pin_crowd.budgets.ram_bytes = 1024 * MiB;
+    ml_pin_crowd.fixed_host_pageable.assign(kTotalObjs, 0);
+    ml_pin_crowd.decode_resident_in_other_phase.assign(kTotalObjs, 0);
+    ml_pin_crowd.moves_off_device_in_other_phase.assign(kTotalObjs, 0);
+    ml_pin_crowd.move_in_source.assign(kTotalObjs, plan::kMoveInNoDeviceCopy);
+    // Half of each layer's experts (16 MiB/layer = 320 MiB total) are single-copy GPU-only residents
+    // with pageable spill homes; the other half (320 MiB total) are cold pinned host objects.
+    for (int l = 0; l < kLayers; ++l) {
+      for (int e = 0; e < kExpertsPerLayer / 2; ++e) {
+        const size_t idx = size_t(l * kExpertsPerLayer + e);
+        ml_pin_crowd.fixed_host_pageable[idx] = 1;
+        ml_pin_crowd.decode_resident_in_other_phase[idx] = 1;
+        ml_pin_crowd.move_in_source[idx] = plan::kMoveInDeviceOnly;
+      }
+    }
+    ml_pin_crowd.price_move_in = true;
+    const auto ml_crowd_res = plan::solve_prefill_residency(ml_pin_crowd);
+    check(ml_crowd_res.ok && ml_crowd_res.walk_result.host_peak_bytes <= ml_pin_crowd.budgets.pinned_bytes,
+          "small pinned deficit with mixed single-copy GPU and cold pinned weights fits budgets");
+    check(ml_crowd_res.walk_result.pageable_bytes <= 128 * MiB,
+          "small pinned deficit does not let cold pinned weights crowd out high-value single-copy GPU residents");
+  }
 }
 
 }  // namespace

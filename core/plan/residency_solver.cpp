@@ -10,6 +10,7 @@
 #include <map>
 #include <memory>
 #include <numeric>
+#include <queue>
 #include <set>
 #include <sstream>
 #include <string>
@@ -134,6 +135,7 @@ struct CandidateMeasure {
   uint64_t stage_ring_bytes = 0;
   uint64_t pageable_bytes = 0;
   uint64_t device_spare_bytes = 0;    // 0 when no device budget applies (the one-walk rule's reading)
+  uint64_t device_deficit_bytes = 0;  // need past the device budget (0 when inside or unbounded)
   uint64_t pinned_deficit_bytes = 0;  // need past the pinned budget (0 when inside or unbounded)
   uint64_t ram_deficit_bytes = 0;
 };
@@ -153,6 +155,7 @@ CandidateMeasure measure_walk(const WalkResult& wr, const PassTiming& t, const P
   c.pinned_fits = b.pinned_bytes == 0 || c.pinned_peak_bytes <= b.pinned_bytes;
   c.ram_fits = b.ram_bytes == 0 || c.private_ram_bytes <= b.ram_bytes;
   c.device_spare_bytes = b.device_bytes > c.held_vram_bytes ? b.device_bytes - c.held_vram_bytes : 0;
+  c.device_deficit_bytes = c.device_fits ? 0 : c.held_vram_bytes - b.device_bytes;
   c.pinned_deficit_bytes = c.pinned_fits ? 0 : c.pinned_peak_bytes - b.pinned_bytes;
   c.ram_deficit_bytes = c.ram_fits ? 0 : c.private_ram_bytes - b.ram_bytes;
   return c;
@@ -179,6 +182,9 @@ CandidateMeasure measure_quote(const PrefillQuote& q, const PrefillPricing& pric
       const uint64_t spare = b.device_bytes > p.held_vram_bytes ? b.device_bytes - p.held_vram_bytes : 0;
       c.device_spare_bytes = spare_set ? std::min(c.device_spare_bytes, spare) : spare;
       spare_set = true;
+      if (p.held_vram_bytes > b.device_bytes) {
+        c.device_deficit_bytes = std::max(c.device_deficit_bytes, p.held_vram_bytes - b.device_bytes);
+      }
     }
     if (b.pinned_bytes > 0 && p.pinned_peak_bytes > b.pinned_bytes) {
       c.pinned_deficit_bytes = std::max(c.pinned_deficit_bytes, p.pinned_peak_bytes - b.pinned_bytes);
@@ -301,6 +307,7 @@ struct CandidatePricer {
   PrefillWalkBudget* budget = nullptr;      // the solve's one shared walk budget (nullptr: unlimited, uncounted here)
   const PrefillPricing* pricing = nullptr;  // nullptr: the one-walk rule against input.budgets
   bool source_timing = true;                // price wr alone too (the analytical rule reads its exposed waits)
+  bool certify = false;                     // exact small-domain enumeration: keep fixed_host_pageable immutable
   uint64_t resident_limit = UINT64_MAX;     // min over passes of device budget minus peak workspace
   uint64_t kv_limit = UINT64_MAX;           // also reserve the largest weight working set and mandatory residents
 };
@@ -309,7 +316,8 @@ struct CandidatePricer {
 EvaluatedPlan evaluate_residency(const ResourceManifest& m, const std::vector<int>& weights,
                                  const std::vector<ObjectMeta>& meta, const std::vector<uint8_t>& resident,
                                  const std::vector<uint8_t>& hold_flags, int pull_ahead, int stage_ahead,
-                                 const ResidencySolverInput& input, const CandidatePricer& pricer) {
+                                 const ResidencySolverInput& input, const CandidatePricer& pricer,
+                                 bool allow_fixed_demote = false) {
   const WalkOptions& base_wopt = pricer.wopt;
   WalkPlan wp = floor_plan(m);
   wp.pull_ahead = pull_ahead;
@@ -518,7 +526,8 @@ EvaluatedPlan evaluate_residency(const ResourceManifest& m, const std::vector<in
         wp_sa1.stage_ahead = 1;
         EvaluatedPlan ev_sa1 = eval_wp(wp_sa1);
         if (ev_sa1.feasible) return ev_sa1;
-        if (ev_sa1.meas.walked && ev_sa1.meas.private_ram_bytes < ev.meas.private_ram_bytes) {
+        if (ev_sa1.meas.walked && (ev_sa1.meas.private_ram_bytes < ev.meas.private_ram_bytes ||
+                                   ev_sa1.meas.pinned_peak_bytes < ev.meas.pinned_peak_bytes)) {
           wp = std::move(wp_sa1);
           ev = std::move(ev_sa1);
         }
@@ -571,6 +580,157 @@ EvaluatedPlan evaluate_residency(const ResourceManifest& m, const std::vector<in
         }
         EvaluatedPlan ev_kv = eval_wp(wp_kv);
         if (ev_kv.feasible) return ev_kv;
+      }
+      // If published pinned tiers (or newly evicted single-copy GPU residents that had no host copy yet)
+      // still exceed the live pinned budget, demote only the minimum necessary streamed pinned weights to
+      // pageable RAM (never promoting already-pageable objects), preferring single-copy GPU-only objects
+      // that retire directly to pageable with zero host-to-host retier cost. Within each priority bucket,
+      // water-fill demotions across distinct first-use steps (accounting for already-pageable bytes per
+      // step) so the staging ring grows minimally and the deficit closes in O(1) walks.
+      if (allow_fixed_demote && !ev.feasible && ev.meas.walked && ev.meas.device_fits && !ev.meas.pinned_fits &&
+          !ev.budget_truncated && !pricer.certify && !streamed_weights.empty()) {
+        const bool has_pin_mask = input.pinned_in_other_phase.size() == m.objects.size();
+        const bool has_move_src = input.move_in_source.size() == m.objects.size();
+        std::vector<int> raw_cands;
+        raw_cands.reserve(streamed_weights.size());
+        std::unordered_map<int, uint64_t> step_pg_bytes;
+        for (int id : streamed_weights) {
+          const int step = meta[size_t(id)].pulls.empty() ? -1 : meta[size_t(id)].pulls.front();
+          if (wp.host_pageable[size_t(id)] != 0) {
+            step_pg_bytes[step] += m.objects[size_t(id)].bytes;
+            continue;
+          }
+          if (has_pin_mask && input.pinned_in_other_phase[size_t(id)] != 0) continue;
+          raw_cands.push_back(id);
+        }
+        if (!raw_cands.empty()) {
+          auto bucket_of = [&](int id) {
+            const bool dev_only = has_move_src && input.move_in_source[size_t(id)] == kMoveInDeviceOnly;
+            return std::pair<int, size_t>{dev_only ? 0 : 1, meta[size_t(id)].pulls.size()};
+          };
+          std::stable_sort(raw_cands.begin(), raw_cands.end(), [&](int a, int b) {
+            const auto ba = bucket_of(a);
+            const auto bb = bucket_of(b);
+            if (ba != bb) return ba < bb;
+            const int fa = meta[size_t(a)].pulls.empty() ? -1 : meta[size_t(a)].pulls.front();
+            const int fb = meta[size_t(b)].pulls.empty() ? -1 : meta[size_t(b)].pulls.front();
+            if (fa != fb) return fa > fb;
+            return a > b;
+          });
+          std::vector<int> demote_cands;
+          demote_cands.reserve(raw_cands.size());
+          for (size_t b_lo = 0; b_lo < raw_cands.size();) {
+            const auto bkey = bucket_of(raw_cands[b_lo]);
+            size_t b_hi = b_lo + 1;
+            while (b_hi < raw_cands.size() && bucket_of(raw_cands[b_hi]) == bkey) ++b_hi;
+            // Group [b_lo, b_hi) by first-use step (already contiguous by descending step) and
+            // interleave via a min-heap on (step_pg_bytes[step], -step) to minimize peak stage ring.
+            struct StepSlice {
+              int step = -1;
+              size_t cur = 0;
+              size_t end = 0;
+            };
+            std::vector<StepSlice> slices;
+            for (size_t i = b_lo; i < b_hi;) {
+              const int st = meta[size_t(raw_cands[i])].pulls.empty() ? -1 : meta[size_t(raw_cands[i])].pulls.front();
+              size_t j = i + 1;
+              while (j < b_hi) {
+                const int stj =
+                    meta[size_t(raw_cands[j])].pulls.empty() ? -1 : meta[size_t(raw_cands[j])].pulls.front();
+                if (stj != st) break;
+                ++j;
+              }
+              slices.push_back({st, i, j});
+              i = j;
+            }
+            struct HeapItem {
+              uint64_t pg_bytes = 0;
+              int step = -1;
+              size_t slice_idx = 0;
+              bool operator>(const HeapItem& o) const {
+                if (pg_bytes != o.pg_bytes) return pg_bytes > o.pg_bytes;
+                return step < o.step;  // prefer later first-use steps on ties
+              }
+            };
+            std::priority_queue<HeapItem, std::vector<HeapItem>, std::greater<HeapItem>> pq;
+            for (size_t si = 0; si < slices.size(); ++si) {
+              pq.push({step_pg_bytes[slices[si].step], slices[si].step, si});
+            }
+            while (!pq.empty()) {
+              const HeapItem top = pq.top();
+              pq.pop();
+              StepSlice& sl = slices[top.slice_idx];
+              const int id = raw_cands[sl.cur++];
+              demote_cands.push_back(id);
+              step_pg_bytes[sl.step] += m.objects[size_t(id)].bytes;
+              if (sl.cur < sl.end) {
+                pq.push({step_pg_bytes[sl.step], sl.step, top.slice_idx});
+              }
+            }
+            b_lo = b_hi;
+          }
+          // Copy initial per-step pageable totals before water-filling modified step_pg_bytes.
+          std::unordered_map<int, uint64_t> live_step_pg;
+          uint64_t init_max_step_pg = 0;
+          for (int id : streamed_weights) {
+            if (wp.host_pageable[size_t(id)] == 0) continue;
+            const int step = meta[size_t(id)].pulls.empty() ? -1 : meta[size_t(id)].pulls.front();
+            const uint64_t v = (live_step_pg[step] += m.objects[size_t(id)].bytes);
+            if (v > init_max_step_pg) init_max_step_pg = v;
+          }
+          WalkPlan wp_demote = wp;
+          wp_demote.stage_ahead = 1;
+          // Approximate stage-ring window (pull_ahead + stage_ahead steps) so one walk covers both the
+          // current pinned deficit and the incremental stage-ring growth from water-filled demotions.
+          const uint64_t est_ring_window = uint64_t(std::max(pull_ahead, 1) + wp_demote.stage_ahead);
+          EvaluatedPlan ev_d = ev;
+          size_t cursor = 0;
+          uint64_t min_step_bytes = 0;
+          uint64_t cur_max_step_pg = init_max_step_pg;
+          constexpr int kMaxDemoteIters = 10;
+          for (int iter = 0; iter < kMaxDemoteIters && ev_d.meas.walked && !ev_d.meas.pinned_fits &&
+                             !ev_d.budget_truncated && cursor < demote_cands.size();
+               ++iter) {
+            const uint64_t deficit = ev_d.meas.pinned_deficit_bytes;
+            const uint64_t target = std::max(deficit, min_step_bytes);
+            const uint64_t iter_base_max_pg = cur_max_step_pg;
+            uint64_t freed = 0;
+            uint64_t net_freed = 0;
+            while (cursor < demote_cands.size() &&
+                   (freed == 0 || (net_freed < target && freed < target * 2))) {
+              const int id = demote_cands[cursor++];
+              if (wp_demote.host_pageable[size_t(id)] != 0) continue;
+              wp_demote.host_pageable[size_t(id)] = 1;
+              if (!input.emit_hand_plan_json) {
+                if (wp_demote.host_tier.size() != m.objects.size()) {
+                  wp_demote.host_tier.assign(m.objects.size(), int8_t(FLYX_RES_HOST_UNSPECIFIED));
+                }
+                wp_demote.host_tier[size_t(id)] = int8_t(FLYX_RES_HOST_PAGEABLE);
+              }
+              const uint64_t b = m.objects[size_t(id)].bytes;
+              freed += b;
+              const int step = meta[size_t(id)].pulls.empty() ? -1 : meta[size_t(id)].pulls.front();
+              const uint64_t sv = (live_step_pg[step] += b);
+              if (sv > cur_max_step_pg) cur_max_step_pg = sv;
+              const uint64_t ring_inc =
+                  cur_max_step_pg > iter_base_max_pg ? est_ring_window * (cur_max_step_pg - iter_base_max_pg) : 0;
+              net_freed = freed > ring_inc ? freed - ring_inc : 0;
+            }
+            if (freed == 0) break;
+            ev_d = eval_wp(wp_demote);
+            if (ev_d.feasible) return ev_d;
+            if (!ev_d.meas.walked || ev_d.budget_truncated || ev_d.meas.pinned_fits) break;
+            const uint64_t new_deficit = ev_d.meas.pinned_deficit_bytes;
+            if (new_deficit < deficit && (deficit - new_deficit) * 3 >= freed * 2) {
+              min_step_bytes = 0;
+            } else {
+              min_step_bytes = std::max(freed * 2, new_deficit);
+            }
+          }
+          if (ev_d.meas.walked && ev_d.meas.pinned_peak_bytes < ev.meas.pinned_peak_bytes) {
+            ev = std::move(ev_d);
+          }
+        }
       }
     }
     latch_truncation(ev);
@@ -1799,7 +1959,8 @@ namespace {
 bool allocate_residency(const ResidencySolverInput& in, const std::vector<int>& weights,
                         const std::vector<ObjectMeta>& meta, const std::vector<RowResultMeta>& rows, int passes,
                         uint64_t weight_limit, const EvaluatedPlan& base, std::vector<uint8_t>& resident,
-                        std::vector<uint8_t>& hold, bool& relieved_spill) {
+                        std::vector<uint8_t>& hold, bool& relieved_spill,
+                        std::vector<int>* promoted_weights = nullptr) {
   const auto& m = *in.manifest;
   const auto& cap = base.meas;
   uint64_t room = cap.device_bounded ? cap.device_spare_bytes : UINT64_MAX;
@@ -1866,7 +2027,9 @@ bool allocate_residency(const ResidencySolverInput& in, const std::vector<int>& 
     // Delta M = new H2D - avoided D2H - uncovered reload. A preload that fits in the idle tail is free.
     const bool home = !in.decode_resident_in_other_phase.empty() && in.decode_resident_in_other_phase[id];
     const double d2h = in.speeds.pcie_d2h_bytes_per_ms;
-    const double retire = in.price_move_in && src == kMoveInDeviceOnly ? bytes / (d2h > 0 ? d2h : link) : 0.0;
+    const double d2h_base = d2h > 0 ? d2h : link;
+    const double d2h_rate = pageable && stage > 0 ? std::min(d2h_base, stage) : d2h_base;
+    const double retire = in.price_move_in && src == kMoveInDeviceOnly ? bytes / d2h_rate : 0.0;
     const auto& t = base.timing;
     const double back = home && t.decode_only_weight_bytes > 0
         ? bytes * t.decode_copy_back_ms / double(t.decode_only_weight_bytes) : 0.0;
@@ -1878,11 +2041,9 @@ bool allocate_residency(const ResidencySolverInput& in, const std::vector<int>& 
     if (useful || (spill && releases && gain >= -kMsEps && m.objects[id].bytes <= slack))
       order.push_back({id, rate, delta_move, gain / bytes, releases, pageable, !useful});
   }
-  // Satisfy hard host deficits first. Then keep the highest uncovered ms per device byte. Stable ties
-  // keep neighbouring experts together. One shared wait per deadline prevents spending the same stall twice.
+  // Order candidates by uncovered ms saved per device byte (stable ties keep neighbouring experts together;
+  // equal time saving prefers fewer transferred bytes via more pull jobs).
   std::stable_sort(order.begin(), order.end(), [&](const Item& a, const Item& b) {
-    auto priority = [&](const Item& x) { return x.releases_host ? (pin && !x.pageable ? 2 : ram ? 1 : 0) : 0; };
-    if (priority(a) != priority(b)) return priority(a) > priority(b);
     if (a.saved_per_byte != b.saved_per_byte) return a.saved_per_byte > b.saved_per_byte;
     // For an equal time saving the quote prefers fewer transferred bytes. One byte of a weight
     // avoids one copy per pull, so the tie-break per byte is just the number of pull jobs.
@@ -1895,17 +2056,20 @@ bool allocate_residency(const ResidencySolverInput& in, const std::vector<int>& 
            b.streamed_bytes + b.prefetch_bytes + b.workspace_bytes;
   }) - base.wr.steps.begin();
   uint64_t spare = cap.device_bounded ? cap.device_spare_bytes - std::min(peak, cap.device_spare_bytes) : room;
-  for (const auto& w : order) {
+  auto try_promote = [&](const Item& w, bool required) {
+    if (resident[w.id]) return;
     const uint64_t bytes = m.objects[w.id].bytes;
-    if (w.spill_only && (!spill || bytes > slack)) continue;
-    if (bytes > room) continue;
+    if (w.spill_only && (!spill || bytes > slack)) return;
+    if (bytes > room) return;
     if (bytes > spare && (meta[w.id].pulls.front() - base.wp.pull_ahead > peak_step ||
-                          meta[w.id].last_use < peak_step)) continue;
-    const bool required = w.releases_host && (ram || (pin && !w.pageable));
-    const double gain = savings(w.id, w.rate, w.delta_move_ms);
-    if (!required && gain < -kMsEps) continue;
-    if (!required && gain <= kMsEps && w.delta_move_ms <= 0 && bytes > spare) continue;
+                          meta[w.id].last_use < peak_step)) return;
+    if (!required) {
+      const double gain = savings(w.id, w.rate, w.delta_move_ms);
+      if (gain < -kMsEps) return;
+      if (gain <= kMsEps && w.delta_move_ms <= 0 && bytes > spare) return;
+    }
     resident[w.id] = 1;
+    if (promoted_weights) promoted_weights->push_back(int(w.id));
     relieved_spill |= w.spill_only;
     changed = true;
     room -= bytes;
@@ -1920,6 +2084,25 @@ bool allocate_residency(const ResidencySolverInput& in, const std::vector<int>& 
       double& ms = wait[deadline(use)];
       ms = std::max(0.0, ms - double(bytes) / w.rate);
     }
+  };
+  // Pass 1: satisfy hard pinned deficit using only the minimum bytes required so a small pinned shortfall
+  // never crowds higher-value GPU-resident objects out of remaining VRAM once pin reaches zero.
+  if (pin > 0) {
+    for (const auto& w : order) {
+      if (pin == 0) break;
+      if (w.releases_host && !w.pageable) try_promote(w, /*required=*/true);
+    }
+  }
+  // Pass 2: satisfy any remaining hard private-RAM deficit, likewise stopping once ram reaches zero.
+  if (ram > 0) {
+    for (const auto& w : order) {
+      if (ram == 0) break;
+      if (w.releases_host) try_promote(w, /*required=*/true);
+    }
+  }
+  // Pass 3: spend remaining VRAM strictly in value order (highest saved_per_byte first).
+  for (const auto& w : order) {
+    try_promote(w, /*required=*/false);
   }
   return changed;
 }
@@ -2094,6 +2277,7 @@ ResidencySolverResult solve_single_shape(const ResidencySolverInput& input, cons
   pricer.budget = budget;
   pricer.pricing = pricing;
   pricer.source_timing = !pricing || !certify;
+  pricer.certify = certify;
   // KV room is V - workspace - max(permanent weights, weights in use). Both sets can overlap.
   // The actual walk charges their union, the prefetch buffers and their packing.
   uint64_t permanent = 0;
@@ -2145,8 +2329,9 @@ ResidencySolverResult solve_single_shape(const ResidencySolverInput& input, cons
     }
     for (int stage_ahead : stage_depths) {
       std::vector<uint8_t> resident(m.objects.size()), hold(m.objects.size());
-      auto evaluate = [&] {
-        return evaluate_residency(m, weights, meta, resident, hold, pull_ahead, stage_ahead, input, pricer);
+      auto evaluate = [&](bool allow_fixed_demote = false) {
+        return evaluate_residency(m, weights, meta, resident, hold, pull_ahead, stage_ahead, input, pricer,
+                                  allow_fixed_demote);
       };
       auto accept = [&](EvaluatedPlan&& ev) {
         if (!ev.feasible) {
@@ -2180,12 +2365,49 @@ ResidencySolverResult solve_single_shape(const ResidencySolverInput& input, cons
           accept(std::move(ev));
         }
       } else {
-        auto base = evaluate();
+        // Never demote fixed-pinned weights on the 0-resident seed: let allocate_residency see the real
+        // pinned deficit and promote single-copy GPU residents first. Only demote residual pinned overflow
+        // after GPU residency has been allocated (or on the seed if nothing could be promoted).
+        auto base = evaluate(/*allow_fixed_demote=*/false);
         bool relieved_spill = false;
-        if (!base.budget_truncated && base.meas.walked &&
+        std::vector<int> promoted_weights;
+        const bool allocated =
+            !base.budget_truncated && base.meas.walked &&
             allocate_residency(input, weights, meta, rows, pricing ? pricing->passes() : 1,
-                               pricer.resident_limit, base, resident, hold, relieved_spill)) {
-          auto placed = evaluate();
+                               pricer.resident_limit, base, resident, hold, relieved_spill, &promoted_weights);
+        if (allocated) {
+          auto placed = evaluate(/*allow_fixed_demote=*/true);
+          // allocate_residency budgets from the 0-resident walk's spare VRAM plus startup arena credit, which
+          // can overshoot device_bytes once promoted residents pack alongside the remaining streaming ring
+          // (or when peak_step shifts to a later streamed layer). Trim only the lowest-priority tail of
+          // promoted_weights to cover the measured VRAM deficit instead of discarding the entire GPU resident
+          // set and falling back to the 0-resident seed.
+          constexpr int kMaxVramTrimIters = 6;
+          uint64_t min_trim_bytes = 0;
+          for (int iter = 0; iter < kMaxVramTrimIters && !placed.feasible && !placed.budget_truncated &&
+                             placed.meas.walked && !placed.meas.device_fits &&
+                             placed.meas.device_deficit_bytes > 0 && !promoted_weights.empty();
+               ++iter) {
+            const uint64_t deficit = placed.meas.device_deficit_bytes;
+            const uint64_t target = std::max(deficit, min_trim_bytes);
+            uint64_t freed = 0;
+            while (!promoted_weights.empty() && freed < target) {
+              const int id = promoted_weights.back();
+              promoted_weights.pop_back();
+              if (!resident[size_t(id)]) continue;
+              resident[size_t(id)] = 0;
+              freed += m.objects[size_t(id)].bytes;
+            }
+            if (freed == 0) break;
+            placed = evaluate(/*allow_fixed_demote=*/true);
+            if (!placed.meas.walked || placed.budget_truncated || placed.meas.device_fits) break;
+            const uint64_t new_deficit = placed.meas.device_deficit_bytes;
+            if (new_deficit < deficit && (deficit - new_deficit) * 2 >= freed) {
+              min_trim_bytes = 0;
+            } else {
+              min_trim_bytes = std::max(freed * 2, new_deficit);
+            }
+          }
           // The equations estimate overlap. Only the full schedule knows the actual arena, FIFO and return cost.
           const auto execution_ms = [](const EvaluatedPlan& v) {
             return v.quote ? v.quote->pass_ms : v.timing.pass_ms;
@@ -2198,6 +2420,15 @@ ResidencySolverResult solve_single_shape(const ResidencySolverInput& input, cons
           if (placed.feasible && spill_ok && improves) {
             base = std::move(placed);
           }
+        }
+        if (!base.feasible && !base.budget_truncated && base.meas.walked && base.meas.device_fits &&
+            !base.meas.pinned_fits && !input.fixed_host_pageable.empty()) {
+          // Only if GPU promotion could not produce a feasible plan (e.g., device_bytes only fits workspace +
+          // streaming ring), retry fixed-tier demotion on the clean 0-resident seed.
+          resident.assign(m.objects.size(), 0);
+          hold.assign(m.objects.size(), 0);
+          auto demoted_base = evaluate(/*allow_fixed_demote=*/true);
+          if (demoted_base.feasible) base = std::move(demoted_base);
         }
         accept(std::move(base));
       }

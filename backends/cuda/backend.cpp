@@ -2184,13 +2184,13 @@ static size_t compute_live_pinned_ceiling(const flyx_bmodel* m) {
   const uint64_t pin_margin = uint64_t(256) << 20;
   const uint64_t pin_room = pin_cap > pin_use + pin_margin ? (pin_cap - pin_use - pin_margin) : 0;
   const size_t cur_host_created = m->paged->host_pool().created_bytes() +
-                                  m->paged->executor().stage_ring_bytes() +
-                                  m->paged->transfer_engine().transient_bounce_bytes();
+                                  m->paged->transfer_engine().total_accounted_pinned_bytes();
   const size_t pool_ceiling =
       cur_host_created > std::numeric_limits<size_t>::max() - size_t(pin_room)
           ? std::numeric_limits<size_t>::max()
           : (cur_host_created + size_t(pin_room));
-  return (pool_ceiling / gran) * gran;
+  const size_t bounded = std::min(pool_ceiling, m->paged->observed_pinned_ceiling());
+  return (bounded / gran) * gran;
 }
 
 static bool probe_layout_objects(flyx_bmodel* m, const flyx_res_layout& layout,
@@ -2408,7 +2408,8 @@ static int enter_pass_plan(flyx_bmodel* m, const flyx_res_pass_plan* plan, bool 
         const size_t cur_created = m->paged->device_pool().created_bytes();
         const size_t ext_dev = m->paged_session_ext_dev_bytes.load(std::memory_order_relaxed) +
                                m->prefill_vmm_bytes.load(std::memory_order_relaxed) +
-                               m->qsa_stage_vmm_bytes.load(std::memory_order_relaxed);
+                               m->qsa_stage_vmm_bytes.load(std::memory_order_relaxed) +
+                               m->paged->other_sessions_fixed_device_bytes(plan->session_id);
         const size_t cur_plan_pool = cur_created > ext_dev ? (cur_created - ext_dev) : 0;
         phase0_pool_ceiling =
             (fr_before + cur_plan_pool > phase0_need_outside) ? (fr_before + cur_plan_pool - phase0_need_outside) : 0;
@@ -2480,9 +2481,37 @@ static int enter_pass_plan(flyx_bmodel* m, const flyx_res_pass_plan* plan, bool 
     }
     return 0;
   } catch (const std::exception& e) {
-    if (m && m->paged && !paged::has_paged_weights(m)) {
-      m->paged->clear();
-      paged::on_paged_plan_cleared(m);
+    if (m && m->paged) {
+      if (!paged::has_paged_weights(m)) {
+        m->paged->clear();
+        paged::on_paged_plan_cleared(m);
+      } else {
+        if (m->verbose) {
+          size_t fr_c = 0, tot_c = 0;
+          const cudaError_t me = cudaMemGetInfo(&fr_c, &tot_c);
+          if (me != cudaSuccess) (void)cudaGetLastError();
+          std::fprintf(stderr,
+                       "flyx-cuda: %s failed (%s): dev_pool=%.1f/%.1fM (free=%.1fM) host_pool=%.1f/%.1fM "
+                       "sring=%.1fM cudaMemGetInfo=%d(free=%.1fM)\n",
+                       op, e.what(),
+                       double(m->paged->device_pool().lent_bytes()) / double(1 << 20),
+                       double(m->paged->device_pool().created_bytes()) / double(1 << 20),
+                       double(m->paged->device_pool().free_bytes()) / double(1 << 20),
+                       double(m->paged->host_pool().lent_bytes()) / double(1 << 20),
+                       double(m->paged->host_pool().created_bytes()) / double(1 << 20),
+                       double(m->paged->executor().stage_ring_bytes()) / double(1 << 20),
+                       int(me), double(fr_c) / double(1 << 20));
+        }
+        m->paged->reclaim_emergency_pinned_memory(size_t(256) << 20);
+        try {
+          if (m->paged->device_pool().free_bytes() > 0) m->paged->device_pool().trim(0);
+        } catch (...) {
+        }
+        try {
+          m->paged->fill_live_host_tier(plan->objects, plan->n_objects, plan->out_object_host_tier);
+        } catch (...) {
+        }
+      }
     }
     return fail_exception(e, std::string(op) + ": ");
   }

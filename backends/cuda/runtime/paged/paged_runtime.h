@@ -252,6 +252,20 @@ class PagedRuntime {
   size_t ensure_direct_range(int tid, size_t bytes, cudaStream_t stream, bool zero);
   size_t ensure_direct_span(int tid, size_t offset, size_t bytes, cudaStream_t stream, bool zero);
   void release_direct_kv_holds();
+  // Best-effort release of all recreatable pinned transfer buffers (stage ring, bounces, WC/D2H rings, WB bounce)
+  // and idle pinned/pageable host pool granules after an OOM or failed phase transition.
+  void reclaim_transient_pinned_memory(bool release_stage_ring = true) noexcept;
+  // Emergency pinned headroom relief after a failed publish or WDDM OOM: reclaims transient pinned memory and, if
+  // fewer than `target_free_bytes` of physical pinned memory were freed, demotes address-contiguous pinned weights
+  // to PageablePool until `target_free_bytes` are returned to the OS so WDDM command buffers/events never starve.
+  void reclaim_emergency_pinned_memory(size_t target_free_bytes, bool release_stage_ring = true) noexcept;
+  // Live OS-observed pinned ceiling (updated only when the OS/driver refuses a pinned allocation below host_pool_ cap;
+  // SIZE_MAX when no OS refusal has been observed). Prevents optional promotions from pushing back into a WDDM cliff.
+  size_t observed_pinned_ceiling() const noexcept { return observed_pinned_ceiling_; }
+  void note_pinned_oom(size_t reserve_margin = (size_t(256) << 20)) noexcept;
+  // Granule-rounded DevicePool bytes currently mapped by fixed_resident_holds_ belonging to sessions other than
+  // `session_id` (unreclaimable when sizing `session_id`'s prefill pool ceiling).
+  size_t other_sessions_fixed_device_bytes(uint64_t session_id) const noexcept;
   bool has_direct_kv_holds() const { return !direct_holds_.empty(); }
   const flyx_seq* direct_seq() const { return direct_seq_; }
   void set_direct_seq(const flyx_seq* s) { direct_seq_ = s; }
@@ -388,6 +402,7 @@ class PagedRuntime {
   uint64_t peak_bytes_ = 0;
   size_t simulated_peak_dev_bytes_ = 0;
   size_t reserved_host_pool_bytes_ = 0;
+  size_t observed_pinned_ceiling_ = std::numeric_limits<size_t>::max();
   int plan_rows_ = 0;
   int plan_sub_rows_ = 0;
   int plan_order_ = 0;

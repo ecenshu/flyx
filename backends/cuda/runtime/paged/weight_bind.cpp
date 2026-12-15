@@ -128,11 +128,9 @@ void bind_paged_weights(flyx_bmodel* m, const flyx_cold_split* cold_splits, uint
                              rec.name + " (record=" + (rec.host_pageable ? "pageable" : "pinned") +
                              ", host_slab=" + (slab_pageable ? "pageable" : "pinned") + ")");
     }
-    if (streamed && !resident && rec.planned_host_pageable >= 0 &&
-        ((rec.planned_host_pageable != 0) != slab_pageable)) {
+    if (streamed && !resident && rec.planned_host_pageable == 1 && !slab_pageable) {
       throw std::logic_error(std::string("paged bind_weights: tier mismatch for streamed ") + what + " " + rec.name +
-                             " (plan=" + (rec.planned_host_pageable != 0 ? "pageable" : "pinned") + ", host_slab=" +
-                             (slab_pageable ? "pageable" : "pinned") + ")");
+                             " (plan=pageable, host_slab=pinned)");
     }
   };
 
@@ -231,9 +229,28 @@ void bind_paged_weights(flyx_bmodel* m, const flyx_cold_split* cold_splits, uint
                                  " has no host copy and cannot re-tier to pinned host");
         }
         const size_t copy_bytes = rec.logical_bytes;
-        check_pinned_room(m, rt, vmm::round_up(copy_bytes, st.host_granule));
-        rt.wait_evict_for_object(obj.tid, nullptr, /*host_cpu_read=*/true);
-        tbl.retier_host_backing(obj.tid, HostTier::pinned);
+        const size_t need_gran = vmm::round_up(copy_bytes, st.host_granule);
+        auto promote_req = [&] {
+          check_pinned_room(m, rt, need_gran);
+          rt.wait_evict_for_object(obj.tid, nullptr, /*host_cpu_read=*/true);
+          tbl.retier_host_backing(obj.tid, HostTier::pinned);
+        };
+        try {
+          promote_req();
+        } catch (const OutOfHostMemory&) {
+          rt.reclaim_emergency_pinned_memory(need_gran + (size_t(128) << 20),
+                                             /*release_stage_ring=*/rt.plan_phase() != 0u);
+          // Refresh cached host_ptr / gpu_accessible for any expert_group demoted above so later
+          // populate_if_resident / dev_hosts updates never dereference unmapped pinned slabs.
+          for (auto& el : st.expert_layers) {
+            for (auto& ge : el.groups) {
+              const auto& erec = tbl.get(ge.tid);
+              ge.host_ptr = (st.from_test || erec.has_host_backing()) ? erec.host_ptr() : nullptr;
+              ge.gpu_accessible = erec.is_host_gpu_accessible();
+            }
+          }
+          promote_req();
+        }
         st.last_retier_bytes += copy_bytes;
         ++st.last_retier_moves;
       }
@@ -241,7 +258,6 @@ void bind_paged_weights(flyx_bmodel* m, const flyx_cold_split* cold_splits, uint
 
     for (auto& el : st.expert_layers) {
       std::vector<int> retier_idxs;
-      size_t layer_need_bytes = 0;
       for (int gi = 0; gi < int(el.groups.size()); ++gi) {
         const auto& ge = el.groups[size_t(gi)];
         const auto& rec = tbl.get(ge.tid);
@@ -256,22 +272,71 @@ void bind_paged_weights(flyx_bmodel* m, const flyx_cold_split* cold_splits, uint
                                    " has no host copy and cannot re-tier to pinned host");
           }
           retier_idxs.push_back(gi);
-          layer_need_bytes += vmm::round_up(ge.slab_bytes, size_t(256));
         }
       }
       if (retier_idxs.empty()) continue;
 
-      check_pinned_room(m, rt, vmm::round_up(layer_need_bytes, st.host_granule));
+      // Promote decode host_read expert_groups back to pinned only while live pinned headroom allows; any
+      // remaining pageable groups run bit-exact via `stage_pageable_decode_experts`, and `fill_live_host_tier`
+      // reconciles their actual tier back to `PlanAllocator`.
+      bool any_promoted = false;
+      bool reclaimed_once = false;
       for (int gi : retier_idxs) {
         auto& ge = el.groups[size_t(gi)];
-        rt.wait_evict_for_object(ge.tid, nullptr, /*host_cpu_read=*/true);
-        tbl.retier_host_backing(ge.tid, HostTier::pinned);
+        auto fits_observed_cap = [&](size_t need_gran) -> bool {
+          if (need_gran == 0) return true;
+          const size_t obs_cap = rt.observed_pinned_ceiling();
+          if (obs_cap == std::numeric_limits<size_t>::max()) return true;
+          const size_t cur_pin =
+              rt.host_pool().created_bytes() + rt.transfer_engine().total_accounted_pinned_bytes();
+          return cur_pin < obs_cap && need_gran <= obs_cap - cur_pin;
+        };
+        auto compute_need_gran = [&]() -> size_t {
+          const size_t cur_span_free = tbl.pinned_span_free_bytes();
+          const size_t net_one = ge.slab_bytes > cur_span_free ? (ge.slab_bytes - cur_span_free) : 0;
+          return vmm::round_up(net_one, st.host_granule);
+        };
+        if (!fits_observed_cap(compute_need_gran())) {
+          if (!reclaimed_once) {
+            reclaimed_once = true;
+            rt.reclaim_transient_pinned_memory();
+          }
+          if (!fits_observed_cap(compute_need_gran())) break;
+        }
+        auto try_promote_one = [&] {
+          const size_t need_gran = compute_need_gran();
+          if (need_gran > 0) check_pinned_room(m, rt, need_gran);
+          rt.wait_evict_for_object(ge.tid, nullptr, /*host_cpu_read=*/true);
+          tbl.retier_host_backing(ge.tid, HostTier::pinned);
+        };
+        try {
+          try_promote_one();
+        } catch (const OutOfHostMemory&) {
+          (void)cudaGetLastError();
+          rt.note_pinned_oom();
+          if (!reclaimed_once) {
+            reclaimed_once = true;
+            rt.reclaim_transient_pinned_memory();
+            if (!fits_observed_cap(compute_need_gran())) break;
+            try {
+              try_promote_one();
+            } catch (const OutOfHostMemory&) {
+              (void)cudaGetLastError();
+              rt.note_pinned_oom();
+              break;
+            }
+          } else {
+            break;
+          }
+        }
         const auto& rec = tbl.get(ge.tid);
         ge.host_ptr = rec.host_ptr();
         ge.gpu_accessible = rec.is_host_gpu_accessible();
         st.last_retier_bytes += ge.slab_bytes;
         ++st.last_retier_moves;
+        any_promoted = true;
       }
+      if (!any_promoted) continue;
 
       std::vector<const uint8_t*> host_ptrs(el.groups.size(), nullptr);
       for (size_t gi = 0; gi < el.groups.size(); ++gi) host_ptrs[gi] = el.groups[gi].host_ptr;
@@ -400,8 +465,12 @@ void bind_paged_weights(flyx_bmodel* m, const flyx_cold_split* cold_splits, uint
     std::vector<uint64_t> pageable_slabs;
 
     for (int gi = 0; gi < n_groups; ++gi) {
-      const auto& ge = el.groups[size_t(gi)];
+      auto& ge = el.groups[size_t(gi)];
       const auto& rec = tbl.get(ge.tid);
+      if (!st.from_test) {
+        ge.host_ptr = rec.has_host_backing() ? rec.host_ptr() : nullptr;
+        ge.gpu_accessible = rec.is_host_gpu_accessible();
+      }
       const bool resident = populate_if_resident(ge.tid, ge.host_ptr, ge.gpu_accessible);
       const bool streamed = !resident && is_streamed(ge.tid);
       const bool host_read = !resident && !streamed && (st.from_test || rt.is_host_read_object(ge.tid));
@@ -412,7 +481,7 @@ void bind_paged_weights(flyx_bmodel* m, const flyx_cold_split* cold_splits, uint
         base = rec.fixed_device_ptr();
       } else if (host_read) {
         if (!ge.gpu_accessible && !lists.steps.empty()) {
-          if (rec.planned_host_pageable == 1 && rec.has_host_backing()) {
+          if (rec.host_tier == HostTier::pageable && rec.has_host_backing()) {
             any_pageable_cold_in_layer = true;
             any_pageable_decode_model = true;
             if (ge.slab_bytes > 0) pageable_slabs.push_back(ge.slab_bytes);
@@ -956,7 +1025,10 @@ int read_paged_router_hits(const flyx_bmodel* m, const MoeBlock* moe, uint64_t* 
         st.host_hist_pinned = nullptr;
         st.host_hist_cap = 0;
       }
-      if (cudaMallocHost(&st.host_hist_pinned, total_u32 * sizeof(uint32_t)) != cudaSuccess) return -1;
+      if (cudaMallocHost(&st.host_hist_pinned, total_u32 * sizeof(uint32_t)) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return -1;
+      }
       st.host_hist_cap = total_u32;
     }
     for (size_t li = 0; li < st.expert_layers.size(); ++li) {
@@ -1025,7 +1097,34 @@ void release_pageable_stage(flyx_bmodel* m) {
 }
 
 void take_pageable_stage(flyx_bmodel* m) {
-  if (m && m->paged_weights) hold_pageable_stage(m, *m->paged_weights, m->paged_weights->pageable_stage_planned);
+  if (!m || !m->paged_weights) return;
+  const size_t want = m->paged_weights->pageable_stage_planned;
+  if (want == 0) {
+    hold_pageable_stage(m, *m->paged_weights, 0);
+    return;
+  }
+  try {
+    hold_pageable_stage(m, *m->paged_weights, want);
+  } catch (const OutOfDeviceMemory&) {
+    // Pre-allocating the worst-case bound for the widest speculative round can exceed tight free VRAM when
+    // runtime-spilled pageable decode experts appear under a plan that priced no stage. Claim whatever idle
+    // pool + spare headroom fits now and let `stage_pageable_decode_experts` grow on demand instead of
+    // refusing `enter_decode`.
+    (void)cudaGetLastError();
+    size_t avail = 0;
+    if (m->paged && vmm_supported()) {
+      const size_t gran = m->paged->device_pool().granule();
+      const size_t raw = m->paged->device_pool().free_bytes() + device_spare(pieces_floor());
+      avail = (raw / gran) * gran;
+    }
+    if (avail > 0) {
+      try {
+        hold_pageable_stage(m, *m->paged_weights, std::min(want, avail));
+      } catch (const OutOfDeviceMemory&) {
+        (void)cudaGetLastError();
+      }
+    }
+  }
 }
 
 void on_paged_plan_cleared(flyx_bmodel* m) {
@@ -1106,7 +1205,13 @@ void stage_pageable_decode_experts(flyx_bmodel* m, const MoeBlock* moe, const in
                    "packs %.1f MiB)\n",
                    double(wst.pageable_decode_buf_bytes) / double(1 << 20), double(want) / double(1 << 20), n_pairs,
                    double(total_bytes) / double(1 << 20));
-    hold_pageable_stage(m, wst, want);
+    try {
+      hold_pageable_stage(m, wst, want);
+    } catch (const OutOfDeviceMemory&) {
+      if (want <= total_bytes) throw;
+      (void)cudaGetLastError();
+      hold_pageable_stage(m, wst, total_bytes);
+    }
   }
 
   std::vector<const uint8_t*> patched_bases = found->baseline_bases;
