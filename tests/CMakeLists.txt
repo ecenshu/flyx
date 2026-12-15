@@ -245,8 +245,6 @@ flyx_add_unit_test(budget_test core/plan/budget_test.cpp)
 # The room the end of a unified load leaves its committed sessions, and the device ledger set from it (no model).
 flyx_add_unit_test(session_room_test core/plan/session_room_test.cpp)
 flyx_register_test(session_room session_room_test)
-flyx_add_unit_test(work_key_test core/plan/work_key_test.cpp)
-flyx_add_unit_test(split_passes_test core/plan/split_passes_test.cpp)
 flyx_add_unit_test(prefill_passes_test core/plan/prefill_passes_test.cpp)
 flyx_add_unit_test(prefill_pricing_test core/plan/prefill_pricing_test.cpp)
 flyx_add_unit_test(unified_prefill_pricing_test core/plan/unified_prefill_pricing_test.cpp)
@@ -285,7 +283,6 @@ endif()
 flyx_add_unit_test(exec_plan_trace_test core/exec/plan_trace_test.cpp)
 add_dependencies(exec_plan_trace_test flyx-cpu_ref)
 flyx_add_unit_test(file_fit_test core/plan/file_fit_test.cpp)
-flyx_add_unit_test(prefill_chunk_test core/exec/prefill_chunk_test.cpp)
 flyx_add_unit_test(bench_per_request_width_test core/exec/bench_per_request_width_test.cpp)
 add_dependencies(bench_per_request_width_test flyx-cpu_ref)
 flyx_add_unit_test(golden_test e2e/golden_test.cpp)
@@ -380,13 +377,11 @@ flyx_register_test(span_overlap span_overlap_test)
 flyx_add_unit_test(flat_key_set_test backends/cuda/runtime/paged/flat_key_set_test.cpp)
 flyx_register_test(flat_key_set flat_key_set_test)
 flyx_add_unit_test(sums_test ops/sums_test.cpp)
-flyx_add_unit_test(dv_tree_test ops/draft/dv_tree_test.cpp)
-flyx_add_unit_test(canvas_test ops/canvas/canvas_test.cpp)
 flyx_add_unit_test(gguf_models_test models/gguf_test.cpp)
 flyx_add_unit_test(dflash2_models_test models/drafters/dflash2_test.cpp)
 flyx_add_unit_test(drafter_stop_test models/drafter_stop_test.cpp)
-flyx_add_unit_test(dv_models_test models/dv_test.cpp)
 flyx_add_unit_test(llama_models_test models/llama/llama_test.cpp)
+target_compile_definitions(llama_models_test PRIVATE FLYX_ENABLE_DV=$<BOOL:${FLYX_ENABLE_DV}>)
 flyx_add_unit_test(layer_work_test models/layer_work_test.cpp)
 flyx_add_unit_test(gguf_e2e_test e2e/gguf_test.cpp)
 flyx_add_unit_test(vision_test e2e/vision_test.cpp)
@@ -696,9 +691,6 @@ add_test(NAME decode_round_cost COMMAND decode_round_cost_test)
 add_test(NAME thinking_budget COMMAND thinking_budget_test)
 # The memory budget: a context the caller did not ask for shrinks to what fits (no model, no GPU).
 add_test(NAME memory_budget COMMAND budget_test)
-# Work key and pass splitting (pure CPU, no CUDA).
-add_test(NAME work_key COMMAND work_key_test)
-add_test(NAME split_passes COMMAND split_passes_test)
 # The unified prefill pass list (positions, cuts, limits, first-pass bind once, epoch recompute; pure CPU, no CUDA).
 add_test(NAME prefill_passes COMMAND prefill_passes_test)
 # Prefill candidate pricing over a work's real passes (fenced peaks, summed flows, one move-in; pure CPU, no CUDA).
@@ -746,9 +738,6 @@ set_tests_properties(exec_plan_trace PROPERTIES FIXTURES_REQUIRED assets)
 # file's header, kept in host memory or mapped from the disk; the weights past the GPU in host memory) on 16 GB cards
 # with 32 and 64 GB of RAM (no model, no GPU).
 add_test(NAME file_fit COMMAND file_fit_test)
-# The rows of a prefill pass of an automatic size: by the memory the weights leave and the model's MoE blocks (no
-# model, no GPU).
-add_test(NAME prefill_chunk COMMAND prefill_chunk_test)
 # The round plans: a drafter whose state follows its own rounds (DV) beside plain decoding's and lookup's (pinned:
 # alone) where the backend runs them, else as without it.
 add_test(NAME round_plans COMMAND plans_test)
@@ -1102,7 +1091,7 @@ if(TARGET flyx-cuda)
   add_executable(cuda_op_test backends/cuda/op_test.cu backends/cuda/op_test_gemm.cu backends/cuda/op_test_blocks.cu
                  backends/cuda/op_test_attention.cu backends/cuda/op_test_gdn.cu backends/cuda/op_test_nvfp4.cu
                  backends/cuda/op_test_head.cu backends/cuda/op_test_sampling.cu backends/cuda/op_test_layers.cu
-                 backends/cuda/op_test_dv.cu backends/cuda/op_test_vision.cu
+                 backends/cuda/op_test_vision.cu
                  backends/cuda/op_test_inkling2.cu backends/cuda/op_test_dspine.cu backends/cuda/op_test_separate.cu
                  backends/cuda/op_test_hybrid.cu backends/cuda/op_test_gpt_oss.cu backends/cuda/op_test_gemma4.cu
                  backends/cuda/op_test_prefill_shapes.cu
@@ -1119,6 +1108,9 @@ if(TARGET flyx-cuda)
     # As in backends/cuda: the CPU path's 8-bit dots' roundings as written.
     set_source_files_properties(${CMAKE_SOURCE_DIR}/backends/cuda/runtime/offload/cold_q8.cpp
                                 PROPERTIES COMPILE_OPTIONS -ffp-contract=off)
+  endif()
+  if(FLYX_ENABLE_DV)
+    target_sources(cuda_op_test PRIVATE backends/cuda/op_test_dv.cu)
   endif()
   target_link_libraries(cuda_op_test PRIVATE flyx_cuda_kernels)
   target_include_directories(cuda_op_test PRIVATE ${CUDAToolkit_INCLUDE_DIRS})  # cold_driver.cpp's runtime calls

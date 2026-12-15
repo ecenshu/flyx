@@ -77,8 +77,6 @@ bool engine_flag(const std::string& a, const std::function<std::string()>& value
     eo->ctx_given = true;
   } else if (a == "--prefill-chunk") {
     eo->prefill_chunk = whole_flag("--prefill-chunk", value(), 1, INT_MAX);
-  } else if (a == "--load-prefill-rows") {
-    eo->load_prefill_rows = whole_flag("--load-prefill-rows", value(), 1, INT_MAX);
   } else if (a == "--kv") {
     const std::string v = value();
     if (v != "fp8" && v != "16") std::fprintf(stderr, "error: --kv fp8 or --kv 16\n"), std::exit(2);
@@ -204,12 +202,8 @@ bool engine_flag(const std::string& a, const std::function<std::string()>& value
 std::string engine_flags_help() {
   return "  --ctx N|max          default max fits the largest context up to the training limit\n"
          "                       an explicit length must fit without shrinking\n"
-         "  --prefill-chunk N    prompt rows per prefill pass (default 1024 to 4096 by the GPU memory the weights\n"
-         "                       leave, wider where the backend names wider passes for the model and GPU: gpt-oss\n"
-         "                       8192 on an RTX PRO 6000 or H100; more is faster, up to the backend's pass limit,\n"
-         "                       which a longer one names at load)\n"
-         "  --load-prefill-rows N  prompt rows used to solve initial weight placement at load (default 4096;\n"
-         "                       separate from --prefill-chunk so session ring capacities stay compact)\n"
+         "  --prefill-chunk N    request a prefill width in rows, adjusted for backend alignment\n"
+         "                       by default the planner chooses a split for each prompt\n"
          "  --kv fp8|16          the K/V cache: fp8 (e4m3, a scale per position and head: half the memory and\n"
          "                       attention reads) or 16 (binary16, llama.cpp's); default 16 where 32 GB of GPU\n"
          "                       memory are left after the weights or on Llama models such as MiniCPM5 (where fp8\n"
@@ -255,8 +249,8 @@ std::string engine_flags_help() {
          "  --drafter D          mtp | dflash2 | dflash | dspark | dspine | eagle4 | dv | all | none; with several,\n"
          "                       the drafter is chosen every round (default: every drafter given in a file of its\n"
          "                       own, and the model file's MTP layer if it has one, else its block drafter (DFlash2,\n"
-         "                       DFlash, DSpark, DSpine or EAGLE-4); its DV drafter, which drafts alone, only when\n"
-         "                       named; EAGLE-4 drafts in MTP's place, the two never beside each other)\n"
+         "                       DFlash, DSpark, DSpine or EAGLE-4). EAGLE-4 replaces MTP. DV drafts alone and\n"
+         "                       requires a build with FLYX_ENABLE_DV=ON and an explicit dv or all selection.\n"
          "  --drafter-file F     a drafter in a file of its own (repeatable): the MTP layer from a GGUF, for a GGUF\n"
          "                       without it (unsloth's MTP/mtp-*.gguf; a Gemma 4 model's is its assistant), Gemma 4's\n"
          "                       assistant as Google ships it (its directory: the model's MTP drafter), or a block\n"

@@ -4,10 +4,12 @@ project(flyx VERSION 0.3.1 LANGUAGES C CXX)
 
 option(FLYX_CUDA "Build the CUDA backend (needs CUDA 13)" ON)
 option(FLYX_TESTS "Build tests" ON)
-# DV is not in production: its tests and their assets (tests/dv.cmake, make_tiny.py --group dv) only when asked for
-# (the *-full configure presets); its code is built either way.  In a tree on Linux six of DV's CUDA tests are known red
-# (tests/dv.cmake) and disabled unless FLYX_TEST_DV_KNOWN_RED.
-option(FLYX_TEST_DV "Register DV's tests and make their assets" OFF)
+option(FLYX_ENABLE_DV "Build the experimental DV drafter and CUDA kernels" OFF)
+option(FLYX_TEST_DV "Build DV and register its tests and assets" OFF)
+if(FLYX_TEST_DV)
+  # A full preset enables DV for this configure only. Switching back restores the user's build option.
+  set(FLYX_ENABLE_DV ON)
+endif()
 option(FLYX_TEST_DV_KNOWN_RED "Run DV's tests known to fail in a tree on Linux (tests/dv.cmake)" OFF)
 option(FLYX_COMPILER_CACHE "Compile through sccache or ccache when one is installed" ON)
 
@@ -162,6 +164,7 @@ endif()
 add_library(flyx_core STATIC
   ${FLYX_OS_SOURCE}
   core/os/cgroup_memory.cpp
+  core/os/os.cpp
   core/os/disk_bytes.cpp
   core/os/http.cpp
   core/os/log.cpp
@@ -192,7 +195,6 @@ add_library(flyx_core STATIC
   core/plan/plans.cpp
   core/plan/budget.cpp
   core/plan/host_keep.cpp
-  core/plan/offload_plan.cpp
   core/plan/hand_plan.cpp
   core/plan/hardware_speeds.cpp
   core/plan/host_tier_allocator.cpp
@@ -207,11 +209,8 @@ add_library(flyx_core STATIC
   core/plan/expert_heat.cpp
   core/plan/unified_planner.cpp
   core/plan/load_placement.cpp
-  core/plan/series_bound.cpp
-  core/plan/split_passes.cpp
   core/plan/prefill_passes.cpp
   core/plan/prefill_pricing.cpp
-  core/plan/speed_table.cpp
   core/plan/file_fit.cpp
   core/session/session.cpp
   core/session/prefix_cache.cpp
@@ -222,7 +221,6 @@ add_library(flyx_core STATIC
   core/exec/plans.cpp
   core/exec/plan_allocator.cpp
   core/exec/hardware_probe_registry.cpp
-  core/exec/probe_lite.cpp
   core/exec/generation.cpp
   core/exec/request_plans.cpp
   core/exec/request.cpp
@@ -232,7 +230,6 @@ add_library(flyx_core STATIC
   core/exec/telemetry.cpp
   core/exec/shape_executor.cpp
   core/exec/forced_shape.cpp
-  core/exec/backend_abilities_adapter.cpp
   core/exec/decode_cadence.cpp
   core/resources/ledger.cpp
   core/resources/cpu_budget.cpp
@@ -255,7 +252,7 @@ endif()
 # ---- model definitions and chat formats: core reaches them only through core/interfaces/
 # (interfaces::open_model, interfaces::open_chat); their objects go into the core library, so whatever links
 # core has them.
-add_library(flyx_models OBJECT models/model.cpp models/dv.cpp models/layer_work.cpp
+add_library(flyx_models OBJECT models/model.cpp models/layer_work.cpp
             models/common/model_tree_builder.cpp
             models/common/decoder_tree.cpp models/drafters/drafter_tree.cpp
             models/drafters/dflash2.cpp models/drafters/dspark.cpp models/drafters/dspine.cpp
@@ -269,6 +266,10 @@ add_library(flyx_models OBJECT models/model.cpp models/dv.cpp models/layer_work.
             models/formats/tags.cpp models/formats/grammar.cpp models/formats/qwen35.cpp models/formats/inkling2.cpp
             models/formats/harmony.cpp
             models/formats/gemma4.cpp)
+target_compile_definitions(flyx_models PRIVATE FLYX_ENABLE_DV=$<BOOL:${FLYX_ENABLE_DV}>)
+if(FLYX_ENABLE_DV)
+  target_sources(flyx_models PRIVATE models/dv.cpp)
+endif()
 target_include_directories(flyx_models PRIVATE ${CMAKE_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/include
                            ${CMAKE_SOURCE_DIR}/third_party)
 target_sources(flyx_core PRIVATE $<TARGET_OBJECTS:flyx_models>)
@@ -308,7 +309,8 @@ add_custom_command(OUTPUT ${FLYX_DASHBOARD_CPP}
                    DEPENDS ${FLYX_DASHBOARD_DEPS} ${CMAKE_BINARY_DIR}/generated/dashboard_files.txt
                            ${CMAKE_SOURCE_DIR}/cmake/embed_files.cmake
                    COMMENT "Building the dashboard in" VERBATIM)
-set(FLYX_CLI_SOURCES
+# Both executables share the commands, server and dashboard. Only the entry point registers built-in backends.
+add_library(flyx_cli_objects OBJECT
     apps/flyx-cli/main.cpp apps/flyx-cli/monitor.cpp apps/flyx-cli/pack.cpp apps/flyx-cli/shape_flags.cpp
     apps/flyx-server/main.cpp apps/flyx-server/http_util.cpp apps/flyx-server/openai_chat.cpp
     apps/flyx-server/openai_responses.cpp apps/flyx-server/anthropic_messages.cpp
@@ -318,18 +320,18 @@ set(FLYX_CLI_SOURCES
     apps/flyx-server/hub_search.cpp
     ${FLYX_DASHBOARD_CPP}
     apps/common/sampling_defaults.cpp apps/common/engine_flags.cpp apps/common/numbers.cpp apps/common/model_source.cpp)
-set(FLYX_CLI_LIBRARIES flyx_core Threads::Threads)
+target_link_libraries(flyx_cli_objects PUBLIC flyx_core Threads::Threads)
 if(WIN32)
-  list(APPEND FLYX_CLI_SOURCES apps/flyx-cli/flyx.rc)
-  list(APPEND FLYX_CLI_LIBRARIES iphlpapi)
+  target_sources(flyx_cli_objects PRIVATE apps/flyx-cli/flyx.rc)
+  target_link_libraries(flyx_cli_objects PUBLIC iphlpapi)
 endif()
-add_executable(flyx-cli ${FLYX_CLI_SOURCES})
-target_compile_definitions(flyx-cli PRIVATE FLYX_VERSION="${PROJECT_VERSION}"
-                           FLYX_VERSION_MAJOR=${PROJECT_VERSION_MAJOR}
-                           FLYX_VERSION_MINOR=${PROJECT_VERSION_MINOR}
-                           FLYX_VERSION_PATCH=${PROJECT_VERSION_PATCH})
+target_compile_definitions(flyx_cli_objects PRIVATE FLYX_VERSION="${PROJECT_VERSION}"
+                                   FLYX_VERSION_MAJOR=${PROJECT_VERSION_MAJOR}
+                                   FLYX_VERSION_MINOR=${PROJECT_VERSION_MINOR}
+                                   FLYX_VERSION_PATCH=${PROJECT_VERSION_PATCH})
 set_source_files_properties(${FLYX_DASHBOARD_CPP} PROPERTIES SKIP_PRECOMPILE_HEADERS ON)
-target_link_libraries(flyx-cli PRIVATE ${FLYX_CLI_LIBRARIES})
+add_executable(flyx-cli apps/flyx-cli/entry.cpp)
+target_link_libraries(flyx-cli PRIVATE flyx_cli_objects)
 set_target_properties(flyx-cli PROPERTIES OUTPUT_NAME flyx)
 flyx_program(flyx-cli)
 if(NOT WIN32)  # Windows: flyx serve (a link there needs the right to make one)
@@ -344,7 +346,7 @@ set(FLYX_PCH_JSON ${CMAKE_SOURCE_DIR}/third_party/nlohmann/json.hpp)
 set(FLYX_PCH_HTTP ${CMAKE_SOURCE_DIR}/third_party/httplib/httplib.h)
 target_precompile_headers(flyx_core PRIVATE ${FLYX_PCH_JSON})
 target_precompile_headers(flyx_models PRIVATE ${FLYX_PCH_JSON})
-target_precompile_headers(flyx-cli PRIVATE ${FLYX_PCH_JSON} ${FLYX_PCH_HTTP})
+target_precompile_headers(flyx_cli_objects PRIVATE ${FLYX_PCH_JSON} ${FLYX_PCH_HTTP})
 
 # ---- backends: one loadable module each ---------------------------------------------
 add_library(flyx-cpu_ref MODULE backends/cpu_ref/cpu_ref.cpp)
@@ -381,17 +383,13 @@ if(FLYX_STANDALONE_EXE)
   target_compile_definitions(flyx_cpu_ref_static PRIVATE FLYX_STATIC_BACKEND)
   target_include_directories(flyx_cpu_ref_static PRIVATE ${CMAKE_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/include
                              ${CMAKE_SOURCE_DIR}/third_party)
-  add_executable(flyx-standalone ${FLYX_CLI_SOURCES} apps/flyx-cli/builtin_backends.cpp)
-  target_compile_definitions(flyx-standalone PRIVATE FLYX_STANDALONE_EXE=1 FLYX_VERSION="${PROJECT_VERSION}"
-                             FLYX_VERSION_MAJOR=${PROJECT_VERSION_MAJOR}
-                             FLYX_VERSION_MINOR=${PROJECT_VERSION_MINOR}
-                             FLYX_VERSION_PATCH=${PROJECT_VERSION_PATCH})
-  target_link_libraries(flyx-standalone PRIVATE ${FLYX_CLI_LIBRARIES} flyx_cpu_ref_static)
+  add_executable(flyx-standalone apps/flyx-cli/entry.cpp)
+  target_compile_definitions(flyx-standalone PRIVATE FLYX_STANDALONE_EXE=1)
+  target_link_libraries(flyx-standalone PRIVATE flyx_cli_objects flyx_cpu_ref_static)
   if(TARGET flyx_cuda_static)
     target_compile_definitions(flyx-standalone PRIVATE FLYX_HAVE_BUILTIN_CUDA=1)
     target_link_libraries(flyx-standalone PRIVATE flyx_cuda_static)
   endif()
-  target_precompile_headers(flyx-standalone PRIVATE ${FLYX_PCH_JSON} ${FLYX_PCH_HTTP})
   flyx_program(flyx-standalone)
 endif()
 

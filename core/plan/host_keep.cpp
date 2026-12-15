@@ -176,6 +176,20 @@ uint64_t host_room_for(const os::HostMemory& mem, uint64_t reserved, int64_t ram
   return spare;
 }
 
+HostBudget kv_host_budget(const os::HostMemory& mem, int64_t kv_ram, uint64_t reserved, int64_t ram_reserve,
+                          const HostKeepProfile& profile) {
+  if (kv_ram > 0) return {uint64_t(kv_ram), uint64_t(kv_ram)};
+  const uint64_t pinned = host_room_for(mem, reserved, ram_reserve, profile, /*for_pinned=*/true);
+  const uint64_t pageable = std::min(pinned, host_room_for(mem, reserved, ram_reserve, profile, /*for_pinned=*/false));
+  // Disabling K/V offload still leaves room for the session's pageable bookkeeping.
+  return {kv_ram == 0 ? pageable : pinned, pageable};
+}
+
+uint64_t ple_host_room(const os::HostMemory& mem, uint64_t reserved, int64_t ram_reserve,
+                       const HostKeepProfile& profile) {
+  return kv_host_budget(mem, -1, reserved, ram_reserve, profile).pageable;
+}
+
 bool observe_open(HostKeepProfile* profile, const os::HostMemory& before_open, const os::HostMemory& after_open,
                   uint64_t offloaded_pinned_bytes, uint64_t offloaded_pageable_bytes) {
   if (!profile) return false;

@@ -2,7 +2,7 @@
 // Measured hardware speeds for the unified 2D offload planner (core/plan/unified_planner.h).
 //
 // Pure C++ in core/plan: knows no model family, no backend internals, and no wall clock.
-// Probe-lite (core/exec/probe_lite.h) seeds the hardware rates at load from a handful of fast anchor measurements,
+// probe_hardware seeds rates at load from a few measurements (core/exec/hardware_probe_registry.h),
 // and SpeedFeedbackQueue ingests async per-pass / low-cadence decode ExecutionMetrics during runtime to refine
 // predictions for subsequent plans without ever blocking the hot path or changing execution math.
 #pragma once
@@ -182,7 +182,7 @@ class HardwareSpeeds final : public interfaces::SpeedTableView {
   bool cold_cpu_auto_eligible(int physical_layer) const;
 
   // Two counters, kept apart.  price_revision: bumped by every online sample that changed a priced rate or anchor
-  // (what prices are now).  version: the replanning signal, bumped when probe_lite seeds rates or when any rate or
+  // (what prices are now).  version: the replanning signal, bumped when probe_hardware seeds rates or when any rate or
   // gemm anchor has drifted >= 15% from its value at the last bump (hysteresis: noise must not churn plan caches).
   uint64_t version = 1;
   uint64_t price_revision = 0;
@@ -319,7 +319,7 @@ inline bool step_prices_as_prefill(const interfaces::ResourceStep& st, int rows)
 // Callback allowing callers to attach optional LayerWork or ModelTree work metadata per step.
 using StepWorkEstimateFn = std::function<StepWorkEstimate(int step_index, int rows, int64_t ctx_pos)>;
 
-// Populates PrefillStepSpeeds for residency_solver directly from HardwareSpeeds (no Track-A SpeedTable required).
+// Populates PrefillStepSpeeds for residency_solver directly from HardwareSpeeds.
 // Besides step_compute_ms it keeps each step's roofline terms and, where the step's estimate states use_read_bytes,
 // each object's in-place credit (PrefillStepSpeeds::step_parts / hbm_credits), so price_walk_pass can price a
 // candidate's Keep::host_read objects on the link without also reading them from device memory.  Fails on a stated

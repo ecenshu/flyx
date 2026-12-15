@@ -63,6 +63,17 @@ uint64_t host_pinnable_available(const os::HostMemory& mem, const HostKeepProfil
 uint64_t host_room_for(const os::HostMemory& mem, uint64_t reserved, int64_t ram_reserve,
                        const HostKeepProfile& profile, bool for_pinned = true);
 
+// A warm driver pool can increase pinned capacity without adding pageable room.
+struct HostBudget {
+  uint64_t total, pageable;
+};
+HostBudget kv_host_budget(const os::HostMemory& mem, int64_t kv_ram, uint64_t reserved, int64_t ram_reserve,
+                          const HostKeepProfile& profile = {});
+
+// A PLE table may use either kind of host memory.
+uint64_t ple_host_room(const os::HostMemory& mem, uint64_t reserved, int64_t ram_reserve,
+                       const HostKeepProfile& profile = {});
+
 // Extract the process/cgroup file-backed executable working set from a snapshot taken before mapping model weights.
 uint64_t sample_exec_working_set(const os::HostMemory& before_model);
 

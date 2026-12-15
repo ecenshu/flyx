@@ -16,6 +16,7 @@
 #include "backends/cuda/kernels/common/launch.h"
 #include "backends/cuda/kernels/inkling2_paged.h"
 #include "backends/cuda/kernels/kernels.cuh"
+#include "backends/cuda/kernels/strata_pack.cuh"
 #include "backends/cuda/variants/prefill_shapes.h"
 
 namespace flyx::cuda {
@@ -1565,158 +1566,6 @@ __global__ void k_shortconv_fold(const ShortConvLayer* __restrict__ layers, size
   }
 }
 
-// Shared FWHT + uniform quantization + StrataLayout packing helper used by both eager k_rel_attn_prep and lazy
-// k_materialize_strata_from_kv so both paths produce bit-identical Strata codes and grids.
-template <bool Compact>
-__device__ __forceinline__ void write_strata_codes(KvRef kv, int nkv, int hd, int pos, int kh, int d, int strata_base,
-                                                   float ko, float vo, float* sh) {
-  float* xk = sh;
-  float* xv = xk + hd;
-  float fk = d < hd ? ko : 0.f, fv = d < hd ? vo : 0.f;
-#pragma unroll
-  for (int len = 1; len < 32; len <<= 1) {
-    const float ok = __shfl_xor_sync(0xffffffffu, fk, len);
-    const float ov = __shfl_xor_sync(0xffffffffu, fv, len);
-    fk = (d & len) ? (ok - fk) : (fk + ok);
-    fv = (d & len) ? (ov - fv) : (fv + ov);
-  }
-  if (hd > 32) {
-    if (d < hd) {
-      xk[d] = fk;
-      xv[d] = fv;
-    }
-    __syncthreads();
-    const int half_hd = hd >> 1;
-    for (int len = 32; len < half_hd; len <<= 1) {
-      if (d < half_hd) {
-        const int lo = ((d & ~(len - 1)) << 1) | (d & (len - 1));
-        const float ak = xk[lo], bk = xk[lo + len];
-        xk[lo] = ak + bk;
-        xk[lo + len] = ak - bk;
-        const float av = xv[lo], bv = xv[lo + len];
-        xv[lo] = av + bv;
-        xv[lo + len] = av - bv;
-      }
-      __syncthreads();
-    }
-    if (d < hd) {
-      const float sk = xk[d], pk = xk[d ^ half_hd];
-      fk = (d & half_hd) ? (pk - sk) : (sk + pk);
-      const float sv = xv[d], pv = xv[d ^ half_hd];
-      fv = (d & half_hd) ? (pv - sv) : (sv + pv);
-    }
-  }
-  const float inv_s = rsqrtf(float(hd));
-  const float xrk = d < hd ? fk * inv_s : 0.f, xrv = d < hd ? fv * inv_s : 0.f;
-  const int top = (1 << kv.bits) - 1;
-  float lok, stepk, lov, stepv;
-  if (kv.grid) {
-    float ms[2] = {xrk, xrv};
-    block_sum_n(ms);
-    const float mk = ms[0] / float(hd), mv = ms[1] / float(hd);
-    float vs[2] = {d < hd ? (xrk - mk) * (xrk - mk) : 0.f, d < hd ? (xrv - mv) * (xrv - mv) : 0.f};
-    block_sum_n(vs);
-    const float c = kv.bits == 2 ? 0.9957f : kv.bits == 3 ? 0.5860f : 0.3352f;
-    stepk = c * sqrtf(vs[0] / float(hd));
-    stepv = c * sqrtf(vs[1] / float(hd));
-    lok = mk - float((top + 1) / 2) * stepk;
-    lov = mv - float((top + 1) / 2) * stepv;
-  } else {
-    float mm[4] = {d < hd ? xrk : -INFINITY, d < hd ? -xrk : -INFINITY, d < hd ? xrv : -INFINITY,
-                   d < hd ? -xrv : -INFINITY};
-    block_max_n(mm);
-    lok = -mm[1];
-    stepk = (mm[0] - lok) / float(top + 1);
-    lov = -mm[3];
-    stepv = (mm[2] - lov) / float(top + 1);
-  }
-  const __half2 gridk = __floats2half2_rn(lok, stepk);
-  const __half2 gridv = __floats2half2_rn(lov, stepv);
-  lok = __low2float(gridk);
-  stepk = __high2float(gridk);
-  lov = __low2float(gridv);
-  stepv = __high2float(gridv);
-  uint8_t* codes_k = reinterpret_cast<uint8_t*>(xk);
-  uint8_t* codes_v = codes_k + hd;
-  if (d < hd) {
-    codes_k[d] = uint8_t(stepk > 0.f ? min(top, max(0, int(floorf((xrk - lok) / stepk)))) : 0);
-    codes_v[d] = uint8_t(stepv > 0.f ? min(top, max(0, int(floorf((xrv - lov) / stepv)))) : 0);
-  }
-  __syncthreads();
-  if (d >= hd) return;
-  const StrataLayout L(hd, kv.bits);
-  const int sslot = pos - strata_base;
-  const size_t woff = strata_words_at(sslot, kh, nkv, kv.words);
-  const int p16 = sslot & 15;
-  const int kw = Compact ? 24 : L.kwords();
-  const int vw = Compact ? 24 : L.vwords();
-  const int vbase = hd >= 64 ? ((kv.words + 31) & ~31) : kv.words;
-  if (d < kw) {
-    uint32_t w = 0;
-    if (d < 4 * L.kown) {
-      const int t = d / L.kown, j0 = (d % L.kown) * L.cph;
-      for (int s = 0; s < L.cph; ++s) {
-        const int first = 8 * (j0 + s) + 2 * t;
-        w |= uint32_t(codes_k[first]) << (s * kv.bits);
-        w |= uint32_t(codes_k[first + 1]) << (16 + s * kv.bits);
-      }
-    } else {
-      const int t0 = (d - 4 * L.kown) * L.kgpw, t_end = min(4, t0 + L.kgpw);
-      for (int t = t0; t < t_end; ++t) {
-        for (int rr = 0; rr < L.kleft; ++rr) {
-          const int s = (t - t0) * L.kleft + rr;
-          const int first = 8 * (L.kown * L.cph + rr) + 2 * t;
-          w |= uint32_t(codes_k[first]) << (s * kv.bits);
-          w |= uint32_t(codes_k[first + 1]) << (16 + s * kv.bits);
-        }
-      }
-    }
-    if constexpr (Compact) {
-      const int i = d % 6, bit = i % 3;
-      const int first = 2 * (4 * (30 + i / 3) + d / 6);
-      w |= uint32_t((codes_k[first] >> bit) & 1) << 15;
-      w |= uint32_t((codes_k[first + 1] >> bit) & 1) << 31;
-    }
-    kv.kq[woff + L.k_index(p16, d)] = w;
-  } else if (d < kv.words) {
-    kv.kq[woff + d * 16 + p16] = 0u;
-  } else if (d >= vbase && d < vbase + vw) {
-    const int vd = d - vbase;
-    uint32_t w = 0;
-    if (vd < 8 * L.vown) {
-      const int g = vd / L.vown, m0 = (vd % L.vown) * L.cph;
-      for (int s = 0; s < L.cph; ++s) {
-        const int first = 16 * (m0 + s) + g;
-        w |= uint32_t(codes_v[first]) << (s * kv.bits);
-        w |= uint32_t(codes_v[first + 8]) << (16 + s * kv.bits);
-      }
-    } else {
-      const int g0 = (vd - 8 * L.vown) * L.vgpw, g_end = min(8, g0 + L.vgpw);
-      for (int g = g0; g < g_end; ++g) {
-        for (int rr = 0; rr < L.vleft; ++rr) {
-          const int s = (g - g0) * L.vleft + rr;
-          const int first = 16 * (L.vown * L.cph + rr) + g;
-          w |= uint32_t(codes_v[first]) << (s * kv.bits);
-          w |= uint32_t(codes_v[first + 8]) << (16 + s * kv.bits);
-        }
-      }
-    }
-    if constexpr (Compact) {
-      const int i = vd % 3, bit = i;
-      const int first = 240 + vd / 3;
-      w |= uint32_t((codes_v[first] >> bit) & 1) << 15;
-      w |= uint32_t((codes_v[first + 8] >> bit) & 1) << 31;
-    }
-    kv.vq[woff + L.v_index(p16, vd)] = w;
-  } else if (d >= vbase + vw && d < vbase + kv.words) {
-    kv.vq[woff + (d - vbase) * 16 + p16] = 0u;
-  }
-  if (d == 0) {
-    kv.kqs[size_t(sslot) * nkv + kh] = gridk;
-    kv.vqs[size_t(sslot) * nkv + kh] = gridv;
-  }
-}
-
 // Lazy on-demand Strata materialization: reads exact K/V for [pos_begin, pos_end) from resident GPU or
 // GPU-accessible pinned host memory and packs Strata codes + grids via write_strata_codes.
 // grid: (pos_end - pos_begin, nkv) so arbitrarily long contexts (> 65535 tokens) launch in one call.
@@ -2132,6 +1981,116 @@ __device__ __forceinline__ void rel_flash_q8_out(const Out& out, const float (&o
 }
 
 template <int NT>
+__device__ __forceinline__ float rel_flash_rescale(int half, float mx, float (&o)[NT][4], float (&m)[2],
+                                                    float (&l)[2]) {
+  const float mnew = fmaxf(m[half], mx);
+  if (mnew > m[half]) {
+    const float alpha = exp2f(m[half] - mnew);
+    m[half] = mnew;
+    l[half] *= alpha;
+#pragma unroll
+    for (int n = 0; n < NT; ++n) {
+      o[n][2 * half] *= alpha;
+      o[n][2 * half + 1] *= alpha;
+    }
+  }
+  return mnew;
+}
+
+template <int ST, int NT>
+__device__ __forceinline__ void rel_flash_softmax(int half, float mx, bool tile_full_causal, float (&s)[ST][4],
+                                                  float (&o)[NT][4], float (&m)[2], float (&l)[2]) {
+  mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 1));
+  mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 2));
+  const float mnew = rel_flash_rescale(half, mx, o, m, l);
+  if (tile_full_causal) {
+#pragma unroll
+    for (int j = 0; j < ST; ++j)
+#pragma unroll
+      for (int e = 0; e < 2; ++e) {
+        float& v = s[j][2 * half + e];
+        v = exp2f(v - mnew);
+        l[half] += v;
+      }
+  } else {
+#pragma unroll
+    for (int j = 0; j < ST; ++j)
+#pragma unroll
+      for (int e = 0; e < 2; ++e) {
+        float& v = s[j][2 * half + e];
+        v = v == -INFINITY ? 0.f : exp2f(v - mnew);
+        l[half] += v;
+      }
+  }
+}
+
+// The unmasked HD128 path interleaves the two half-rows after rescaling both.
+template <int ST, int NT>
+__device__ __forceinline__ void rel_flash_plain_softmax(float scale, const float (&sv_half)[2], float (&s)[ST][4],
+                                                        float (&o)[NT][4], float (&m)[2], float (&l)[2]) {
+  constexpr float kLog2e = 1.4426950408889634f;
+  float mx_h[2] = {-INFINITY, -INFINITY};
+#pragma unroll
+  for (int half = 0; half < 2; ++half) {
+    const float sv = sv_half[half];
+#pragma unroll
+    for (int j = 0; j < ST; ++j)
+#pragma unroll
+      for (int e = 0; e < 2; ++e) {
+        float& v = s[j][2 * half + e];
+        v = __fsub_rn(__fmaf_rn(v, scale, 0.f), sv) * kLog2e;
+        mx_h[half] = fmaxf(mx_h[half], v);
+      }
+    mx_h[half] = fmaxf(mx_h[half], __shfl_xor_sync(0xffffffffu, mx_h[half], 1));
+    mx_h[half] = fmaxf(mx_h[half], __shfl_xor_sync(0xffffffffu, mx_h[half], 2));
+  }
+  float mnew_h[2];
+#pragma unroll
+  for (int half = 0; half < 2; ++half) mnew_h[half] = rel_flash_rescale(half, mx_h[half], o, m, l);
+#pragma unroll
+  for (int j = 0; j < ST; ++j) {
+#pragma unroll
+    for (int e = 0; e < 2; ++e) {
+      s[j][e] = exp2f(s[j][e] - mnew_h[0]);
+      l[0] += s[j][e];
+      s[j][2 + e] = exp2f(s[j][2 + e] - mnew_h[1]);
+      l[1] += s[j][2 + e];
+    }
+  }
+}
+
+template <int HD, bool FP8, int NT>
+__device__ __forceinline__ void rel_flash_output(const Out& out, const float (&o)[NT][4], const float (&l)[2],
+                                                 int wrow0, int rows, int h, int nh, int g, int t,
+                                                 const float* gate, int ld_gate, int ld_out) {
+  if constexpr (HD % 32 == 0 && FP8) {  // FP8 caches only: the epilogue is about +54 KB of code an instance
+    if (out.q8) {  // option attn_out_q8: the output projection's 8-bit rows, as blocks_stage writes them
+      rel_flash_q8_out<NT>(out, o, l, wrow0, rows, h * HD, g, t, gate, ld_gate);
+      return;
+    }
+  }
+#pragma unroll
+  for (int half = 0; half < 2; ++half) {
+    float sum = l[half];
+    sum += __shfl_xor_sync(0xffffffffu, sum, 1);
+    sum += __shfl_xor_sync(0xffffffffu, sum, 2);
+    const int row = wrow0 + g + 8 * half;
+    if (row >= rows) continue;
+    const float inv = sum > 0.f ? 1.f / sum : 0.f;
+#pragma unroll
+    for (int n = 0; n < NT; ++n)
+#pragma unroll
+      for (int e = 0; e < 2; ++e) {
+        const int d = n * 8 + 2 * t + e;
+        float v = o[n][2 * half + e] * inv;
+        if (gate) v *= sigm(gate[size_t(row) * ld_gate + h * HD + d]);
+        put(out, size_t(row) * ld_out + h * HD + d, size_t(row) * nh * HD + h * HD + d, v);
+      }
+  }
+}
+
+
+template <int NT>
 __device__ __forceinline__ void rel_flash_state(bool store, float* state, int nh, int h, int wrow0, int rows, int g,
                                                 int t, float (&o)[NT][4], float (&m)[2], float (&l)[2]) {
 #pragma unroll
@@ -2446,38 +2405,7 @@ __global__ void __launch_bounds__(128 * HG)
             mx = fmaxf(mx, v);
           }
       }
-      mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 1));
-      mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 2));
-      const float mnew = fmaxf(m[half], mx);
-      if (mnew > m[half]) {
-        const float alpha = exp2f(m[half] - mnew);
-        m[half] = mnew;
-        l[half] *= alpha;
-#pragma unroll
-        for (int n = 0; n < NT; ++n) {
-          o[n][2 * half] *= alpha;
-          o[n][2 * half + 1] *= alpha;
-        }
-      }
-      if (tile_full_causal) {
-#pragma unroll
-        for (int j = 0; j < ST; ++j)
-#pragma unroll
-          for (int e = 0; e < 2; ++e) {
-            float& v = s[j][2 * half + e];
-            v = exp2f(v - mnew);
-            l[half] += v;
-          }
-      } else {
-#pragma unroll
-        for (int j = 0; j < ST; ++j)
-#pragma unroll
-          for (int e = 0; e < 2; ++e) {
-            float& v = s[j][2 * half + e];
-            v = v == -INFINITY ? 0.f : exp2f(v - mnew);
-            l[half] += v;
-          }
-      }
+      rel_flash_softmax(half, mx, tile_full_causal, s, o, m, l);
     }
 
 #pragma unroll
@@ -2498,30 +2426,7 @@ __global__ void __launch_bounds__(128 * HG)
     rel_flash_state<NT>(true, state, nh, h, wrow0, rows, g, t, o, m, l);
     return;
   }
-  if constexpr (HD % 32 == 0 && FP8) {  // FP8 caches only: the epilogue is about +54 KB of code an instance
-    if (out.q8) {  // option attn_out_q8: the output projection's 8-bit rows, as blocks_stage writes them
-      rel_flash_q8_out<NT>(out, o, l, wrow0, rows, h * HD, g, t, gate, ld_gate);
-      return;
-    }
-  }
-#pragma unroll
-  for (int half = 0; half < 2; ++half) {
-    float sum = l[half];
-    sum += __shfl_xor_sync(0xffffffffu, sum, 1);
-    sum += __shfl_xor_sync(0xffffffffu, sum, 2);
-    const int row = wrow0 + g + 8 * half;
-    if (row >= rows) continue;
-    const float inv = sum > 0.f ? 1.f / sum : 0.f;
-#pragma unroll
-    for (int n = 0; n < NT; ++n)
-#pragma unroll
-      for (int e = 0; e < 2; ++e) {
-        const int d = n * 8 + 2 * t + e;
-        float v = o[n][2 * half + e] * inv;
-        if (gate) v *= sigm(gate[size_t(row) * ld_gate + h * HD + d]);
-        put(out, size_t(row) * ld_out + h * HD + d, size_t(row) * nh * HD + h * HD + d, v);
-      }
-  }
+  rel_flash_output<HD, FP8>(out, o, l, wrow0, rows, h, nh, g, t, gate, ld_gate, ld_out);
 }
 
 // Bank-conflict-free 16-byte chunk swizzle for HD=128 KV tiles (16 chunks/row).
@@ -2759,47 +2664,7 @@ __global__ void __launch_bounds__(WARPS * 32, WARPS == 4 ? 2 : 1)
     if (wrow0 >= rows) return;
     float s[ST][4];
     compute_qk_ptr(K_tile, s);
-    float mx_h[2] = {-INFINITY, -INFINITY};
-#pragma unroll
-    for (int half = 0; half < 2; ++half) {
-      const float sv = sv_half[half];
-#pragma unroll
-      for (int j = 0; j < ST; ++j)
-#pragma unroll
-        for (int e = 0; e < 2; ++e) {
-          float& v = s[j][2 * half + e];
-          v = __fsub_rn(__fmaf_rn(v, scale, 0.f), sv) * kLog2e;
-          mx_h[half] = fmaxf(mx_h[half], v);
-        }
-      mx_h[half] = fmaxf(mx_h[half], __shfl_xor_sync(0xffffffffu, mx_h[half], 1));
-      mx_h[half] = fmaxf(mx_h[half], __shfl_xor_sync(0xffffffffu, mx_h[half], 2));
-    }
-    float mnew_h[2];
-#pragma unroll
-    for (int half = 0; half < 2; ++half) {
-      const float mnew = fmaxf(m[half], mx_h[half]);
-      mnew_h[half] = mnew;
-      if (mnew > m[half]) {
-        const float alpha = exp2f(m[half] - mnew);
-        m[half] = mnew;
-        l[half] *= alpha;
-#pragma unroll
-        for (int n = 0; n < NT; ++n) {
-          o[n][2 * half] *= alpha;
-          o[n][2 * half + 1] *= alpha;
-        }
-      }
-    }
-#pragma unroll
-    for (int j = 0; j < ST; ++j) {
-#pragma unroll
-      for (int e = 0; e < 2; ++e) {
-        s[j][e] = exp2f(s[j][e] - mnew_h[0]);
-        l[0] += s[j][e];
-        s[j][2 + e] = exp2f(s[j][2 + e] - mnew_h[1]);
-        l[1] += s[j][2 + e];
-      }
-    }
+    rel_flash_plain_softmax(scale, sv_half, s, o, m, l);
     compute_pv_ptr(V_tile, s);
   };
 
@@ -2931,38 +2796,7 @@ __global__ void __launch_bounds__(WARPS * 32, WARPS == 4 ? 2 : 1)
 #pragma unroll
     for (int half = 0; half < 2; ++half) {
       float mx = mx_h[half];
-      mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 1));
-      mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 2));
-      const float mnew = fmaxf(m[half], mx);
-      if (mnew > m[half]) {
-        const float alpha = exp2f(m[half] - mnew);
-        m[half] = mnew;
-        l[half] *= alpha;
-#pragma unroll
-        for (int n = 0; n < NT; ++n) {
-          o[n][2 * half] *= alpha;
-          o[n][2 * half + 1] *= alpha;
-        }
-      }
-      if (tile_full_causal) {
-#pragma unroll
-        for (int j = 0; j < ST; ++j)
-#pragma unroll
-          for (int e = 0; e < 2; ++e) {
-            float& v = s[j][2 * half + e];
-            v = exp2f(v - mnew);
-            l[half] += v;
-          }
-      } else {
-#pragma unroll
-        for (int j = 0; j < ST; ++j)
-#pragma unroll
-          for (int e = 0; e < 2; ++e) {
-            float& v = s[j][2 * half + e];
-            v = v == -INFINITY ? 0.f : exp2f(v - mnew);
-            l[half] += v;
-          }
-      }
+      rel_flash_softmax(half, mx, tile_full_causal, s, o, m, l);
     }
 
     compute_pv_ptr(Vs[buf], s);
@@ -3139,47 +2973,7 @@ __global__ void __launch_bounds__(WARPS * 32, WARPS == 4 ? 2 : 1)
               }
             }
 
-            float mx_h[2] = {-INFINITY, -INFINITY};
-#pragma unroll
-            for (int half = 0; half < 2; ++half) {
-              const float sv = sv_half[half];
-#pragma unroll
-              for (int j = 0; j < ST; ++j)
-#pragma unroll
-                for (int e = 0; e < 2; ++e) {
-                  float& v = s[j][2 * half + e];
-                  v = __fsub_rn(__fmaf_rn(v, scale, 0.f), sv) * kLog2e;
-                  mx_h[half] = fmaxf(mx_h[half], v);
-                }
-              mx_h[half] = fmaxf(mx_h[half], __shfl_xor_sync(0xffffffffu, mx_h[half], 1));
-              mx_h[half] = fmaxf(mx_h[half], __shfl_xor_sync(0xffffffffu, mx_h[half], 2));
-            }
-            float mnew_h[2];
-#pragma unroll
-            for (int half = 0; half < 2; ++half) {
-              const float mnew = fmaxf(m[half], mx_h[half]);
-              mnew_h[half] = mnew;
-              if (mnew > m[half]) {
-                const float alpha = exp2f(m[half] - mnew);
-                m[half] = mnew;
-                l[half] *= alpha;
-#pragma unroll
-                for (int n = 0; n < NT; ++n) {
-                  o[n][2 * half] *= alpha;
-                  o[n][2 * half + 1] *= alpha;
-                }
-              }
-            }
-#pragma unroll
-            for (int j = 0; j < ST; ++j) {
-#pragma unroll
-              for (int e = 0; e < 2; ++e) {
-                s[j][e] = exp2f(s[j][e] - mnew_h[0]);
-                l[0] += s[j][e];
-                s[j][2 + e] = exp2f(s[j][2 + e] - mnew_h[1]);
-                l[1] += s[j][2 + e];
-              }
-            }
+            rel_flash_plain_softmax(scale, sv_half, s, o, m, l);
 
 #pragma unroll
             for (int kk = 0; kk < KT; kk += 16) {
@@ -3359,30 +3153,7 @@ __global__ void __launch_bounds__(WARPS * 32, WARPS == 4 ? 2 : 1)
     rel_flash_state<NT>(true, state, nh, h, wrow0, rows, g, t, o, m, l);
     return;
   }
-  if constexpr (FP8) {
-    if (out.q8) {
-      rel_flash_q8_out<NT>(out, o, l, wrow0, rows, h * HD, g, t, gate, ld_gate);
-      return;
-    }
-  }
-#pragma unroll
-  for (int half = 0; half < 2; ++half) {
-    float sum = l[half];
-    sum += __shfl_xor_sync(0xffffffffu, sum, 1);
-    sum += __shfl_xor_sync(0xffffffffu, sum, 2);
-    const int row = wrow0 + g + 8 * half;
-    if (row >= rows) continue;
-    const float inv = sum > 0.f ? 1.f / sum : 0.f;
-#pragma unroll
-    for (int n = 0; n < NT; ++n)
-#pragma unroll
-      for (int e = 0; e < 2; ++e) {
-        const int d = n * 8 + 2 * t + e;
-        float v = o[n][2 * half + e] * inv;
-        if (gate) v *= sigm(gate[size_t(row) * ld_gate + h * HD + d]);
-        put(out, size_t(row) * ld_out + h * HD + d, size_t(row) * nh * HD + h * HD + d, v);
-      }
-  }
+  rel_flash_output<HD, FP8>(out, o, l, wrow0, rows, h, nh, g, t, gate, ld_gate, ld_out);
 }
 
 template <int ROW_WARPS = 2>
@@ -3610,38 +3381,7 @@ __global__ void __launch_bounds__(3 * ROW_WARPS * 32, 1)
             mx = fmaxf(mx, v);
           }
       }
-      mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 1));
-      mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 2));
-      const float mnew = fmaxf(m[half], mx);
-      if (mnew > m[half]) {
-        const float alpha = exp2f(m[half] - mnew);
-        m[half] = mnew;
-        l[half] *= alpha;
-#pragma unroll
-        for (int n = 0; n < NT; ++n) {
-          o[n][2 * half] *= alpha;
-          o[n][2 * half + 1] *= alpha;
-        }
-      }
-      if (tile_full_causal) {
-#pragma unroll
-        for (int j = 0; j < ST; ++j)
-#pragma unroll
-          for (int e = 0; e < 2; ++e) {
-            float& v = s[j][2 * half + e];
-            v = exp2f(v - mnew);
-            l[half] += v;
-          }
-      } else {
-#pragma unroll
-        for (int j = 0; j < ST; ++j)
-#pragma unroll
-          for (int e = 0; e < 2; ++e) {
-            float& v = s[j][2 * half + e];
-            v = v == -INFINITY ? 0.f : exp2f(v - mnew);
-            l[half] += v;
-          }
-      }
+      rel_flash_softmax(half, mx, tile_full_causal, s, o, m, l);
     }
 
 #pragma unroll
@@ -3774,30 +3514,7 @@ __global__ void __launch_bounds__(3 * ROW_WARPS * 32, 1)
     rel_flash_state<NT>(true, state, nh, h, wrow0, rows, g, t, o, m, l);
     return;
   }
-  if constexpr (FP8) {
-    if (out.q8) {  // option attn_out_q8: the output projection's 8-bit rows, as blocks_stage writes them
-      rel_flash_q8_out<NT>(out, o, l, wrow0, rows, h * HD, g, t, gate, ld_gate);
-      return;
-    }
-  }
-#pragma unroll
-  for (int half = 0; half < 2; ++half) {
-    float sum = l[half];
-    sum += __shfl_xor_sync(0xffffffffu, sum, 1);
-    sum += __shfl_xor_sync(0xffffffffu, sum, 2);
-    const int row = wrow0 + g + 8 * half;
-    if (row >= rows) continue;
-    const float inv = sum > 0.f ? 1.f / sum : 0.f;
-#pragma unroll
-    for (int n = 0; n < NT; ++n)
-#pragma unroll
-      for (int e = 0; e < 2; ++e) {
-        const int d = n * 8 + 2 * t + e;
-        float v = o[n][2 * half + e] * inv;
-        if (gate) v *= sigm(gate[size_t(row) * ld_gate + h * HD + d]);
-        put(out, size_t(row) * ld_out + h * HD + d, size_t(row) * nh * HD + h * HD + d, v);
-      }
-  }
+  rel_flash_output<HD, FP8>(out, o, l, wrow0, rows, h, nh, g, t, gate, ld_gate, ld_out);
 }
 
 template <int DPL, bool FP8>
@@ -5314,59 +5031,7 @@ __device__ __forceinline__ void write_strata_codes_warp128(KvRef kv, int nkv, in
   const size_t woff = strata_words_at(sslot, kh, nkv, kv.words);
   uint32_t* kq_dst = kq_tile ? kq_tile : (kv.kq + woff);
   uint32_t* vq_dst = vq_tile ? vq_tile : (kv.vq + woff);
-  const int p16 = sslot & 15;
-  const int kw = L.kwords();
-  const int vw = L.vwords();
-  // Lanes [0..kv.words) pack and store K words; lanes [16..16+kv.words) pack and store V words in parallel
-  // (kv.words <= 16 for hd == 128 and bits <= 4).
-  if (lane < kw) {
-    uint32_t w = 0;
-    if (lane < 4 * L.kown) {
-      const int t = lane / L.kown, j0 = (lane % L.kown) * L.cph;
-      for (int s = 0; s < L.cph; ++s) {
-        const int first = 8 * (j0 + s) + 2 * t;
-        w |= uint32_t(codes_k[first]) << (s * kv.bits);
-        w |= uint32_t(codes_k[first + 1]) << (16 + s * kv.bits);
-      }
-    } else {
-      const int t0 = (lane - 4 * L.kown) * L.kgpw, t_end = min(4, t0 + L.kgpw);
-      for (int t = t0; t < t_end; ++t) {
-        for (int rr = 0; rr < L.kleft; ++rr) {
-          const int s = (t - t0) * L.kleft + rr;
-          const int first = 8 * (L.kown * L.cph + rr) + 2 * t;
-          w |= uint32_t(codes_k[first]) << (s * kv.bits);
-          w |= uint32_t(codes_k[first + 1]) << (16 + s * kv.bits);
-        }
-      }
-    }
-    kq_dst[L.k_index(p16, lane)] = w;
-  } else if (lane < kv.words) {
-    kq_dst[lane * 16 + p16] = 0u;
-  } else if (lane >= 16 && lane < 16 + vw) {
-    const int vd = lane - 16;
-    uint32_t w = 0;
-    if (vd < 8 * L.vown) {
-      const int g = vd / L.vown, m0 = (vd % L.vown) * L.cph;
-      for (int s = 0; s < L.cph; ++s) {
-        const int first = 16 * (m0 + s) + g;
-        w |= uint32_t(codes_v[first]) << (s * kv.bits);
-        w |= uint32_t(codes_v[first + 8]) << (16 + s * kv.bits);
-      }
-    } else {
-      const int g0 = (vd - 8 * L.vown) * L.vgpw, g_end = min(8, g0 + L.vgpw);
-      for (int g = g0; g < g_end; ++g) {
-        for (int rr = 0; rr < L.vleft; ++rr) {
-          const int s = (g - g0) * L.vleft + rr;
-          const int first = 16 * (L.vown * L.cph + rr) + g;
-          w |= uint32_t(codes_v[first]) << (s * kv.bits);
-          w |= uint32_t(codes_v[first + 8]) << (16 + s * kv.bits);
-        }
-      }
-    }
-    vq_dst[L.v_index(p16, vd)] = w;
-  } else if (lane >= 16 + vw && lane < 16 + kv.words) {
-    vq_dst[(lane - 16) * 16 + p16] = 0u;
-  }
+  pack_strata_words<false>(L, kv.words, sslot & 15, lane, 16, codes_k, codes_v, kq_dst, vq_dst);
   if (lane == 0) {
     kv.kqs[size_t(sslot) * nkv + kh] = gridk;
     kv.vqs[size_t(sslot) * nkv + kh] = gridv;

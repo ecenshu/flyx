@@ -490,6 +490,23 @@ struct MoeStage {
 int moe_chunk_rows(const flyx_bmodel* m, int R) {
   return m->need.moe_mxfp4 || m->need.moe_pass ? R : std::min(R, 256);
 }
+void bind_moe_stage(MoeScratch& sc, const MoeStage& stage, uint8_t* base, const flyx_bmodel* m, int R) {
+  sc.q8_a = reinterpret_cast<int8_t*>(base);
+  sc.q8_d = reinterpret_cast<float*>(base + stage.q8_d_at);
+  sc.q8_s = reinterpret_cast<float*>(base + stage.q8_s_at);
+  sc.bf16_a = stage.bf16 ? reinterpret_cast<bf16*>(base) : nullptr;
+  sc.stage_elems = stage.elems;
+  sc.prompt_q8_elems = stage.q8_elems;
+  sc.chunk_rows = moe_chunk_rows(m, R);
+  sc.mxfp4_passes = m->need.moe_mxfp4;
+  sc.group_rows = R;
+  if (stage.a4) {
+    sc.a4 = base;
+    sc.a4_bytes = stage.bytes;
+  }
+  sc.max_experts = m->need.moe_experts;
+  sc.max_top_k = m->need.moe_topk;
+}
 MoeStage moe_stage_size(const flyx_bmodel* m, int R, bool prefill) {
   const RowNeeds& n = m->need;
   const size_t H = size_t(m->hidden), I = size_t(n.moe_inter), K = size_t(n.moe_topk);
@@ -665,21 +682,7 @@ void alloc_rows(const flyx_bmodel* m, int R, bool prefill, RowBufs* b, Alloc&& a
     b->moe_sc.down_buf = b->moe_gu;
     const MoeStage stage = moe_stage_size(m, R, false);
     auto* stage_base = static_cast<uint8_t*>(alloc(stage.bytes));
-    b->moe_sc.q8_a = reinterpret_cast<int8_t*>(stage_base);
-    b->moe_sc.q8_d = reinterpret_cast<float*>(stage_base + stage.q8_d_at);
-    b->moe_sc.q8_s = reinterpret_cast<float*>(stage_base + stage.q8_s_at);
-    b->moe_sc.bf16_a = stage.bf16 ? reinterpret_cast<bf16*>(stage_base) : nullptr;
-    b->moe_sc.stage_elems = stage.elems;
-    b->moe_sc.prompt_q8_elems = stage.q8_elems;
-    b->moe_sc.chunk_rows = moe_chunk_rows(m, R);
-    b->moe_sc.mxfp4_passes = m->need.moe_mxfp4;
-    b->moe_sc.group_rows = R;
-    if (stage.a4) {
-      b->moe_sc.a4 = stage_base;
-      b->moe_sc.a4_bytes = stage.bytes;
-    }
-    b->moe_sc.max_experts = n.moe_experts;
-    b->moe_sc.max_top_k = n.moe_topk;
+    bind_moe_stage(b->moe_sc, stage, stage_base, m, R);
   }
   b->h = f(size_t(R) * H);
   b->proj = f(size_t(R) * n.proj);
@@ -1145,21 +1148,7 @@ size_t carve_prefill_workspace(const flyx_bmodel* m, int R, int enclosing_rows, 
       b->moe_sc.pairs = mpairs;
       b->moe_sc.tasks = mtasks;
       b->moe_sc.n_tasks = mntasks;
-      b->moe_sc.q8_a = reinterpret_cast<int8_t*>(stage_base);
-      b->moe_sc.q8_d = reinterpret_cast<float*>(stage_base + stage.q8_d_at);
-      b->moe_sc.q8_s = reinterpret_cast<float*>(stage_base + stage.q8_s_at);
-      b->moe_sc.bf16_a = stage.bf16 ? reinterpret_cast<bf16*>(stage_base) : nullptr;
-      b->moe_sc.stage_elems = stage.elems;
-      b->moe_sc.prompt_q8_elems = stage.q8_elems;
-      b->moe_sc.chunk_rows = moe_chunk_rows(m, mr);
-      b->moe_sc.mxfp4_passes = m->need.moe_mxfp4;
-      b->moe_sc.group_rows = mr;
-      if (stage.a4) {
-        b->moe_sc.a4 = stage_base;
-        b->moe_sc.a4_bytes = stage.bytes;
-      }
-      b->moe_sc.max_experts = n.moe_experts;
-      b->moe_sc.max_top_k = n.moe_topk;
+      bind_moe_stage(b->moe_sc, stage, stage_base, m, mr);
       b->attn_in = ai;
       b->post_raw = ai;  // post_raw is written by moe_down strictly after rmsnorm finishes reading attn_in
       b->h = hp;
@@ -1342,21 +1331,7 @@ size_t carve_prefill_workspace(const flyx_bmodel* m, int R, int enclosing_rows, 
       b->moe_sc.tasks = reinterpret_cast<MoeTask*>(at(gu_bytes + act_bytes + pairs_bytes, tasks_bytes));
       b->moe_sc.n_tasks = reinterpret_cast<int*>(at(gu_bytes + act_bytes + pairs_bytes + tasks_bytes, ntasks_bytes));
       b->moe_sc.down_buf = b->moe_gu;
-      b->moe_sc.q8_a = reinterpret_cast<int8_t*>(stage_base);
-      b->moe_sc.q8_d = reinterpret_cast<float*>(stage_base + stage.q8_d_at);
-      b->moe_sc.q8_s = reinterpret_cast<float*>(stage_base + stage.q8_s_at);
-      b->moe_sc.bf16_a = stage.bf16 ? reinterpret_cast<bf16*>(stage_base) : nullptr;
-      b->moe_sc.stage_elems = stage.elems;
-      b->moe_sc.prompt_q8_elems = stage.q8_elems;
-      b->moe_sc.chunk_rows = moe_chunk_rows(m, R);
-      b->moe_sc.mxfp4_passes = m->need.moe_mxfp4;
-      b->moe_sc.group_rows = R;
-      if (stage.a4) {
-        b->moe_sc.a4 = stage_base;
-        b->moe_sc.a4_bytes = stage.bytes;
-      }
-      b->moe_sc.max_experts = n.moe_experts;
-      b->moe_sc.max_top_k = n.moe_topk;
+      bind_moe_stage(b->moe_sc, stage, stage_base, m, R);
 
       float* base_p = reinterpret_cast<float*>(at(0, p_bytes));
       float* base_a = reinterpret_cast<float*>(at(p_bytes, a_bytes));
@@ -1434,21 +1409,7 @@ size_t carve_prefill_workspace(const flyx_bmodel* m, int R, int enclosing_rows, 
       b->moe_sc.tasks = mtasks;
       b->moe_sc.n_tasks = mntasks;
       b->moe_sc.down_buf = gu;
-      b->moe_sc.q8_a = reinterpret_cast<int8_t*>(stage_base);
-      b->moe_sc.q8_d = reinterpret_cast<float*>(stage_base + stage.q8_d_at);
-      b->moe_sc.q8_s = reinterpret_cast<float*>(stage_base + stage.q8_s_at);
-      b->moe_sc.bf16_a = stage.bf16 ? reinterpret_cast<bf16*>(stage_base) : nullptr;
-      b->moe_sc.stage_elems = stage.elems;
-      b->moe_sc.prompt_q8_elems = stage.q8_elems;
-      b->moe_sc.chunk_rows = moe_chunk_rows(m, R);
-      b->moe_sc.mxfp4_passes = m->need.moe_mxfp4;
-      b->moe_sc.group_rows = R;
-      if (stage.a4) {
-        b->moe_sc.a4 = stage_base;
-        b->moe_sc.a4_bytes = stage.bytes;
-      }
-      b->moe_sc.max_experts = n.moe_experts;
-      b->moe_sc.max_top_k = n.moe_topk;
+      bind_moe_stage(b->moe_sc, stage, stage_base, m, R);
     }
   }
   float* base_p = f(slot_p);
@@ -4213,6 +4174,7 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
   if (s->dry) s->dry_host_bytes = size_add(s->dry_host_bytes, size_mul(FLYX_CHECKPOINTS, s->ckp_slot_bytes));
 }
 
+#if FLYX_ENABLE_DV
 // DV's canvas, what its pass leaves, the round's selector table and the canvas pass's rows (flyx_seq::DvRows), for
 // a canvas of v.slots slots: in s->alloc's memory, so seq_bytes counts them.
 void alloc_dv(const flyx_bmodel* m, const DvBlock& v, flyx_seq* s) {
@@ -4265,6 +4227,7 @@ void alloc_dv(const flyx_bmodel* m, const DvBlock& v, flyx_seq* s) {
   const size_t bytes = scratch_bytes(v.slots, k_max, n.q8, false);
   d.scratch = scratch_carve(s->alloc<unsigned char>(bytes), bytes, v.slots, k_max, n.q8, false);
 }
+#endif
 
 static HybridMailbox* allocate_hybrid_box(flyx_bmodel* m, flyx_seq* s) {
   const int k = m->cpu_execution ? m->cpu_execution->max_k() : 0;
@@ -4298,7 +4261,7 @@ void build_seq(flyx_bmodel* m, int32_t max_ctx, flyx_seq* s) {
   const int prefill_rows = std::max(plan_rows > 0 ? plan_rows : 256, FLYX_MAX_ROWS);
   const DFlashBlock* d = m->dflash_block >= 0 ? &block<DFlashBlock>(m, m->dflash_block) : nullptr;
   const DSparkBlock* ds = m->dspark_block >= 0 ? &block<DSparkBlock>(m, m->dspark_block) : nullptr;
-  const DvBlock* dv = m->dv_block >= 0 ? &block<DvBlock>(m, m->dv_block) : nullptr;
+  const DvBlock* dv = FLYX_ENABLE_DV && m->dv_block >= 0 ? &block<DvBlock>(m, m->dv_block) : nullptr;
   s->m = m;
   s->max_ctx = max_ctx;
   // past the context: a round's rows, and EAGLE-4's tree nodes (P->position - 1 + node, eagle4_draft_tree)
@@ -4587,7 +4550,9 @@ void build_seq(flyx_bmodel* m, int32_t max_ctx, flyx_seq* s) {
   s->draft_margin = s->alloc<float>(FLYX_MAX_ROWS);
   s->stop_dev = s->alloc<flyx_stop_policy>(1);
   s->stop_state = s->alloc<DevStopState>(1);
+#if FLYX_ENABLE_DV
   if (dv) alloc_dv(m, *dv, s);
+#endif
   if (!s->dry) set_params(s, 0, 0, 0);  // the device arena is already zeroed on s->st; DV's canvas: none to follow
 }
 

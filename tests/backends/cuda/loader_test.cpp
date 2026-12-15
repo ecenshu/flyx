@@ -51,8 +51,10 @@
 extern "C" const flyx_backend_api* flyx_backend_get_api(void);
 
 namespace flyx::cuda {
+#if FLYX_ENABLE_DV
 // regions/plan.cpp: whether lower() takes a DV node, which it asks of each one (no header declares it)
 bool dv_runs(const flyx_bmodel* m, const DvBlock& v, const flyx_node& n, std::string* why);
+#endif
 
 namespace {
 bool refuse_room = false;
@@ -1204,9 +1206,8 @@ void explicit_pinned_cap_sessions() {
 // cudaHostAlloc's pages are committed pages, and WDDM charges the process's device allocations to the commit too, so a
 // machine busy with other programs can refuse a session whose room the lend alone says it has (serve's first start on a
 // PC running other builds: 6.52 GB asked, DXGI's room 7.0 GB, the driver out of memory (2)).  A commit room below what
-// a session pins is a pinned shortfall (pinned_short), which the load answers with a shorter context (plan::account;
-// budget_test's "the longest context whose session the process can pin") instead of reserving a session the driver will
-// refuse.  The CPU-path commit guard (check_cpu_path_host_commit) reads the same commit_room().
+// a session pins is a pinned shortfall (pinned_short).
+// The CPU-path commit guard (check_cpu_path_host_commit) reads the same commit_room().
 void pinned_commit_bound() {
   CK(cudaSetDevice(0));
   remember_device(0);  // DXGI's lend of this device (not Windows: none)
@@ -1469,6 +1470,7 @@ void mtp_layer_stages() {
   mlp_refused(g, "an MTP layer's MLP with a per-layer stage is refused");
 }
 
+#if FLYX_ENABLE_DV
 // DV's canvas pass runs the target's attention and MLP blocks its own way (dv_context): where a block has a stage
 // that pass does not run, lower goes without DV and says why (dv_runs), as it does for an output gate; the model
 // still loads.
@@ -1528,6 +1530,7 @@ void dv_canvas_stages() {
   g.post_norm.w = &one;
   not_run(a, g, "DV's canvas pass over an MLP with a norm after down is not run");
 }
+#endif
 
 // MTP's, EAGLE-4's and DV's drafts gather the target's embedding rows as stored: each is refused beside an embedding
 // with a scale (Gemma's), and opens beside one without.
@@ -1551,10 +1554,12 @@ void drafters_beside_scaled_embedding() {
   g.n_cands = 64;
   g.embed = 0;
   g.attn = a;
+#if FLYX_ENABLE_DV
   DvBlock v;
   v.hidden = 64;
   v.topk = v.res_k = 16;
   v.embed = 0;
+#endif
   std::string why;
   for (const bool with_scale : {false, true}) {
     e.scale = with_scale ? 8.f : 1.f;
@@ -1563,8 +1568,10 @@ void drafters_beside_scaled_embedding() {
                                                              : "an MTP layer beside an embedding as stored opens");
     require(supported(&m, g, &why) != with_scale, with_scale ? "EAGLE-4 beside a scaled embedding is refused"
                                                              : "EAGLE-4 beside an embedding as stored opens");
+#if FLYX_ENABLE_DV
     require(supported(&m, v, &why) != with_scale, with_scale ? "DV beside a scaled embedding is refused"
                                                              : "DV beside an embedding as stored opens");
+#endif
   }
 }
 
@@ -8114,7 +8121,9 @@ int main(int argc, char** argv) {
     sparse_attention_head_dim();
     post_norm_adapters();
     mtp_layer_stages();
+#if FLYX_ENABLE_DV
     dv_canvas_stages();
+#endif
     drafters_beside_scaled_embedding();
     batched_attention();
     staging_width();

@@ -30,7 +30,7 @@
 #include "core/interfaces/options.h"
 #include "core/os/os.h"
 #include "core/plan/budget.h"
-#include "core/plan/residency_fitter.h"
+#include "core/plan/host_keep.h"
 
 namespace flyx::server {
 
@@ -75,19 +75,10 @@ uint64_t process_ram(uint64_t rss, uint64_t mapped, uint64_t locked) {
   return locked + (rss > other_locked ? rss - other_locked : 0);
 }
 
-// The engine's per-request plans (Engine::plan_boundary): whether they move, why not, the plan epoch and its recent
-// changes, oldest first; null without a model.
-// The served model's per-request plans, copied under the scheduler's engine lock (a keep-alive unload or a reload
-// replaces the engine on the scheduler thread); null while none is loaded.
-ojson plan_json(const Scheduler* sched) {
-  Scheduler::PlanState p;
-  if (!sched || !sched->plan_state(&p)) return nullptr;
-  ojson changes = ojson::array();
-  for (const Engine::PlanChange& c : p.changes)
-    changes.push_back({{"epoch", c.epoch}, {"type", c.type}, {"from", c.from}, {"to", c.to}, {"seconds", c.seconds},
-                       {"bytes", c.bytes}, {"pages", c.pages}, {"why", c.why}});
-  return {{"dynamic", p.dynamic}, {"off", p.dynamic ? ojson(nullptr) : ojson(p.off)}, {"epoch", p.epoch},
-          {"changes", changes}};
+// Keep the existing plan fields in the same snapshot as the model's loaded state.
+ojson plan_json(bool loaded) {
+  if (!loaded) return nullptr;
+  return {{"dynamic", false}, {"off", Engine::kPlannerName}, {"epoch", 0}, {"changes", ojson::array()}};
 }
 
 ojson snapshot_json(const Server& s, int recent, bool pcie_wanted) {
@@ -140,7 +131,7 @@ ojson snapshot_json(const Server& s, int recent, bool pcie_wanted) {
                                 {"wanted", m.wanted_ctx},
                                 {"short", m.ctx_short},
                                 {"left", gpu ? m.sessions_room : m.host_budget},
-                                {"need_more", m.ctx_need_more > 0 ? ojson(m.ctx_need_more) : ojson(nullptr)},
+                                {"need_more", nullptr},
                                 {"gpu_tokens", m.kv_gpu_tokens},
                                 {"others", gpu ? ojson(m.held.others) : ojson(nullptr)},
                                 {"closable", gpu && plan::closable(m.held)},
@@ -268,8 +259,8 @@ ojson snapshot_json(const Server& s, int recent, bool pcie_wanted) {
       j["session_key"] = r.session_key;
       j["session_slot"] = kKeyed[int(r.keyed)];
     }
-    j["plan"] = {{"epoch", r.plan_epoch},
-                 {"experts", known(r.plan_experts)},
+    j["plan"] = {{"epoch", 0},
+                 {"experts", nullptr},
                  {"device_positions", known(r.plan_device_positions)},
                  {"prefill_rows", known(r.plan_prefill_rows)},
                  {"copies_host", known(r.plan_copies_host)},
@@ -293,7 +284,7 @@ ojson snapshot_json(const Server& s, int recent, bool pcie_wanted) {
                       {"enable_thinking", thinking_default(s.cfg.chat_defaults)},
                       {"cors", {{"loopback", s.cfg.cors_loopback}, {"any", s.cfg.cors_any}, {"origins", s.cfg.cors_origins}}}}},
           {"model", model},
-          {"plan", plan_json(served.sched.get())},
+          {"plan", plan_json(t.loaded)},
           {"sampling_defaults", served.sampling ? ojson(served.sampling->describe()) : ojson(nullptr)},
           {"state", state},
           {"rates", {{"decode_tok_s", t.decode_tok_s},
@@ -367,7 +358,7 @@ plan::FitRoom fit_room(const Server& s) {
     const os::HostMemory mem = os::host_memory();
     plan::HostKeepProfile profile;
     profile.exec_working_set = plan::sample_exec_working_set(mem);
-    room.host = plan::ResidencyFitter::ple_host_room(mem, s.base.host_reserved, s.base.ram_reserve, profile);
+    room.host = plan::ple_host_room(mem, s.base.host_reserved, s.base.ram_reserve, profile);
   }
   // No model: the device's free memory less the planner's reserve, from NVML alone as snapshot_json reads it.
   uint64_t total = 0, used = 0;

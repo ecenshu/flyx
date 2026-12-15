@@ -40,10 +40,8 @@ struct RequestRecord {
   // A request that named its session (Request::session_key): the key's first 8 hex digits, and which slot it ran in.
   std::string session_key;
   enum class Keyed { kNone, kOwn, kAdopted, kOther } keyed = Keyed::kNone;  // PrefixCache::Choice::Keyed's
-  // The plan it ran on (Engine::PlanFacts): the plan epoch, resident experts a layer (-1: none known), its session's
-  // exact positions on the GPU and copies in host memory; and what its boundary decided (Engine::plan_boundary).
-  uint64_t plan_epoch = 0;
-  int plan_experts = -1, plan_device_positions = -1, plan_copies_host = -1;
+  // Placement and prefill width reported by Engine::plan_facts for this request.
+  int plan_device_positions = -1, plan_copies_host = -1;
   int plan_prefill_rows = -1;  // the rows a prefill pass of the request took at most
   std::string plan_note;
 };
@@ -71,7 +69,7 @@ struct ModelInfo {
   int wanted_ctx = 0;
   int kv_gpu_tokens = 0;          // K/V positions placed on the GPU (0..max_ctx)
   bool ctx_short = false;
-  uint64_t sessions_room = 0, host_budget = 0, ctx_need_more = 0;
+  uint64_t sessions_room = 0, host_budget = 0;
   plan::GpuHeld held;
 };
 
