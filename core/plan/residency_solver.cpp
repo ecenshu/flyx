@@ -1,10 +1,10 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 #include "core/plan/residency_solver.h"
+#include "core/plan/piece_fifo.h"
 #include "core/plan/prefill_equations.h"
 
 #include <algorithm>
 #include <cmath>
-#include <deque>
 #include <exception>
 #include <limits>
 #include <map>
@@ -999,25 +999,6 @@ double price_move_in_ms(const MoveInCost& cost, const PrefillStepSpeeds& speeds)
 
 namespace {
 
-// A pull piece and the staging copy holding the same bytes; StepExecutor consumes each key's copies in FIFO order.
-struct StagedPieceKey {
-  int object = 0;
-  int slice = 0;
-  uint64_t offset = 0;
-  uint64_t bytes = 0;
-  bool operator==(const StagedPieceKey&) const = default;
-};
-
-struct StagedPieceKeyHash {
-  size_t operator()(const StagedPieceKey& k) const noexcept {
-    uint64_t h = uint64_t(uint32_t(k.object)) * 0x9E3779B97F4A7C15ull;
-    for (const uint64_t v : {uint64_t(uint32_t(k.slice)), k.offset, k.bytes}) {
-      h ^= v + 0x9E3779B97F4A7C15ull + (h << 6) + (h >> 2);
-    }
-    return size_t(h);
-  }
-};
-
 // Payload bytes/ms of the three flows TransferLanes runs at once (0 = lane idle).
 struct FlowRates {
   double stage = 0.0;
@@ -1400,48 +1381,7 @@ PassTiming price_walk_pass(const ResourceManifest& manifest, const WalkPlan& pla
     const auto it = last_wb_by_other_object.find(object);
     return it == last_wb_by_other_object.end() ? -1 : it->second;
   };
-  // Unconsumed staging copies per piece key, oldest first, linked through staged_next[job id].
-  struct StagedFifo {
-    int head = -1;
-    int tail = -1;
-  };
-  // Each manifest object's piece keys chain from staged_first[object] through staged_keys (allocated at the first
-  // stage; an object's pieces are few); a map holds the keys of ids outside the manifest.
-  struct StagedKeyFifo {
-    int slice = 0;
-    uint64_t offset = 0;
-    uint64_t bytes = 0;
-    StagedFifo fifo;
-    int next = -1;
-  };
-  std::vector<int> staged_first;
-  std::vector<StagedKeyFifo> staged_keys;
-  std::unordered_map<StagedPieceKey, StagedFifo, StagedPieceKeyHash> staged_other;
-  // The FIFO of `p`'s key; nullptr when absent and !create.
-  auto staged_fifo = [&](const Piece& p, bool create) -> StagedFifo* {
-    if (p.object < 0 || size_t(p.object) >= manifest.objects.size()) {
-      if (create) return &staged_other[{p.object, p.slice, p.offset, p.bytes}];
-      const auto it = staged_other.find({p.object, p.slice, p.offset, p.bytes});
-      return it == staged_other.end() ? nullptr : &it->second;
-    }
-    if (staged_first.empty()) {
-      if (!create) return nullptr;
-      staged_first.assign(manifest.objects.size(), -1);
-      staged_keys.reserve(stage_pieces);
-    }
-    int* link = &staged_first[size_t(p.object)];
-    while (*link >= 0) {
-      StagedKeyFifo& k = staged_keys[size_t(*link)];
-      if (k.slice == p.slice && k.offset == p.offset && k.bytes == p.bytes) return &k.fifo;
-      link = &k.next;
-    }
-    if (!create) return nullptr;
-    *link = int(staged_keys.size());
-    staged_keys.push_back({p.slice, p.offset, p.bytes, StagedFifo{}, -1});
-    return &staged_keys.back().fifo;
-  };
-  std::vector<int> staged_next;
-  size_t staged_unconsumed = 0;  // staging copies no pull has read yet
+  PieceFifo staged(manifest);
   struct JobRange {
     int first = 0;
     int last = 0;  // exclusive
@@ -1464,11 +1404,7 @@ PassTiming price_walk_pass(const ResourceManifest& manifest, const WalkPlan& pla
       const int wb_job = last_wb_of(p.object);
       if (wb_job >= 0) lanes.wait_for(id, wb_job);
       out.stage_bytes_total += p.bytes;
-      if (staged_next.size() <= size_t(id)) staged_next.resize(size_t(id) + 1, -1);
-      StagedFifo& q = *staged_fifo(p, /*create=*/true);
-      (q.tail >= 0 ? staged_next[size_t(q.tail)] : q.head) = id;
-      q.tail = id;
-      ++staged_unconsumed;
+      staged.push(p, id);
     }
     r.last = lanes.size();
     return r;
@@ -1481,15 +1417,10 @@ PassTiming price_walk_pass(const ResourceManifest& manifest, const WalkPlan& pla
     for (const Piece& p : pieces) total_b += p.bytes;
     const int id = lanes.add(TransferLanes::kCopy, total_b, h2d_rate, issue_t, /*on_link=*/true);
     for (const Piece& p : pieces) {
-      if (staged_unconsumed == 0) break;  // nothing staged is left to read
+      if (staged.empty()) break;
       if (p.bytes == 0) continue;
-      StagedFifo* q = staged_fifo(p, /*create=*/false);
-      if (!q || q->head < 0) continue;
-      const int stage_id = q->head;
-      q->head = staged_next[size_t(stage_id)];
-      if (q->head < 0) q->tail = -1;
-      --staged_unconsumed;
-      lanes.wait_for(id, stage_id);
+      const int stage_id = staged.pop(p);
+      if (stage_id >= 0) lanes.wait_for(id, stage_id);
     }
     return id;
   };
@@ -1902,7 +1833,8 @@ std::string format_hand_plan_json(const HandPlan& plan, const std::string& descr
   return j.dump(2) + "\n";
 }
 
-std::vector<HandPlanShape> default_candidate_shapes(int request_rows, int min_rows, int max_sub_rows) {
+std::vector<HandPlanShape> default_candidate_shapes(int request_rows, int min_rows, int max_sub_rows,
+                                                    LayerSliceLimits slices) {
   std::vector<HandPlanShape> out;
   if (request_rows <= 0) return out;
   const int lo = std::max(1, std::min(min_rows, request_rows));
@@ -1919,25 +1851,20 @@ std::vector<HandPlanShape> default_candidate_shapes(int request_rows, int min_ro
   }
   if (widths.back() > lo) widths.push_back(lo);
 
+  const int64_t align = std::max(1, slices.alignment);
   for (int pr : widths) {
-    // 1. Single sub-batch per pass (pass_by_pass with pass_rows = pr), only when pr <= sub_cap.
-    if (pr <= sub_cap) {
-      HandPlanShape sh;
-      sh.rows = request_rows;
-      sh.pass_rows = (pr < request_rows) ? pr : 0;
-      sh.order = ManifestOrder::pass_by_pass;
-      sh.sub_rows = 0;
-      out.push_back(sh);
-    }
-    // 2. layer_by_layer sub-batches strictly narrower than pr and <= sub_cap.
-    for (int sr : widths) {
-      if (sr >= pr || sr > sub_cap) continue;
-      HandPlanShape sh;
-      sh.rows = request_rows;
-      sh.pass_rows = (pr < request_rows) ? pr : 0;
-      sh.order = ManifestOrder::layer_by_layer;
-      sh.sub_rows = sr;
-      out.push_back(sh);
+    const int pass = pr < request_rows ? pr : 0;
+    if (pr <= sub_cap) out.push_back({request_rows, ManifestOrder::pass_by_pass, 0, pass});
+
+    // Keep the narrowest aligned kernel that covers this pass within the slice limit.
+    // Rounding it up to the next power of two can force a second pass over all weights.
+    const int64_t min_width = slices.count > 0 ? ((pr - 1) / (align * slices.count) + 1) * align : 0;
+    if (min_width >= pr || min_width > sub_cap) continue;
+    for (int width : widths) {
+      if (width >= pr || width > sub_cap) continue;
+      const int sub = std::max(width, int(min_width));
+      out.push_back({request_rows, ManifestOrder::layer_by_layer, sub, pass});
+      if (sub == min_width) break;
     }
   }
   return out;
