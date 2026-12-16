@@ -1040,6 +1040,24 @@ bool Engine::load(const std::string& path, const EngineOptions& opt, std::string
   mo.fp4_inputs = device_.fp4_inputs != 0;
   model_ = interfaces::open_model(file_, mo, err);
   if (!model_) return false;
+  // A drafter the unified CUDA load has no ModelTree for: one AUTO chose (a companion `flyx pack` bundled or the Hub
+  // gave) is dropped, so the model loads without it; one the caller named is refused at the load's tree check.
+  interfaces::DrafterMode drafter_mode = interfaces::DrafterMode::kAuto;
+  if (backend_name_ == "cuda" && model_->drafters() > 0 && !model_->model_tree() &&
+      interfaces::parse_drafter_mode(opt_.drafter, &drafter_mode) && drafter_mode == interfaces::DrafterMode::kAuto) {
+    const std::string why = model_->model_tree_refusal();
+    interfaces::ModelOptions plain = mo;
+    plain.drafter = "none";
+    std::string plain_err;
+    if (auto without = interfaces::open_model(file_, plain, &plain_err); without && without->model_tree()) {
+      std::string names;
+      for (int d = 0; d < model_->drafters(); ++d) names += (d ? "+" : "") + std::string(model_->drafter_name(d));
+      const std::string note = "drafter " + names + " left out: the CUDA load has no ModelTree with it" +
+                               (why.empty() ? std::string() : " (" + why + ")") + "; naming it with --drafter refuses";
+      log::info("flyx: %s", note.c_str());
+      model_ = std::move(without);
+    }
+  }
   if (const char* note = model_->load_note()) log::info("flyx: %s", note);
   const bool strata = kv_method.kind == interfaces::KvMethodKind::kStrata;
   opt_.draft_trees = opt_.draft_trees || (!opt_.draft_trees_given && opt_.speculative &&
@@ -2182,9 +2200,12 @@ bool Engine::load_unified(const std::string& clean_backend_opts, int vdev_abi, i
   open_oo.vision_quant = vquant_abi;
   open_oo.draft_weights = dw_abi;
   const double t_skel0 = os::now_ms();
-  if (cuda && !model_->model_tree())
+  if (cuda && !model_->model_tree()) {
+    const std::string why = model_->model_tree_refusal();
     return fail_load("unified CUDA loading requires a ModelTree for " + file_.arch() +
+                     (why.empty() ? std::string() : " (" + why + ")") +
                      ". Use --backend cpu_ref for reference execution.");
+  }
   open_oo.round_rows = plan::expected_round_rows(*model_, opt_.speculative, opt_.width, opt_.adaptive);
   if (api_->open(&model_->desc(), &open_oo, &bm_) != 0) {
     const char* message = api_->last_error ? api_->last_error() : nullptr;
