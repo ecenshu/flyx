@@ -2694,6 +2694,7 @@ int seq_size_with_reuse(flyx_bmodel* m, const flyx_seq_layout* layout, flyx_seq_
   out->kv_cap = s.cap;
   out->rows_cap = s.rows_cap;
   out->wide_rows = m->wide_rows;
+  out->draft_ring_slots = s.dring.slots();
   out->paged = s.binds_paged_slots() ? 1 : 0;
   out->n_kv_home = target_kv_count(m);
   if (homes) {
@@ -3463,6 +3464,13 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
       if (ring > 0) {
         b.ring = positions = ring;
         s->dring.init(ring, dflash->window);
+        // Only the window, independent of the prefill width, reply length and number of checkpoints.
+        // Charge it to the session's pageable host budget, with no additional pinned allocation.
+        if (!s->capture_only && !k.fp8) {
+          const size_t row = size_mul(size_mul(k.nkv, k.hd), sizeof(kv16));
+          const size_t plane = size_mul(size_mul(k.layers, dflash->window), row);
+          s->draft_replay = static_cast<uint8_t*>(s->pageable_alloc_raw(size_mul(2, plane)));
+        }
         s->ring_snap_cap = std::min(s->ring_snap_cap, std::max(s->rows_cap, ring - dflash->window - dflash->block));
       }
     } else if (m->dspark_block >= 0 && k.draft && k.layers == 1 && m->opt.kernels.mtp_window > 0 &&
