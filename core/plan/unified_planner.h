@@ -280,7 +280,7 @@ uint64_t compute_plan_layout_hash(const interfaces::ResourceManifest& manifest, 
                                   const HandPlanShape& shape, int phase, uint32_t active_classes_mask,
                                   bool kv_indexed = false);
 
-// Result of competitive Ski-Rental evaluation for mid-decode expert residency rebalancing.
+// Price a proposed exchange on routes observed after choosing its experts.
 struct RebalanceEval {
   int added_experts = 0;
   int evicted_experts = 0;
@@ -288,20 +288,19 @@ struct RebalanceEval {
   uint64_t evicted_bytes = 0;
   double transfer_ms = 0.0;         // modeled transfers and mappings for this particular exchange
   double swap_cost_ms = 0.0;        // full cost including plan, bind and graph recapture
-  double saving_per_round_ms = 0.0; // expected cold-expert ms saved per decode round under updated heat
-  double cur_hit_rate = 0.0;        // expected routing hit rate of current active layout under updated heat
-  double new_hit_rate = 0.0;        // expected routing hit rate of candidate layout under updated heat
-  bool worth_swapping = false;      // 2-competitive Ski-Rental decision (pure physics, zero output oracle)
+  double validated_ms = 0.0;        // cumulative savings on disjoint observations since the last swap
+  double saving_per_round_ms = 0.0; // estimated cold-expert ms saved per round on held-out routes
+  double cur_hit_rate = 0.0;
+  double new_hit_rate = 0.0;
+  bool worth_swapping = false;
 };
 
-// Pure-math 2-competitive Ski-Rental check comparing current active resident experts against a freshly solved
-// candidate steady layout under updated per-expert heat.
 RebalanceEval evaluate_mid_decode_rebalance(
     const std::vector<LayerResidency2D>& cur_layers, const UnifiedPlan& cand_plan,
-    const ExpertHeatTable& heat, const HardwareSpeeds& speeds, const std::unordered_set<uint64_t>& pageable_keys,
+    const RouterHits& held_out, const HardwareSpeeds& speeds, const std::unordered_set<uint64_t>& pageable_keys,
     int64_t active_ctx,
     const EstimateWorkForStepFn& estimate_step_work, double elapsed_rounds, double remaining_rounds_cap,
-    double publish_overhead_ms = 0.0);
+    double publish_overhead_ms = 0.0, double previous_savings_ms = 0.0);
 
 uint64_t resident_key_hash(const std::unordered_set<uint64_t>& keys);
 
