@@ -2,6 +2,7 @@
 #include "core/exec/execution_loop.h"
 
 #include <algorithm>
+#include <cmath>
 #include <memory>
 #include <optional>
 #include <utility>
@@ -100,6 +101,8 @@ void UnifiedExecutionLoop::bind(const LoopContext& ctx, const interfaces::Sessio
   }
   decode_cadence_.configure(/*measured_event_overhead_ms=*/0.02, /*initial_round_ms=*/5.0);
   decode_round_counter_ = 0;
+  publish_overhead_ms_ = 0.0;
+  observed_swaps_ = 0;
 }
 
 PreparedStep UnifiedExecutionLoop::prepare_step(const plan::WorkBatch& work,
@@ -291,6 +294,14 @@ PreparedExecution UnifiedExecutionLoop::prepare_prefill_pass(const plan::WorkBat
   return ctx_.allocator->prepare(req);
 }
 
+void UnifiedExecutionLoop::observe_rebalance(double transfer_ms, const PreparedStep& step) {
+  if (!step.ok || step.allocated.already_active) return;
+  // Only the residual is reusable. The next exchange has its own byte counts and transfer rates.
+  const double extra = step.plan_ms + step.allocate_ms - transfer_ms;
+  if (!std::isfinite(extra)) return;
+  publish_overhead_ms_ += (extra - publish_overhead_ms_) / ++observed_swaps_;
+}
+
 plan::RebalanceEval UnifiedExecutionLoop::evaluate_mid_decode_rebalance(const plan::WorkBatch& work,
                                                                         const plan::ExpertHeatTable& preview_heat,
                                                                         double elapsed_rounds,
@@ -318,32 +329,12 @@ plan::RebalanceEval UnifiedExecutionLoop::evaluate_mid_decode_rebalance(const pl
   const plan::UnifiedPlan cand = ctx_.planner->solve_decode_layout(preq, post_ctx, /*use_cache=*/false);
   if (!cand.ok || cand.layout_hash == state.active_layout_hash) return ev;
 
-  const int dec_rows = std::max(1, 1 + work.round_width);
-  const int64_t alloc_ctx = std::max<int64_t>({post_ctx, work.max_ctx, 1});
-  const int64_t active_ctx = std::clamp<int64_t>(std::max<int64_t>(post_ctx, 1), 1, alloc_ctx);
-  interfaces::ManifestRequest mr;
-  mr.phase = interfaces::ManifestPhase::decode;
-  mr.order = interfaces::ManifestOrder::pass_by_pass;
-  mr.rows = dec_rows;
-  mr.pass_rows = dec_rows;
-  mr.round_rows = dec_rows;
-  mr.sub_rows = 0;
-  mr.context = alloc_ctx;
-  mr.pos_begin = (active_ctx < alloc_ctx) ? std::max<int64_t>(active_ctx - dec_rows, 1)
-                                          : std::max<int64_t>(alloc_ctx - dec_rows, 0);
-  mr.session_id = work.session_id;
-  mr.kv_fp8 = work.kv_fp8;
-  mr.kv_draft = work.kv_draft;
-  mr.kv_indexed = cand.kv_indexed;
-  mr.speculation = work.speculation;
-  mr.expert_group = work.expert_group_size > 0 ? work.expert_group_size : 8;
-  mr.kv_geometry = bound_model_.session.kv_geometry;  // the round's caches as the session has them
-  const interfaces::ResourceManifest manifest = build_manifest(mr);
-  if (manifest.objects.empty()) return ev;
-
-  return plan::evaluate_mid_decode_rebalance(state.current_layers, cand, manifest, preview_heat, *ctx_.speeds,
-                                             state.fixed_host_pageable_keys, dec_rows, active_ctx,
-                                             ctx_.estimate_step_work, elapsed_rounds, remaining_rounds_cap);
+  // The solved layout owns its manifest, including the actual index mode and session binding.
+  const int64_t active_ctx = std::max<int64_t>(post_ctx, 1);
+  return plan::evaluate_mid_decode_rebalance(state.current_layers, cand, preview_heat, *ctx_.speeds,
+                                             state.fixed_host_pageable_keys, active_ctx,
+                                             ctx_.estimate_step_work, elapsed_rounds, remaining_rounds_cap,
+                                             publish_overhead_ms_);
 }
 
 bool UnifiedExecutionLoop::sample_decode_round(double round_ms) {
