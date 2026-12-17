@@ -166,6 +166,12 @@ ROUND_DEFAULTS = {"warps": 8, "staged": 0, "parts": 1}  # a block of 8 warps; th
 WARPS_TYPES = frozenset({"IQ4_XS", "Q4_K", "Q5_K", "Q6_K"})
 WARPS8_TYPES = frozenset({"IQ4_XS", "Q4_K", "Q5_K"})
 ROUND_ROWS = (1, 2, 4, 8, 12, 16)  # the rows a dp4a round kernel holds; a round runs the fewest that take its rows
+# The most rows of a round whose stack of runs of different types goes in one launch (gemm_blocks_round.cu
+# stack_cfg; kRoundStackRows): only those rounds' configurations are compiled with a stack's runs after the first.
+# Qwen3.8-27B UD-IQ3_XXS on an RTX 5070 Ti (stacks=0 against the default, 4 runs each way): 1 row +0.6%, 2 rows
+# +0.7% decode with the stack, 4 and 8 rows none (the side stream takes the narrow runs as well); the stacks of
+# rounds of 3 to 16 rows were 55 of the 70 MB (uncompressed, sm_80/89/120) of the stack kernels' code.
+ROUND_STACK_ROWS = 2
 
 
 def round_key(d: dict) -> tuple:
@@ -942,17 +948,51 @@ def table_arch(path: str, table: dict) -> int:
     return int(m.group(1)) if m else 0
 
 
-ARCH_BUCKETS = (80, 86, 89, 90, 100, 120, 0)  # 0: union of all tables + defaults
+ARCH_BUCKETS = (80, 86, 89, 90, 100, 120, 0)  # 0: any (the union of the built cubins' buckets)
+TABLE_ARCHS = (80, 86, 89, 90, 100, 120)  # the compute capabilities a table may belong to (table_arch)
 
 
-def compute_reachability(c: Compiled, skus, sku_archs, rules, families):
+def parse_built_archs(text: str | None):
+    """FLYX_CUDA_ARCHS ("80-real;89-real;120-real", "120a-real", "86") -> the compute capabilities the build compiles
+    device code for, or None: unknown (none given, or a name such as all-major), every table's configurations."""
+    built = set()
+    for item in re.split(r"[;,\s]+", (text or "").strip()):
+        if not item:
+            continue
+        m = re.fullmatch(r"(\d+)[af]?(?:-(?:real|virtual))?", item)
+        if not m:
+            return None
+        built.add(int(m.group(1)))
+    return frozenset(built) or None
+
+
+def bucket_accepts(built):
+    """{bucket: the compute capabilities whose tables (0: the defaults and a table of no architecture) its cubin runs}.
+
+    A cubin runs its own architecture's tables.  sm_80's also runs sm_86's (the GGML block kernels build no sm_86
+    cubin beside sm_80's: CUDA minor-version binary compatibility) and sm_89's where the build has no sm_89 cubin of
+    its own (a device takes the cubin of its own architecture where there is one).  Any: the union of the built
+    cubins' buckets; every table where the build's architectures are unknown or include one with no bucket of its
+    own (whose device code is compiled as the any bucket's)."""
+    accept = {cc: {cc, 0} for cc in TABLE_ARCHS}
+    accept[80] |= {86} if built is not None and 89 in built else {86, 89}
+    if built is None or any(cc not in accept for cc in built):
+        accept[0] = None  # every table
+    else:
+        accept[0] = set().union(*(accept[cc] for cc in built))
+    return accept
+
+
+def compute_reachability(c: Compiled, skus, sku_archs, rules, families, built=None):
     """Exact first-match reachable kernel bitmasks per compute-capability bucket (for pruned release builds).
 
-    Bucket 80 includes sm_80, sm_86 and sm_89 tables because an sm_80 cubin serves all three via CUDA minor-version
-    binary compatibility. Every bucket includes the defaults (-1) so tuning=defaults never hits an uncompiled kernel.
+    A bucket's masks are the configurations the tables its cubin runs reach (bucket_accepts; `built`: the compute
+    capabilities the build compiles, parse_built_archs).  Every bucket includes the defaults (-1) so tuning=defaults
+    never hits an uncompiled kernel.
     """
     fam_by_sku = {sku: fam for sku, fam in families}
     defaults = fam_by_sku[-1]
+    accepts = bucket_accepts(built)
 
     def resolve(sid, family):
         s = sid
@@ -963,10 +1003,8 @@ def compute_reachability(c: Compiled, skus, sku_archs, rules, families):
         return defaults[family]
 
     def skus_for_bucket(bucket):
-        if bucket == 0:
-            return list(range(len(skus))) + [-1]
-        accept = {80, 86, 89, 0} if bucket == 80 else {bucket, 0}
-        return [sid for sid, cc in enumerate(sku_archs) if cc in accept] + [-1]
+        accept = accepts[bucket]
+        return [sid for sid, cc in enumerate(sku_archs) if accept is None or cc in accept] + [-1]
 
     dt_idx = {dt: i for i, dt in enumerate(GGML_TYPES)}
     n_b, n_dt = len(ARCH_BUCKETS), len(GGML_TYPES)
@@ -1039,7 +1077,8 @@ def compute_reachability(c: Compiled, skus, sku_archs, rules, families):
                             if (not types or dt in types) and lo <= rows <= hi and n <= nmax:
                                 blocks_q8[bi][di] |= 1 << cfg
                                 break
-        # blocks_round (exact first-match, plus GLU at rows == 1 & N >= 128 and stack at 2048 < N <= 65536 with S != 2)
+        # blocks_round (exact first-match, plus GLU at rows == 1 & N >= 128 and stack at 2048 < N <= 65536 with S != 2
+        # in rounds of at most ROUND_STACK_ROWS rows)
         for sid in bskus:
             rr = resolve(sid, "blocks_round")
             ns = sorted({1, 128, 2049, 65536, INF} | {v for _, _, _, nmin, nmax, _, _ in rr for v in (nmin + 1, nmax, nmax + 1) if v <= INF})
@@ -1052,7 +1091,7 @@ def compute_reachability(c: Compiled, skus, sku_archs, rules, families):
                                 if eng == 0:
                                     round_dp4a[bi][di] |= 1 << cfg
                                     r_cfg, _, _, _, s_cfg, p_cfg = c.rounds[cfg]
-                                    if 2048 < n <= 65536 and s_cfg != 2:
+                                    if 2048 < n <= 65536 and s_cfg != 2 and rows <= ROUND_STACK_ROWS:
                                         round_stack[bi][di] |= 1 << cfg
                                     if rows == 1 and n >= 128 and s_cfg != 2 and p_cfg == 1 and r_cfg <= 4:
                                         round_glu[bi][di] |= 1 << cfg
@@ -1094,8 +1133,9 @@ def compute_reachability(c: Compiled, skus, sku_archs, rules, families):
 
 def emit(c: Compiled, skus, rules, families, archs=(), flash_gqa=(), strata_placement=(), sku_archs=None,
          expert_prefill=(), attention_rows=(), flash_gqa_split=(), gdn=(), blocks_decode_once=(),
-         prefill_shapes=None, gdn_round=()) -> str:
-    """families: (sku, {family: rules}), the skus' first, the defaults (sku -1) last; archs: (cc, sku)."""
+         prefill_shapes=None, gdn_round=(), built=None) -> str:
+    """families: (sku, {family: rules}), the skus' first, the defaults (sku -1) last; archs: (cc, sku); built: the
+    compute capabilities the build compiles device code for (parse_built_archs; None: unknown)."""
     out = ["// Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0",
            "// Generated by tools/codegen/gen_gemm_tables.py from backends/cuda/variants: do not edit.", "#pragma once", "",
            '#include "flyx/backend_abi.h"', ""]
@@ -1264,7 +1304,8 @@ def emit(c: Compiled, skus, rules, families, archs=(), flash_gqa=(), strata_plac
                [(sku, *r) for sku, r in rows_of("q8_0_pass")], count="kQ8_0PassCount")
     if sku_archs is None:
         sku_archs = [0] * len(skus)
-    reach = compute_reachability(c, skus, sku_archs, rules, families)
+    reach = compute_reachability(c, skus, sku_archs, rules, families, built)
+    accepts = bucket_accepts(built)
     n_buckets = len(ARCH_BUCKETS)
     any_bucket = ARCH_BUCKETS.index(0)
     bucket_doc = " ".join(f"{i}:{'any' if cc == 0 else ('80(8x)' if cc == 80 else cc)}"
@@ -1273,7 +1314,7 @@ def emit(c: Compiled, skus, rules, families, archs=(), flash_gqa=(), strata_plac
     out.append("// Per-SKU compute capability (0: any) and exact first-match reachable kernel bitmasks per arch bucket.")
     out.append("inline constexpr int kSkuArch[] = {" + (", ".join(str(a) for a in sku_archs) or "0") + "};")
     out.append(f"inline constexpr int kArchBucketCount = {n_buckets};  // {bucket_doc}")
-    out.append(f"inline constexpr int kArchBucketAny = {any_bucket};")
+    out.append(f"inline constexpr int kArchBucketAny = {any_bucket};  // the union of the built cubins' (bucket_runs)")
     out.append("#ifdef __CUDACC__")
     out.append("#define FLYX_TABLES_HD __host__ __device__")
     out.append("#else")
@@ -1281,6 +1322,18 @@ def emit(c: Compiled, skus, rules, families, archs=(), flash_gqa=(), strata_plac
     out.append("#endif")
     out.append("FLYX_TABLES_HD constexpr int arch_bucket(int cc) {")
     out.append(f"  return {bucket_expr};")
+    out.append("}")
+    out.append("// Whether the cubin of arch bucket b runs the tables of compute capability cc (0: the defaults and a table of")
+    out.append("// no architecture): the tables its kReach* masks were worked out from (gen_gemm_tables.py bucket_accepts;")
+    out.append(f"// the build's architectures: {', '.join(f'sm_{cc}' for cc in sorted(built)) if built else 'unknown, every table'}).")
+    out.append("FLYX_TABLES_HD constexpr bool bucket_runs(int b, int cc) {")
+    out.append("  switch (b) {")
+    for i, cc in enumerate(ARCH_BUCKETS):
+        accept = accepts[cc]
+        cond = "true" if accept is None else " || ".join(f"cc == {a}" for a in sorted(accept))
+        out.append(f"    case {i}: return {cond};")
+    out.append("    default: return false;")
+    out.append("  }")
     out.append("}")
     out.append("FLYX_TABLES_HD constexpr int ggml_type_index(int dtype) {")
     out.append("  switch (dtype) {")
@@ -1295,6 +1348,8 @@ def emit(c: Compiled, skus, rules, families, archs=(), flash_gqa=(), strata_plac
             out.append("    {" + ", ".join(f"{v:#x}u" for v in row) + "},")
         out.append("};")
     emit_mat("kReachRoundDp4a", reach["round_dp4a"])
+    out.append(f"// The most rows of a round whose stack of runs goes in one launch (ROUND_STACK_ROWS; kReachRoundStack's).")
+    out.append(f"inline constexpr int kRoundStackRows = {ROUND_STACK_ROWS};")
     emit_mat("kReachRoundStack", reach["round_stack"])
     emit_mat("kReachRoundGlu", reach["round_glu"])
     emit_mat("kReachRoundTc", reach["round_tc"])  # bits: 0:mma8 1:mma16 2:cols8 3:split8 4:split16 5:split_cols8 6:warps8 7:warps16 8:split1_8 9:split1_16 10:warps8_8 11:warps8_16
@@ -1373,8 +1428,11 @@ def main(argv=None) -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--candidates", required=True)
     ap.add_argument("--out", required=True)
+    ap.add_argument("--archs", default=None,
+                    help="the CUDA architectures the build compiles (FLYX_CUDA_ARCHS); omitted: every table's kernels")
     ap.add_argument("tables", nargs="*")
     a = ap.parse_args(argv)
+    built = parse_built_archs(a.archs)
     cand = _load_toml(a.candidates)
     c = Compiled(cand, a.candidates)
     defaults = family_rules(cand["defaults"], f"{a.candidates} [defaults]", c, every=True)
@@ -1464,7 +1522,7 @@ def main(argv=None) -> int:
 
     os.makedirs(os.path.dirname(os.path.abspath(a.out)), exist_ok=True)
     text = emit(c, skus, rules, families, archs, flash_gqa, strata_placement, sku_archs, expert_prefill,
-                attention_rows, flash_gqa_split, gdn, blocks_decode_once, prefill_shapes, gdn_round)
+                attention_rows, flash_gqa_split, gdn, blocks_decode_once, prefill_shapes, gdn_round, built)
     existing = None
     if os.path.exists(a.out):
         with open(a.out, encoding="utf-8") as f:
