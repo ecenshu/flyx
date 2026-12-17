@@ -25,6 +25,7 @@
 #include <vector>
 
 #include "backends/cuda/kernels/common/launch.h"
+#include "backends/cuda/kernels/gdn_prefill_fast.cuh"
 #include "backends/cuda/kernels/gemm_blocks_impl.cuh"
 #include "backends/cuda/variants/prefill_shapes.h"
 #include "flyx/gemm_tables.inc"
@@ -552,7 +553,7 @@ void gemm_blocks_staged(const BlockMat& W, int K, float* y, int ldy, int rows, b
   // its 4K-, 16K- and 64K-token prompts 4%, 3% and 2% longer (RTX PRO 6000).
   // The GPU table may keep a shape's passes on these tiles where the TMA kernel would run them (q8_0_tiles).
   if (rows > 16 && W.q8 && gemm_q8_0_pass_takes(tuning, W, K, rows) &&
-      (bias || q8_0_tiles(tuning, W.rows, K, rows) ||
+      (bias || (q8_0_tiles(tuning, W.rows, K, rows) && (rows < 512 || L.round_rows)) ||
        !(opts(L).q8_tma && K % kWindow == 0 && gemm_q8_0_tma_supported())))
     return gemm_q8_0_pass(W, K, y, ldy, rows, accumulate, L, -1, 0, bias);
   if (rows > 16 && W.q8 && gemm_blocks_decode_once_takes(tuning, W, K, rows, L.scratch))
@@ -563,6 +564,27 @@ void gemm_blocks_staged(const BlockMat& W, int K, float* y, int ldy, int rows, b
   else if (W.q8) gemm_blocks_round_q8(W, K, y, ldy, rows, accumulate, L);
   else if (!ops.skinny(default_config(tuning, W.rows, rows), W, K, y, ldy, rows, accumulate, L)) unfit(W.rows, rows);
   if (bias) add_bias(y, ldy, bias, rows, W.rows, L.st);
+}
+
+// A Q8_0 pass's sums rounded to bf16 as option q8_tma's kernel stores them (a gated delta net's in-projection in a
+// prefill pass, gdn_layer): every route above gives a Q8_0 pass of 8-bit inputs the same float32 sums
+// (k_gemm_blocks_q8's at the shape's runs, gemm_blocks_q8_runs), so this is gemm_blocks_staged then round_rows_bf16,
+// without the float32 rows' bytes.
+bool gemm_blocks_q8_0_bf16_takes(const BlockMat& W, int K, int rows, const Launch& L) {
+  if (rows <= 16 || W.dtype != FLYX_DT_GGML_Q8_0 || !W.q8 || !W.data || !W.scales || W.rows < 1 || K % kWindow != 0 ||
+      !L.scratch || !opts(L).q8_tma || !gemm_q8_0_tma_supported())
+    return false;
+  const Scratch& sc = *L.scratch;
+  const auto aligned = [](const void* v, uintptr_t mask) { return v && (reinterpret_cast<uintptr_t>(v) & mask) == 0; };
+  return aligned(sc.q8, 15) && aligned(sc.q8_scale, 15) && aligned(W.data, 15) && aligned(W.scales, 7);
+}
+
+bool gemm_blocks_staged_q8_0_bf16(const BlockMat& W, int K, bf16* y16, int ld_y, int rows, const Launch& L) {
+  if (!y16 || !gemm_blocks_q8_0_bf16_takes(W, K, rows, L)) return false;
+  const Scratch& sc = scratch(L);
+  if (try_gemm_i8_row_tma<true>(sc, W, K, nullptr, y16, ld_y, rows, false, L)) return true;
+  return gemm_q8_0_tma_bf16(sc.q8, sc.q8_scale, W.data, W.scales, y16, ld_y, rows, W.rows, K,
+                            gemm_blocks_q8_runs(opts(L).tuning, W.rows, K), L.st);
 }
 
 // The runs in launches: alone, or two or three neighbours in one where a round's launch takes them.  The fewest
@@ -699,8 +721,42 @@ const BlocksConfig kBlocksConfigs[] = {
 };
 const int kBlocksConfigCount = FLYX_BLOCKS_SKINNY_COUNT;
 
+namespace {
+// Wave 13C: direct float32 -> per-row INT8 quantization into Scratch (sc.q8 + sc.row_scale) + Q8_0 weight repack into
+// unused Scratch tail + gemm_i8_row_tma, bypassing k_stage_q8 and i8_row_repack_a_q8_0 on non-staged prefill GEMMs
+// (QSA out_proj, shared expert down, etc.).  Returns false (nothing launched) if shapes, alignment or scratch don't fit.
+bool try_gemm_i8_row_tma_f32(const float* x, int ldx, const BlockMat& W, int K, float* y, int ldy, int rows,
+                             bool accumulate, const Launch& L) {
+  if (W.dtype != FLYX_DT_GGML_Q8_0 || !W.q8 || rows < 512 || L.round_rows || ldx != K || !opts(L).q8_tma ||
+      opts(L).act_group > 32 || opts(L).act_fp4 != 0 || !gemm_i8_row_tma_supported())
+    return false;
+  if (K < 64 || (K & 63) != 0 || K > 131008 || W.rows < 1 || ldy < W.rows || !x || !y || !W.data || !W.scales ||
+      (reinterpret_cast<uintptr_t>(x) & 15u) != 0 || (reinterpret_cast<uintptr_t>(W.data) & 15u) != 0)
+    return false;
+  const Scratch& sc = scratch(L);
+  const size_t live_a = size_t(rows) * size_t(K);
+  if (!sc.q8 || !sc.row_scale || !sc.q8_scale || !sc.run_sums || sc.abuf_cap < live_a ||
+      (reinterpret_cast<uintptr_t>(sc.q8) & 15u) != 0)
+    return false;
+  auto up256 = [](size_t v) { return (v + 255) & ~size_t(255); };
+  const size_t need_w = up256(size_t(W.rows) * size_t(K));
+  const size_t need_ws = up256(size_t(W.rows) * sizeof(float));
+  // q8_scale is unused on this direct per-row path, so everything from sc.q8_scale to the end of run_sums/glu is free.
+  const uintptr_t tail_lo = up256(reinterpret_cast<uintptr_t>(sc.q8_scale));
+  uintptr_t tail_hi = reinterpret_cast<uintptr_t>(sc.run_sums) + (sc.abuf_cap / 16) * sizeof(float);
+  if (sc.glu) tail_hi = std::max(tail_hi, reinterpret_cast<uintptr_t>(sc.glu) + sc.glu_cap * sizeof(bf16));
+  if (tail_hi <= tail_lo || tail_hi - tail_lo < need_w + need_ws) return false;
+  auto* w_row = reinterpret_cast<int8_t*>(tail_lo);
+  auto* w_rs = reinterpret_cast<float*>(tail_lo + need_w);
+  if (!i8_row_quant_f32(x, rows, K, sc.q8, sc.row_scale, L.st)) return false;
+  if (!i8_row_repack_w_q8_0(W.data, W.scales, W.rows, K, w_row, w_rs, L.st)) return false;
+  return gemm_i8_row_tma(sc.q8, sc.row_scale, w_row, w_rs, W.rows, K, y, ldy, rows, accumulate, L.st);
+}
+}  // namespace
+
 void gemm_blocks(const float* x, int ldx, const BlockMat& W, int K, float* y, int ldy, int rows, bool accumulate,
                  const Launch& L) {
+  if (try_gemm_i8_row_tma_f32(x, ldx, W, K, y, ldy, rows, accumulate, L)) return;
   blocks_stage(x, ldx, K, rows, L, W.q8);
   gemm_blocks_staged(W, K, y, ldy, rows, accumulate, L);
 }

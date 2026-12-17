@@ -7,6 +7,7 @@
 #include <stdexcept>
 #include "backends/cuda/kernels/common/device.cuh"
 #include "backends/cuda/kernels/common/launch.h"
+#include "backends/cuda/kernels/gdn_prefill_fast.cuh"
 #include "backends/cuda/kernels/kernels.cuh"
 #include "backends/cuda/variants/gdn_tuning.h"
 #include <type_traits>
@@ -99,7 +100,18 @@ struct GdnConvStream {
       for (int j = 0; j < ck - 1; ++j) w[j] = w_cur[size_t(j) * C + c];
     }
   }
+  template <bool FAST_SILU = false>
   __device__ __forceinline__ float step(float x, int ck) {
+    auto act = [](float a) {
+      if constexpr (FAST_SILU) {
+        float e, r;
+        asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(e) : "f"(-a * 1.4426950408889634f));
+        asm("rcp.approx.ftz.f32 %0, %1;" : "=f"(r) : "f"(1.f + e));
+        return a * r;
+      } else {
+        return silu(a);
+      }
+    };
     if constexpr (CK > 0) {
       float acc = __fmul_rn(x, cw[CK - 1]);
 #pragma unroll
@@ -107,13 +119,13 @@ struct GdnConvStream {
 #pragma unroll
       for (int j = 0; j < CK - 2; ++j) w[j] = w[j + 1];
       if constexpr (CK > 1) w[CK - 2] = x;
-      return silu(acc);
+      return act(acc);
     } else {
       float acc = __fmul_rn(x, cw[ck - 1]);
       for (int j = 0; j < ck - 1; ++j) acc = __fmaf_rn(w[j], cw[j], acc);
       for (int j = 0; j < ck - 2; ++j) w[j] = w[j + 1];
       if (ck > 1) w[ck - 2] = x;
-      return silu(acc);
+      return act(acc);
     }
   }
   __device__ __forceinline__ void store_window(float* w_out, int C, int ck, int c) const {
@@ -355,14 +367,17 @@ __global__ void k_gdn_prep(GdnBufs bufs, int bufs_sel, const TIn* b, const TIn* 
 // block 128: blocks < nk take a key head's q and k channels (thread i: dim i), the next ceil(vd / 128) the value
 // channels, the last beta and g; each over rows [r0, r0 + r_step).
 // 8 blocks an SM (64 registers) for ck = 4, 6 (80) for the generic instance (its runtime-indexed windows): no spills
-// either way (sm_120, CUDA 13.0); 8 blocks spill the generic one.
-template <int CK, class TIn = float>
+// either way (sm_120, CUDA 13.0); 8 blocks spill the generic one.  OUT16 (gdn_conv_prep_out16): q and k stored as bf16
+// (the float32 values rounded to nearest, as gdn_chunk's products round them) in the first half of their regions.
+// V16 (gdn_conv_prep_all16, with OUT16): v stored so too, [rows][nv dv] bf16 in the first half of its region.
+template <int CK, class TIn = float, bool OUT16 = false, bool V16 = false>
 __global__ void __launch_bounds__(128, CK > 0 ? 8 : 6)
     k_gdn_conv_prep(const TIn* __restrict__ mixed, int ld_mixed, const TIn* __restrict__ b, const TIn* __restrict__ a,
                     int ld_ba, const float* __restrict__ conv_w, float* __restrict__ win, size_t win_stride,
                     int win_sel, int win_out_sel, GdnBufs bufs, int bufs_sel, const float* __restrict__ A_log,
                     const float* __restrict__ dt_bias, const DevParams* P, int rows, int r_step, int snap_sel,
                     int snap_row) {
+  static_assert(OUT16 || !V16, "bf16 v is written beside bf16 q and k only");
   pdl_trigger();
   constexpr int kPipe = 4;  // rows whose inputs load together
   const GdnDims d = bufs.d;
@@ -390,7 +405,8 @@ __global__ void __launch_bounds__(128, CK > 0 ? 8 : 6)
     GdnConvStream<CK> st;
     gdn_conv_start(st, mixed, ld_mixed, conv_w, w, C, ck, c, r0);
     if (snap_local == 0) st.store_window(ws, C, ck, c);
-    float* out = B + bufs.o_v() + size_t(r0) * vd + v;
+    using VOut = std::conditional_t<V16, bf16, float>;
+    VOut* out = reinterpret_cast<VOut*>(B + bufs.o_v()) + size_t(r0) * vd + v;
     float xv[kPipe];
 #pragma unroll
     for (int k = 0; k < kPipe; ++k)
@@ -404,7 +420,8 @@ __global__ void __launch_bounds__(128, CK > 0 ? 8 : 6)
       for (int k = 0; k < kPipe; ++k) {
         const int r = rb + k;
         if (r < n) {
-          out[size_t(r) * vd] = st.step(xv[k], ck);
+          if constexpr (V16) out[size_t(r) * vd] = __float2bfloat16_rn(st.template step<true>(xv[k], ck));
+          else out[size_t(r) * vd] = st.step(xv[k], ck);
           if (r + 1 == snap_local) st.store_window(ws, C, ck, c);
         }
       }
@@ -431,8 +448,9 @@ __global__ void __launch_bounds__(128, CK > 0 ? 8 : 6)
       sk_st.store_window(ws, C, ck, ckey);
     }
   }
-  float* qn = bufs.qn_ptr(B) + size_t(r0) * kd + cq;
-  float* kn = B + bufs.o_kn() + size_t(r0) * kd + cq;
+  using TOut = std::conditional_t<OUT16, bf16, float>;
+  TOut* qn = reinterpret_cast<TOut*>(bufs.qn_ptr(B)) + size_t(r0) * kd + cq;
+  TOut* kn = reinterpret_cast<TOut*>(B + bufs.o_kn()) + size_t(r0) * kd + cq;
   float xq[kPipe] = {}, xk[kPipe] = {};
 #pragma unroll
   for (int k = 0; k < kPipe; ++k)
@@ -455,8 +473,8 @@ __global__ void __launch_bounds__(128, CK > 0 ? 8 : 6)
       if (r < n) {
         float q = 0.f, kv = 0.f;
         if (dim) {
-          q = sq_st.step(xq[k], ck);
-          kv = sk_st.step(xk[k], ck);
+          q = sq_st.template step<V16>(xq[k], ck);
+          kv = sk_st.template step<V16>(xk[k], ck);
           if (r + 1 == snap_local) {
             sq_st.store_window(ws, C, ck, cq);
             sk_st.store_window(ws, C, ck, ckey);
@@ -476,8 +494,14 @@ __global__ void __launch_bounds__(128, CK > 0 ? 8 : 6)
       if (dim && r < n) {
         const float iq = rsqrtf(((sq[sb][k][0] + sq[sb][k][2]) + (sq[sb][k][1] + sq[sb][k][3])) + 1e-6f);
         const float ik = rsqrtf(((sk[sb][k][0] + sk[sb][k][2]) + (sk[sb][k][1] + sk[sb][k][3])) + 1e-6f);
-        qn[size_t(r) * kd] = xq[k] * iq * inv_sq_dk;
-        kn[size_t(r) * kd] = xk[k] * ik;
+        const float qv = xq[k] * iq * inv_sq_dk, kv = xk[k] * ik;
+        if constexpr (OUT16) {
+          qn[size_t(r) * kd] = __float2bfloat16_rn(qv);
+          kn[size_t(r) * kd] = __float2bfloat16_rn(kv);
+        } else {
+          qn[size_t(r) * kd] = qv;
+          kn[size_t(r) * kd] = kv;
+        }
       }
     }
 #pragma unroll
@@ -863,6 +887,141 @@ __global__ void k_gdn_gated_norm(const float* o, const TZ* z, int ld_z, const fl
 // with the same shuffles, which for values in lanes 0..3 (zeros above) is this.
 __device__ __forceinline__ float block4_sum(const float (&w)[4]) { return (w[0] + w[2]) + (w[1] + w[3]); }
 
+// k_gdn_gated_norm on bf16 o ([rows][nv dv], gdn_chunk_in16_out16's), one warp a (row, head) and no barrier: lane l
+// holds values l + 32 u (u < dv / 32), the values thread l + 32 u of k_gdn_gated_norm holds, so each u's warp_sum is
+// that kernel's warp u's sum and block4_sum (zeros past dv / 32, which add nothing) its block_sum's order of the
+// warps: on the converted o values, the float32 kernel's bits (the same inv, products and put_q8 groups).  Four warps a
+// block, warp w the pair 4 blockIdx.x + w in row-major (row, head) order, so a block's warps read adjacent heads.
+template <int U>
+__global__ void __launch_bounds__(128)
+    k_gdn_gated_norm_o16(const bf16* __restrict__ o, const bf16* __restrict__ z, int ld_z, const float* __restrict__ w,
+                         float eps, Out y, int nv, int dv, int rows, bool sigmoid_output) {
+  pdl_trigger();
+  const int lane = threadIdx.x & 31;
+  const int pair = int(blockIdx.x) * 4 + int(threadIdx.x >> 5);
+  if (pair >= rows * nv) return;  // whole warps: every lane of a live warp reaches the shuffles below
+  const int r = pair / nv, h = pair - r * nv;
+  const size_t at = size_t(r) * nv * dv + size_t(h) * dv + lane;
+  const size_t zat = size_t(r) * ld_z + size_t(h) * dv + lane;
+  float v[U], zv[U], wj[U];
+#pragma unroll
+  for (int u = 0; u < U; ++u) {
+    v[u] = __bfloat162float(o[at + 32 * u]);
+    zv[u] = __bfloat162float(z[zat + 32 * u]);
+    wj[u] = w[lane + 32 * u];
+  }
+  float part[4] = {0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+  for (int u = 0; u < U; ++u) part[u] = warp_sum(__fmul_rn(v[u], v[u]));
+  const float inv = rsqrtf(block4_sum(part) / dv + eps);
+#pragma unroll
+  for (int u = 0; u < U; ++u) {
+    float e, rcp_e;
+    asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(e) : "f"(-zv[u] * 1.4426950408889634f));
+    asm("rcp.approx.ftz.f32 %0, %1;" : "=f"(rcp_e) : "f"(1.f + e));
+    const float sz = sigmoid_output ? rcp_e : zv[u] * rcp_e;
+    const float val = v[u] * inv * wj[u] * sz;
+    if (y.q8 && !y.q8_sums) {
+      float m = fabsf(val);
+#pragma unroll
+      for (int s = 16; s; s >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, s));
+      const float dg = q8_scale_of(m);
+      const float rcp_d = (dg > 0.f && dg <= 3.402823466e38f) ? __frcp_rn(dg) : 0.f;
+      bool ok = rcp_d > 0.f;
+      int qi = q8_of_rcp(val, rcp_d, ok);
+      if (!ok) qi = q8_of(val, dg);
+      const int grp = (h * dv + 32 * u) >> 5;
+      y.q8[size_t(r) * y.q8_k + 32 * grp + lane] = int8_t(qi);
+      if (!lane) y.q8_d[size_t(r) * (y.q8_k / 32) + grp] = dg;
+    } else if (y.q8) {
+      put_q8<false, true>(y, r, (h * dv + 32 * u) >> 5, val);
+    } else {
+      put<true>(y, at + 32 * u, at + 32 * u, val);
+    }
+  }
+}
+
+// k_gdn_gated_norm_o16 for a prefill pass's rows with the per-row INT8 input the per-row TMA GEMMs read: one CTA a
+// row (16 warps, 512 threads), a warp a head h = warp + 16 hp of up to MAX_HPW (2 for nv <= 32, 4 to 64), the head's
+// U = dv / 32 values a lane as k_gdn_gated_norm_o16 computes them, then one scale a row (q8_scale_of of the largest
+// |val| across nv * dv, row_scale[r]) and the int8 codes q8_of_rcp (q8_of where ok clears) in q8_out [rows][nv * dv]
+// (no q8_scale).  The weights w[j] are static: loaded once with __ldg before pdl_wait; o and z come from the kernel
+// before it.
+template <int U, int MAX_HPW>
+__global__ void __launch_bounds__(512, 2)
+    k_gdn_gated_norm_o16_row_i8(const bf16* o, const bf16* z, int ld_z, const float* w, float eps, int nv, int dv,
+                                bool sigmoid_output, int8_t* q8_out, float* row_scale) {
+  pdl_trigger();
+  const int r = int(blockIdx.x), warp = int(threadIdx.x >> 5), lane = int(threadIdx.x & 31);
+  float wj[U];
+#pragma unroll
+  for (int u = 0; u < U; ++u) wj[u] = __ldg(w + lane + 32 * u);
+  pdl_wait();
+
+  float val[MAX_HPW][U];
+  float rmax = 0.f;
+#pragma unroll
+  for (int hp = 0; hp < MAX_HPW; ++hp) {
+    const int h = warp + 16 * hp;
+    if (h < nv) {
+      const size_t at = size_t(r) * nv * dv + size_t(h) * dv + lane;
+      const size_t zat = size_t(r) * ld_z + size_t(h) * dv + lane;
+      float v[U], zv[U];
+      float part[4] = {0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+      for (int u = 0; u < U; ++u) {
+        v[u] = __bfloat162float(o[at + 32 * u]);
+        zv[u] = __bfloat162float(z[zat + 32 * u]);
+      }
+#pragma unroll
+      for (int u = 0; u < U; ++u) part[u] = warp_sum(__fmul_rn(v[u], v[u]));
+      const float inv = rsqrtf(block4_sum(part) / dv + eps);
+#pragma unroll
+      for (int u = 0; u < U; ++u) {
+        float e, rcp_e;
+        asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(e) : "f"(-zv[u] * 1.4426950408889634f));
+        asm("rcp.approx.ftz.f32 %0, %1;" : "=f"(rcp_e) : "f"(1.f + e));
+        const float sz = sigmoid_output ? rcp_e : zv[u] * rcp_e;
+        const float yv = v[u] * inv * wj[u] * sz;
+        val[hp][u] = yv;
+        rmax = fmaxf(rmax, fabsf(yv));
+      }
+    }
+  }
+#pragma unroll
+  for (int s = 16; s; s >>= 1) rmax = fmaxf(rmax, __shfl_xor_sync(0xffffffffu, rmax, s));
+  __shared__ float sh[16];
+  if (lane == 0) sh[warp] = rmax;
+  __syncthreads();
+  if (warp == 0) {
+    float m = lane < 16 ? sh[lane] : 0.f;
+#pragma unroll
+    for (int s = 8; s; s >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, s));
+    if (lane == 0) {
+      const float dg = q8_scale_of(m);
+      sh[0] = dg;
+      row_scale[r] = dg;
+    }
+  }
+  __syncthreads();
+  const float dg = sh[0];
+  const float rcp_d = (dg > 0.f && dg <= 3.402823466e38f) ? __frcp_rn(dg) : 0.f;
+  const size_t row_at = size_t(r) * (nv * dv);
+#pragma unroll
+  for (int hp = 0; hp < MAX_HPW; ++hp) {
+    const int h = warp + 16 * hp;
+    if (h < nv) {
+#pragma unroll
+      for (int u = 0; u < U; ++u) {
+        bool ok = rcp_d > 0.f;
+        int qi = q8_of_rcp(val[hp][u], rcp_d, ok);
+        if (!ok) qi = q8_of(val[hp][u], dg);
+        q8_out[row_at + size_t(h) * dv + 32 * u + lane] = int8_t(qi);
+      }
+    }
+  }
+}
+
 // A round of up to RT rows (kGdnRoundFew or kGdnRoundRows) of one layer: k_gdn_conv, k_gdn_prep,
 // k_gdn_recur_lanes and k_gdn_gated_norm in one kernel, every value from the
 // same operations in the same order as there (the same bits; cuda_op_test
@@ -1146,7 +1305,7 @@ namespace {
 // strips small in L2; beats 32/64/128 at both 1024 and 8192 rows). Never changes a bit.
 int gdn_conv_prep_rows(int) { return 16; }
 
-template <class TIn>
+template <class TIn, bool OUT16 = false, bool V16 = false>
 bool launch_gdn_conv_prep(const TIn* mixed, int ld_mixed, const TIn* b, const TIn* a, int ld_ba, const float* conv_w,
                           float* win, size_t win_stride, int win_sel, int win_out_sel, GdnBufs bufs, int bufs_sel,
                           const float* A_log, const float* dt_bias, const DevParams* P, int rows, cudaStream_t st,
@@ -1159,13 +1318,13 @@ bool launch_gdn_conv_prep(const TIn* mixed, int ld_mixed, const TIn* b, const TI
   if (snap_row < 0 || snap_row > rows) snap_sel = -1;
   const dim3 grid(d.nk + ceil_div(d.nv * d.dv, 128) + 1, ceil_div(rows, r_step));
   if (d.ck == 4)
-    k_gdn_conv_prep<4, TIn><<<grid, 128, 0, st>>>(mixed, ld_mixed, b, a, ld_ba, conv_w, win, win_stride, win_sel,
-                                                   win_out_sel, bufs, bufs_sel, A_log, dt_bias, P, rows, r_step,
-                                                   snap_sel, snap_row);
+    k_gdn_conv_prep<4, TIn, OUT16, V16><<<grid, 128, 0, st>>>(mixed, ld_mixed, b, a, ld_ba, conv_w, win,
+                                                               win_stride, win_sel, win_out_sel, bufs, bufs_sel,
+                                                               A_log, dt_bias, P, rows, r_step, snap_sel, snap_row);
   else
-    k_gdn_conv_prep<0, TIn><<<grid, 128, 0, st>>>(mixed, ld_mixed, b, a, ld_ba, conv_w, win, win_stride, win_sel,
-                                                   win_out_sel, bufs, bufs_sel, A_log, dt_bias, P, rows, r_step,
-                                                   snap_sel, snap_row);
+    k_gdn_conv_prep<0, TIn, OUT16, V16><<<grid, 128, 0, st>>>(mixed, ld_mixed, b, a, ld_ba, conv_w, win,
+                                                               win_stride, win_sel, win_out_sel, bufs, bufs_sel,
+                                                               A_log, dt_bias, P, rows, r_step, snap_sel, snap_row);
   return true;
 }
 }  // namespace
@@ -1184,6 +1343,33 @@ bool gdn_conv_prep(const bf16* mixed, int ld_mixed, const bf16* b, const bf16* a
                    int snap_sel, int snap_row, int r_step) {
   return launch_gdn_conv_prep(mixed, ld_mixed, b, a, ld_ba, conv_w, win, win_stride, win_sel, win_out_sel, bufs,
                               bufs_sel, A_log, dt_bias, P, rows, st, snap_sel, snap_row, r_step);
+}
+
+bool gdn_conv_prep_out16(const float* mixed, int ld_mixed, const float* b, const float* a, int ld_ba,
+                         const float* conv_w, float* win, size_t win_stride, int win_sel, int win_out_sel,
+                         GdnBufs bufs, int bufs_sel, const float* A_log, const float* dt_bias, const DevParams* P,
+                         int rows, cudaStream_t st, int snap_sel, int snap_row, int r_step) {
+  return launch_gdn_conv_prep<float, true>(mixed, ld_mixed, b, a, ld_ba, conv_w, win, win_stride, win_sel,
+                                           win_out_sel, bufs, bufs_sel, A_log, dt_bias, P, rows, st, snap_sel,
+                                           snap_row, r_step);
+}
+
+bool gdn_conv_prep_out16(const bf16* mixed, int ld_mixed, const bf16* b, const bf16* a, int ld_ba,
+                         const float* conv_w, float* win, size_t win_stride, int win_sel, int win_out_sel,
+                         GdnBufs bufs, int bufs_sel, const float* A_log, const float* dt_bias, const DevParams* P,
+                         int rows, cudaStream_t st, int snap_sel, int snap_row, int r_step) {
+  return launch_gdn_conv_prep<bf16, true>(mixed, ld_mixed, b, a, ld_ba, conv_w, win, win_stride, win_sel,
+                                          win_out_sel, bufs, bufs_sel, A_log, dt_bias, P, rows, st, snap_sel,
+                                          snap_row, r_step);
+}
+
+bool gdn_conv_prep_all16(const bf16* mixed, int ld_mixed, const bf16* b, const bf16* a, int ld_ba,
+                         const float* conv_w, float* win, size_t win_stride, int win_sel, int win_out_sel,
+                         GdnBufs bufs, int bufs_sel, const float* A_log, const float* dt_bias, const DevParams* P,
+                         int rows, cudaStream_t st, int snap_sel, int snap_row, int r_step) {
+  return launch_gdn_conv_prep<bf16, true, true>(mixed, ld_mixed, b, a, ld_ba, conv_w, win, win_stride, win_sel,
+                                                win_out_sel, bufs, bufs_sel, A_log, dt_bias, P, rows, st, snap_sel,
+                                                snap_row, r_step);
 }
 
 namespace {
@@ -1331,6 +1517,63 @@ void gdn_gated_norm_split(const float* o, const bf16* z, int ld_z, const float* 
   const int r_step = gdn_gated_norm_row_step(opts(L).tuning, rows);
   k_gdn_gated_norm<bf16><<<dim3(d.nv, ceil_div(rows, r_step)), (d.dv + 31) / 32 * 32, 0, L.st>>>(
       o, z, ld_z, w, eps, split_out(L, rows, d.nv * d.dv, q8), d.nv, d.dv, rows, r_step, d.sigmoid_output);
+}
+
+bool gdn_gated_norm_o16_takes(const GdnDims& d) { return d.dv >= 32 && d.dv <= 128 && d.dv % 32 == 0 && d.nv >= 1; }
+
+void gdn_gated_norm_split_o16(const bf16* o16, const bf16* z, int ld_z, const float* w, float eps, int rows, GdnDims d,
+                              const Launch& L, bool q8) {
+  if (!gdn_gated_norm_o16_takes(d) || rows <= 0)
+    throw std::logic_error("gdn_gated_norm_split_o16: a value dim it does not take (gdn_gated_norm_o16_takes)");
+  if (int64_t(rows) * d.nv > 0x7ffffff0LL)
+    throw std::runtime_error("gdn_gated_norm_split_o16: too many (row, head) pairs");
+  const Out y = split_out(L, rows, d.nv * d.dv, q8);
+  const dim3 grid(unsigned(ceil_div(rows * d.nv, 4)));
+  switch (d.dv / 32) {
+    case 1:
+      k_gdn_gated_norm_o16<1><<<grid, 128, 0, L.st>>>(o16, z, ld_z, w, eps, y, d.nv, d.dv, rows, d.sigmoid_output);
+      break;
+    case 2:
+      k_gdn_gated_norm_o16<2><<<grid, 128, 0, L.st>>>(o16, z, ld_z, w, eps, y, d.nv, d.dv, rows, d.sigmoid_output);
+      break;
+    case 3:
+      k_gdn_gated_norm_o16<3><<<grid, 128, 0, L.st>>>(o16, z, ld_z, w, eps, y, d.nv, d.dv, rows, d.sigmoid_output);
+      break;
+    default:
+      k_gdn_gated_norm_o16<4><<<grid, 128, 0, L.st>>>(o16, z, ld_z, w, eps, y, d.nv, d.dv, rows, d.sigmoid_output);
+      break;
+  }
+}
+
+bool gdn_gated_norm_o16_row_i8_takes(const GdnDims& d, int rows, const Launch& L) {
+  return rows > FLYX_MAX_ROWS && !L.round_rows && gdn_gated_norm_o16_takes(d) && d.nv <= 64 && L.scratch &&
+         L.scratch->q8 && L.scratch->row_scale &&
+         size_t(rows) * size_t(d.nv) * size_t(d.dv) <= L.scratch->abuf_cap &&
+         (reinterpret_cast<uintptr_t>(L.scratch->q8) & 15u) == 0;
+}
+
+void gdn_gated_norm_split_o16_row_i8(const bf16* o16, const bf16* z, int ld_z, const float* w, float eps, int rows,
+                                     GdnDims d, const Launch& L) {
+  if (!gdn_gated_norm_o16_row_i8_takes(d, rows, L))
+    throw std::logic_error("gdn_gated_norm_split_o16_row_i8: dims or scratch it does not take");
+  int8_t* q8_out = L.scratch->q8;
+  float* row_scale = L.scratch->row_scale;
+  const bool sig = d.sigmoid_output != 0;
+  auto launch = [&](auto u_tag) {
+    constexpr int U = decltype(u_tag)::value;
+    if (d.nv <= 32)
+      launch_dependent(k_gdn_gated_norm_o16_row_i8<U, 2>, dim3(rows), dim3(512), L, o16, z, ld_z, w, eps, d.nv, d.dv,
+                       sig, q8_out, row_scale);
+    else
+      launch_dependent(k_gdn_gated_norm_o16_row_i8<U, 4>, dim3(rows), dim3(512), L, o16, z, ld_z, w, eps, d.nv, d.dv,
+                       sig, q8_out, row_scale);
+  };
+  switch (d.dv / 32) {
+    case 1: launch(std::integral_constant<int, 1>{}); break;
+    case 2: launch(std::integral_constant<int, 2>{}); break;
+    case 3: launch(std::integral_constant<int, 3>{}); break;
+    default: launch(std::integral_constant<int, 4>{}); break;
+  }
 }
 
 }  // namespace flyx::cuda

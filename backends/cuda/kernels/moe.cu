@@ -27,6 +27,7 @@
 #include "backends/cuda/kernels/gemm_internal.h"
 #include "backends/cuda/kernels/kernels.cuh"
 #include "backends/cuda/kernels/moe_blocks_ops.h"
+#include "backends/cuda/kernels/moe_prefill_fast.cuh"
 #include "backends/cuda/variants/prefill_shapes.h"
 
 namespace flyx::cuda {
@@ -728,6 +729,325 @@ __global__ void __launch_bounds__(256)
                          logits[rr * 128 + lane + 96]};
     const size_t at = size_t(r0 + rr) * top_k;
     route_warp4(lg, E, logit_bias, bias, top_k, gating_sigmoid, norm_weights, norm_eps, route_scale, idx_out + at,
+                w_out + at);
+  }
+}
+
+// k_moe_route's and k_moe_route_512's choice for one row of 129 to 256 experts, lane l holding experts l, l + 32, ...,
+// l + 224 (every lane of the warp calls it): softmax's sum as their 128 threads take it (thread t expert t and, where
+// E reaches it, t + 128: warp trees over (e, e + 128), then (w0 + w2) + (w1 + w3)), the same sigmoid, selection
+// scores, logit bias and tie-breaking (score_better), each rank chosen best first, weights summed in rank order.
+__device__ __forceinline__ void route_warp8(const float (&logit)[8], int E, const float* logit_bias, const float* bias,
+                                            int top_k, int gating_sigmoid, int norm_weights, float norm_eps,
+                                            float route_scale, int* out_i, float* out_w) {
+  constexpr int kNone = 0x7fffffff;
+  const int lane = threadIdx.x & 31;
+  float prob[8], sel[8];
+  if (gating_sigmoid) {
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      const int e = lane + 32 * j;
+      if (e < E) {
+        const float lg = logit_bias ? logit[j] + logit_bias[e] : logit[j];
+        const float p = sigm(lg);
+        prob[j] = p;
+        sel[j] = fmaxf(p + (bias ? bias[e] : 0.f), -INFINITY);
+      } else {
+        prob[j] = 0.f;
+        sel[j] = -INFINITY;
+      }
+    }
+  } else {
+    float raw[8];
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      const int e = lane + 32 * j;
+      raw[j] = e < E ? (logit_bias ? logit[j] + logit_bias[e] : logit[j]) : -INFINITY;
+    }
+    float mx = -INFINITY;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) mx = fmaxf(mx, raw[j]);
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
+    float ex[8];
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      const int e = lane + 32 * j;
+      ex[j] = e < E ? expf(raw[j] - mx) : 0.f;
+    }
+    const float s0 = warp_sum(ex[0] + ex[4]);
+    const float s1 = warp_sum(ex[1] + ex[5]);
+    const float s2 = warp_sum(ex[2] + ex[6]);
+    const float s3 = warp_sum(ex[3] + ex[7]);
+    const float inv_z = 1.f / ((s0 + s2) + (s1 + s3));
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      const int e = lane + 32 * j;
+      if (e < E) {
+        const float p = ex[j] * inv_z;
+        prob[j] = p;
+        sel[j] = fmaxf(p + (bias ? bias[e] : 0.f), -INFINITY);
+      } else {
+        prob[j] = 0.f;
+        sel[j] = -INFINITY;
+      }
+    }
+  }
+  float sum_w = 0.f, my_w = 0.f;
+  int my_i = 0;
+  unsigned taken = 0u;
+  for (int k = 0; k < top_k; ++k) {
+    float bv = 0.f;
+    int bi = kNone;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      const int e = lane + 32 * j;
+      if (e < E && !((taken >> j) & 1u) && (bi == kNone || score_better(sel[j], e, bv, bi))) bv = sel[j], bi = e;
+    }
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+      const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
+      const int oi = __shfl_xor_sync(0xffffffffu, bi, o);
+      if (oi != kNone && (bi == kNone || score_better(ov, oi, bv, bi))) bv = ov, bi = oi;
+    }
+    const int jb = bi >> 5;
+    float pk = prob[0];
+#pragma unroll
+    for (int j = 1; j < 8; ++j) pk = (jb == j) ? prob[j] : pk;
+    const float wk = __shfl_sync(0xffffffffu, pk, bi & 31);
+    if (lane == (bi & 31)) taken |= 1u << jb;
+    sum_w += wk;
+    if (lane == k) my_i = bi, my_w = wk;
+  }
+  const float s_norm = norm_weights ? (route_scale / (sum_w + norm_eps)) : route_scale;
+  if (lane < top_k) {
+    out_i[lane] = my_i;
+    out_w[lane] = my_w * s_norm;
+  }
+}
+
+// A prefill pass's router of 129 to 256 experts (bf16 weights), through the bf16 tensor cores and its routing in the
+// same launch: the logits as rows_to_bf16 then k_gemm_tc's bf16 MMA would sum them (x rounded once to bf16, two stages
+// of K by cp.async for W and a float4 conversion for x, each stage swizzled so ldmatrix's eight rows hit eight bank
+// groups), then the same memory holds the rows x 256 logits and a warp a row routes as k_moe_route_512 does.  Passes
+// of 512 rows or more with K % 64 == 0 take the 64-row block (64 k values a stage, 512 threads: 4 x 4 warps of 16 rows
+// x 64 experts, 81,920 B shared memory, one block an SM: half the blocks and half the k steps, so half the L2 reads of
+// W and half the barriers a block); shorter passes or K % 64 != 0 take the 32-row block (32 k values a stage, 256
+// threads: two blocks an SM, 36,864 B shared memory).  Both sum the same MMA sequence, the same bits.
+constexpr int kRoute256Rows = 32, kRoute256Experts = 256, kRoute256BK = 32, kRoute256Stages = 2;
+constexpr int kRoute256LogitLd = 260;  // padded from 256: the float2 stores of the accumulator scatter spread over banks
+struct Route256Stage {
+  bf16 x[kRoute256Rows][kRoute256BK];
+  bf16 w[kRoute256Experts][kRoute256BK];
+};
+constexpr size_t kRoute256StageBytes = sizeof(Route256Stage);
+constexpr size_t kRoute256LogitsBytes = size_t(kRoute256Rows) * kRoute256LogitLd * sizeof(float);
+constexpr size_t kRoute256SmemBytes = std::max(kRoute256StageBytes * kRoute256Stages, kRoute256LogitsBytes);
+static_assert(kRoute256SmemBytes == 36864 && kRoute256SmemBytes <= 48 * 1024, "route256 shared memory");
+// The 16-byte chunk c of a 32-bf16 row r lives at chunk c ^ ((r >> 1) & 3): the eight rows an ldmatrix phase reads
+// land in eight different bank groups.
+__device__ __forceinline__ int route256_swz(int r, int c) {
+  return ((((c >> 3) ^ ((r >> 1) & 3)) & 3) << 3) | (c & 7);
+}
+__global__ void __launch_bounds__(256, 2)
+    k_moe_route_pass256(const float* x, int ldx, const bf16* __restrict__ W, int E, int K, int rows,
+                        const float* __restrict__ logit_bias, const float* __restrict__ bias, int top_k,
+                        int gating_sigmoid, int norm_weights, float norm_eps, float route_scale,
+                        int* __restrict__ idx_out, float* __restrict__ w_out) {
+  pdl_trigger();
+  __shared__ __align__(16) unsigned char sm_raw[kRoute256SmemBytes];
+  const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+  const int wm = warp >> 2, wn = warp & 3;  // 2 x 4 warps: 16 rows x 64 experts a warp
+  const int r0 = int(blockIdx.x) * kRoute256Rows;
+  const int ktiles = K / kRoute256BK;
+  auto stage_load = [&](int s, int kt) {
+    Route256Stage& st = *reinterpret_cast<Route256Stage*>(sm_raw + size_t(s) * kRoute256StageBytes);
+    const int k0 = kt * kRoute256BK;
+    const int wc = tid & 3, wr = tid >> 2;  // 4 16-byte chunks of each of 64 weight rows a pass
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      const int e = wr + 64 * j;
+      const bool ok = e < E;
+      cp_async16(&st.w[e][route256_swz(e, wc << 3)], W + size_t(ok ? e : 0) * K + k0 + (wc << 3), ok);
+    }
+    const int xr = tid >> 3, xp = tid & 7, xc = xp >> 1, xh = xp & 1;  // one float4 of 32 rows x 8 a thread
+    const bool okx = r0 + xr < rows;
+    const float4 xv = okx ? *reinterpret_cast<const float4*>(x + size_t(okx ? r0 + xr : r0) * ldx + k0 + 4 * xp)
+                          : make_float4(0.f, 0.f, 0.f, 0.f);
+    const int xoff = ((xc ^ ((xr >> 1) & 3)) << 3) | (xh << 2);
+    *reinterpret_cast<uint2*>(&st.x[xr][xoff]) = make_uint2(pack_bf16(xv.x, xv.y), pack_bf16(xv.z, xv.w));
+    cp_async_commit();
+  };
+  pdl_wait();
+  stage_load(0, 0);
+  const int g = lane >> 2, t = lane & 3;
+  float acc[8][4];
+#pragma unroll
+  for (int ni = 0; ni < 8; ++ni)
+#pragma unroll
+    for (int e = 0; e < 4; ++e) acc[ni][e] = 0.f;
+  for (int kt = 0; kt < ktiles; ++kt) {
+    cp_async_wait<0>();
+    __syncthreads();  // this stage landed; the previous stage's buffer was read by every warp
+    if (kt + 1 < ktiles) stage_load((kt + 1) & 1, kt + 1);
+    const Route256Stage& st = *reinterpret_cast<const Route256Stage*>(sm_raw + size_t(kt & 1) * kRoute256StageBytes);
+    const int m0 = wm * 16, n0 = wn * 64;
+#pragma unroll
+    for (int ks = 0; ks < kRoute256BK; ks += 16) {
+      uint32_t a[4];
+      {
+        const int r = m0 + (lane & 15), c = ks + ((lane >> 4) << 3);
+        ldmatrix_x4(a, &st.x[r][route256_swz(r, c)]);
+      }
+#pragma unroll
+      for (int nj = 0; nj < 8; nj += 2) {
+        uint32_t b[4];
+        const int r = n0 + nj * 8 + (lane & 7) + ((lane >> 4) << 3);
+        const int c = ks + (((lane >> 3) & 1) << 3);
+        ldmatrix_x4(b, &st.w[r][route256_swz(r, c)]);
+        mma_bf16(acc[nj], a, b);
+        mma_bf16(acc[nj + 1], a, b + 2);
+      }
+    }
+  }
+  cp_async_wait<0>();
+  __syncthreads();  // all stage reads done before the same shared memory holds the logits
+  float (*logits)[kRoute256LogitLd] = reinterpret_cast<float (*)[kRoute256LogitLd]>(sm_raw);
+#pragma unroll
+  for (int ni = 0; ni < 8; ++ni) {
+    const int cc = wn * 64 + ni * 8 + 2 * t;
+    const int rr = wm * 16 + g;
+    *reinterpret_cast<float2*>(&logits[rr][cc]) = make_float2(acc[ni][0], acc[ni][1]);
+    *reinterpret_cast<float2*>(&logits[rr + 8][cc]) = make_float2(acc[ni][2], acc[ni][3]);
+  }
+  __syncthreads();
+  for (int rr = warp; rr < kRoute256Rows && r0 + rr < rows; rr += 8) {
+    float lg[8];
+#pragma unroll
+    for (int j = 0; j < 8; ++j) lg[j] = logits[rr][lane + 32 * j];
+    const size_t at = size_t(r0 + rr) * top_k;
+    route_warp8(lg, E, logit_bias, bias, top_k, gating_sigmoid, norm_weights, norm_eps, route_scale, idx_out + at,
+                w_out + at);
+  }
+}
+
+// The 64-row block for passes of 512 rows or more with K % 64 == 0: 512 threads (4 x 4 warps, 16 rows x 64 experts a
+// warp, 32 accumulator registers), two stages of 64 k values (81,920 B shared memory, one block an SM), the next
+// stage's W copies and x float4 loads issued while this stage's MMAs read the other buffer, and the epilogue reuses the
+// stages for all 64 x 256 logits at once (66,560 B).
+constexpr int kRoute256x64Rows = 64, kRoute256x64BK = 64, kRoute256x64Stages = 2, kRoute256x64LogitLd = 260;
+struct Route256x64Stage {
+  alignas(16) bf16 x[kRoute256x64Rows][kRoute256x64BK];
+  alignas(16) bf16 w[kRoute256Experts][kRoute256x64BK];
+};
+constexpr size_t kRoute256x64StageBytes = sizeof(Route256x64Stage);
+constexpr size_t kRoute256x64LogitsBytes = size_t(kRoute256x64Rows) * kRoute256x64LogitLd * sizeof(float);
+constexpr size_t kRoute256x64SmemBytes =
+    std::max(kRoute256x64StageBytes * kRoute256x64Stages, kRoute256x64LogitsBytes);
+static_assert(kRoute256x64StageBytes == 40960 && kRoute256x64SmemBytes == 81920 &&
+                  kRoute256x64SmemBytes <= 101376,
+              "route256 64-row shared memory");
+// The 16-byte chunk c (0..7) of a 64-bf16 row r lives at chunk c ^ (r & 7): the eight rows an ldmatrix phase reads
+// land in eight different bank groups.
+__device__ __forceinline__ int route256_swz64(int r, int c) {
+  return ((((c >> 3) ^ (r & 7)) & 7) << 3) | (c & 7);
+}
+__global__ void __launch_bounds__(512, 1)
+    k_moe_route_pass256_x64(const float* x, int ldx, const bf16* __restrict__ W, int E, int K, int rows,
+                            const float* __restrict__ logit_bias, const float* __restrict__ bias, int top_k,
+                            int gating_sigmoid, int norm_weights, float norm_eps, float route_scale,
+                            int* __restrict__ idx_out, float* __restrict__ w_out) {
+  pdl_trigger();
+  extern __shared__ __align__(16) unsigned char sm_raw[];  // [2] stages, then the 64 x 256 logits
+  const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+  const int wm = warp >> 2, wn = warp & 3;  // 4 x 4 warps: 16 rows x 64 experts a warp
+  const int r0 = int(blockIdx.x) * kRoute256x64Rows;
+  const int ktiles = K / kRoute256x64BK;
+  const int tr = tid >> 3, tc = tid & 7;  // this thread's row and 16-byte chunk (of 8) of the tile's 64 rows
+  const bool okr = r0 + tr < rows;
+  auto load_x = [&](int kt, float4 (&xv)[2]) {
+    const float* xr = x + size_t(okr ? r0 + tr : r0) * ldx + kt * kRoute256x64BK + 8 * tc;
+    xv[0] = okr ? *reinterpret_cast<const float4*>(xr) : make_float4(0.f, 0.f, 0.f, 0.f);
+    xv[1] = okr ? *reinterpret_cast<const float4*>(xr + 4) : make_float4(0.f, 0.f, 0.f, 0.f);
+  };
+  auto store_x = [&](int s, const float4 (&xv)[2]) {
+    Route256x64Stage& st = *reinterpret_cast<Route256x64Stage*>(sm_raw + size_t(s) * kRoute256x64StageBytes);
+    *reinterpret_cast<uint4*>(&st.x[tr][route256_swz64(tr, 8 * tc)]) =
+        make_uint4(pack_bf16(xv[0].x, xv[0].y), pack_bf16(xv[0].z, xv[0].w), pack_bf16(xv[1].x, xv[1].y),
+                   pack_bf16(xv[1].z, xv[1].w));
+  };
+  auto stage_w = [&](int s, int kt) {
+    Route256x64Stage& st = *reinterpret_cast<Route256x64Stage*>(sm_raw + size_t(s) * kRoute256x64StageBytes);
+    const int k0 = kt * kRoute256x64BK;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      const int e = tr + 64 * j;  // 4 of the 256 weight rows, 8 chunks a row
+      const bool ok = e < E;
+      cp_async16(&st.w[e][route256_swz64(e, tc << 3)], W + size_t(ok ? e : 0) * K + k0 + (tc << 3), ok);
+    }
+    cp_async_commit();
+  };
+  pdl_wait();
+  {
+    float4 xv[2];
+    load_x(0, xv);
+    store_x(0, xv);
+    stage_w(0, 0);
+  }
+  const int g = lane >> 2, t = lane & 3;
+  float acc[8][4];
+#pragma unroll
+  for (int ni = 0; ni < 8; ++ni)
+#pragma unroll
+    for (int e = 0; e < 4; ++e) acc[ni][e] = 0.f;
+  for (int kt = 0; kt < ktiles; ++kt) {
+    cp_async_wait<0>();
+    __syncthreads();  // this stage landed; the previous stage's buffer was read by every warp
+    const int kn = kt + 1;
+    float4 xv[2];
+    if (kn < ktiles) {  // the next stage's copies go out while this one is read
+      stage_w(kn & 1, kn);
+      load_x(kn, xv);
+    }
+    const Route256x64Stage& st =
+        *reinterpret_cast<const Route256x64Stage*>(sm_raw + size_t(kt & 1) * kRoute256x64StageBytes);
+    const int m0 = wm * 16, n0 = wn * 64;
+#pragma unroll
+    for (int ks = 0; ks < kRoute256x64BK; ks += 16) {
+      uint32_t a[4];
+      {
+        const int r = m0 + (lane & 15), c = ks + ((lane >> 4) << 3);
+        ldmatrix_x4(a, &st.x[r][route256_swz64(r, c)]);
+      }
+#pragma unroll
+      for (int nj = 0; nj < 8; nj += 2) {
+        uint32_t b[4];
+        const int r = n0 + nj * 8 + (lane & 7) + ((lane >> 4) << 3);
+        const int c = ks + (((lane >> 3) & 1) << 3);
+        ldmatrix_x4(b, &st.w[r][route256_swz64(r, c)]);
+        mma_bf16(acc[nj], a, b);
+        mma_bf16(acc[nj + 1], a, b + 2);
+      }
+    }
+    if (kn < ktiles) store_x(kn & 1, xv);
+  }
+  cp_async_wait<0>();
+  __syncthreads();  // all stage reads done before the same shared memory holds the logits
+  float (*logits)[kRoute256x64LogitLd] = reinterpret_cast<float (*)[kRoute256x64LogitLd]>(sm_raw);
+#pragma unroll
+  for (int ni = 0; ni < 8; ++ni) {
+    const int cc = wn * 64 + ni * 8 + 2 * t;
+    const int rr = wm * 16 + g;
+    *reinterpret_cast<float2*>(&logits[rr][cc]) = make_float2(acc[ni][0], acc[ni][1]);
+    *reinterpret_cast<float2*>(&logits[rr + 8][cc]) = make_float2(acc[ni][2], acc[ni][3]);
+  }
+  __syncthreads();
+  for (int rr = warp; rr < kRoute256x64Rows && r0 + rr < rows; rr += 16) {
+    float lg[8];
+#pragma unroll
+    for (int j = 0; j < 8; ++j) lg[j] = logits[rr][lane + 32 * j];
+    const size_t at = size_t(r0 + rr) * top_k;
+    route_warp8(lg, E, logit_bias, bias, top_k, gating_sigmoid, norm_weights, norm_eps, route_scale, idx_out + at,
                 w_out + at);
   }
 }
@@ -2075,9 +2395,9 @@ int nvfp4_group_rows(const MoeScratch* sc, int top_k) {
 
 // Whether a group of `a_rows` input rows of K takes NVFP4 inputs (moe_w4a4): option moe_nvfp4=2 where the build and
 // device have the FP4 tensor cores, K % 128 and the scratch's room for the rows' planes; else bf16 inputs.
-bool nvfp4_a4_take(const Launch& L, int a_rows, int K, const MoeScratch* sc) {
-  return opts(L).moe_nvfp4 == 2 && K % 128 == 0 && sc->a4 && moe_a4_bytes(a_rows, K) <= sc->a4_bytes &&
-         moe_w4a4_supported();
+bool nvfp4_a4_take(const Launch& L, int a_rows, int K, const MoeScratch* sc, int terms = kMoeA4Terms) {
+  return opts(L).moe_nvfp4 == 2 && K % 128 == 0 && sc->a4 &&
+         moe_a4_fast_bytes(a_rows, K, terms) <= sc->a4_bytes && moe_w4a4_supported();
 }
 
 // Maximum rows per MoE task group so max_work_tiles(rows * top_k, n_experts, bm) <= kMaxGridY and rows <= kMaxGridY
@@ -2093,13 +2413,13 @@ int moe_grid_rows(int n_experts, int top_k, int bm) {
 // The rows a chunk of a call takes: the scratch's 256-row chunks, or in a prompt pass that moe_nvfp4 groups the
 // scratch's group, as many as the planes (NVFP4 inputs) or the staged bf16 rows (`row_values` each) hold.
 int nvfp4_chunk_rows(const Launch& L, int rows, int n_experts, int top_k, int K, size_t row_values,
-                     const MoeScratch* sc, bool a4_ok, bool* a4) {
+                     const MoeScratch* sc, bool a4_ok, bool* a4, int terms = kMoeA4Terms) {
   *a4 = false;
   const int chunk = std::max(1, sc->chunk_rows);
   if (!nvfp4_prompt(L, rows)) return chunk;
   const int group = std::min(rows, nvfp4_group_rows(sc, top_k));
   const int a4_group = std::min(group, moe_grid_rows(n_experts, top_k, kMoeA4Rows));
-  if (a4_ok && nvfp4_a4_take(L, a4_group * int(row_values / size_t(K)), K, sc)) {
+  if (a4_ok && nvfp4_a4_take(L, a4_group * int(row_values / size_t(K)), K, sc, terms)) {
     *a4 = true;
     return a4_group;
   }
@@ -2124,7 +2444,7 @@ template <int SPAN>
 int launch_nvfp4_gu(const float* x, int ldx, const ExpertMat& W, const int* eidx, int rows, int top_k, int I, int K,
                     const MoeAct& mact, bool fuse_act, float* out, int ld_out, const MoeScratch* sc, const Launch& L,
                     int first, MoeStaged* staged = nullptr, ExpertGroupTable gt = {}, ExpertGroupTable gt_up = {},
-                    int grouped_in = 0) {
+                    int grouped_in = 0, int terms = kMoeA4Terms, bool act16 = false) {
   cudaStream_t st = L.st;
   const int N_work = fuse_act ? I : W.N;
   // A fused activation that is not SwiGLU or SiTU with no biases (kernels.cuh moe_act_base: gpt-oss's clamped SwiGLU
@@ -2142,7 +2462,7 @@ int launch_nvfp4_gu(const float* x, int ldx, const ExpertMat& W, const int* eidx
   bool a4 = false;
   const int capacity =
       has_sc ? nvfp4_chunk_rows(L, rows, W.n_experts, top_k, K, size_t(K), sc,
-                                !fuse_act || W.N == 2 * I || (gt_up.group_base && W.N == I), &a4)
+                                !fuse_act || W.N == 2 * I || (gt_up.group_base && W.N == I), &a4, terms)
              : rows;
   if (a4) {
     // A prompt pass's groups on NVFP4 inputs: 128-row tasks when routed rows exceed 64/expert (higher arithmetic
@@ -2155,17 +2475,28 @@ int launch_nvfp4_gu(const float* x, int ldx, const ExpertMat& W, const int* eidx
       if (rc != rows || !tiles_serve(grouped_in, a4_rows, rc))
         group_tasks(eidx + size_t(r0) * top_k, M, W.n_experts, a4_rows, sc, st, first, opts(L).moe_group_wide);
       grouped = rc == rows ? a4_rows : 0;
-      if (stage_inputs(staged, MoeStaged::a4, rc, rows)) moe_quant_a4(x + size_t(r0) * ldx, ldx, rc, K, sc->a4, L);
+      if (stage_inputs(staged, MoeStaged::a4, rc, rows)) {
+        const float* xc = x + size_t(r0) * ldx;
+        if (terms == 1) moe_quant_a4_4over6(xc, ldx, rc, K, sc->a4, L);
+        else moe_quant_a4(xc, ldx, rc, K, sc->a4, L);
+      }
+      float* oc = act16 ? reinterpret_cast<float*>(reinterpret_cast<bf16*>(out) + size_t(r0) * top_k * ld_out)
+                        : out + size_t(r0) * top_k * ld_out;
       if (gt.group_base)
-        moe_w4a4_grouped(fuse_act, false, sc->a4, rc, W, gt, fuse_act ? I : W.N, K, top_k, mact, fuse_act,
-                         out + size_t(r0) * top_k * ld_out, ld_out, sc, mt, L, false, a4_rows,
-                         fuse_act && gt_up.group_base ? &gt_up : nullptr);
-      else
-        moe_w4a4(fuse_act, false, sc->a4, rc, W, fuse_act ? I : W.N, K, top_k, mact, fuse_act,
-                 out + size_t(r0) * top_k * ld_out, ld_out, sc, mt, L, false, a4_rows);
+        moe_w4a4_fast_grouped(fuse_act, false, sc->a4, rc, W, gt, fuse_act ? I : W.N, K, top_k, mact, fuse_act, oc,
+                              ld_out, sc, mt, L, terms, act16, false, a4_rows,
+                              fuse_act && gt_up.group_base ? &gt_up : nullptr);
+      else {
+        if (act16 || terms != kMoeA4Terms)
+          throw std::logic_error("launch_nvfp4_gu: one-term planes or bf16 activations need an ExpertGroupTable");
+        moe_w4a4(fuse_act, false, sc->a4, rc, W, fuse_act ? I : W.N, K, top_k, mact, fuse_act, oc, ld_out, sc, mt, L,
+                 false, a4_rows);
+      }
     }
     return grouped;
   }
+  if (act16 || terms != kMoeA4Terms)
+    throw std::logic_error("launch_nvfp4_gu: one-term planes or bf16 activations require the W4A4 prompt path");
   const int chunk = vec ? std::min(capacity, FLYX_MAX_ROWS) : capacity;
   int grouped = 0;
   for (int r0 = 0; r0 < rows; r0 += chunk) {
@@ -2300,11 +2631,14 @@ void launch_nvfp4_down(const float* act, int ld_act, const ExpertMat& W, const i
                        int top_k, int H, int K, float* out, int ld_out, bool accumulate, const MoeScratch* sc,
                        const Launch& L, const bf16* act_bf16, int grouped, int first, bool defer_reduce,
                        MoeStaged* staged = nullptr, const float* bias = nullptr, ExpertGroupTable gt = {},
-                       SharedExpertSum shared = {}) {
+                       SharedExpertSum shared = {}, bool* kept_pairs = nullptr, int terms = kMoeA4Terms,
+                       const bf16* act16 = nullptr) {
   cudaStream_t st = L.st;
+  const bool is16 = act16 != nullptr;
+  if (is16 && act_bf16) throw std::logic_error("launch_nvfp4_down: both bf16 activation pointers given");
   const bool has_down = sc && sc->down_buf && sc->tasks && sc->n_tasks && sc->pairs &&
                         W.n_experts <= sc->max_experts && top_k <= sc->max_top_k;
-  const bool vec = !act_bf16 && moe_nvfp4_vec(L, rows);
+  const bool vec = !act_bf16 && !is16 && moe_nvfp4_vec(L, rows);
   const bool out16 = sc && sc->down16;  // option moe_pairs_f16: only the W4A4 path below writes binary16 pairs
   if (shared) {
     if (defer_reduce || first >= 0 || accumulate || bias || !out16 ||
@@ -2314,6 +2648,7 @@ void launch_nvfp4_down(const float* act, int ld_act, const ExpertMat& W, const i
                              "defer, accumulation, or down bias");
   }
   if (!vec && !has_down) {
+    if (is16) throw std::logic_error("launch_nvfp4_down: bf16 activations need the prompt kernels' scratch");
     if (out16) throw std::logic_error("moe_pairs_f16: NVFP4 down pairs without the prompt kernels' scratch");
     (bias ? k_moe_nvfp4_down_serial<SPAN, 4, 2, true> : k_moe_nvfp4_down_serial<SPAN, 4, 2, false>)<<<
         dim3(ceil_div(H, 64), rows), 128, 0, st>>>(act, ld_act, W.q, W.s, W.rs, H, K, eidx, ew, top_k, out, ld_out,
@@ -2323,12 +2658,17 @@ void launch_nvfp4_down(const float* act, int ld_act, const ExpertMat& W, const i
   bool a4 = false;
   const int capacity =
       has_down ? (act_bf16 ? std::max(1, sc->chunk_rows)
-                           : nvfp4_chunk_rows(L, rows, W.n_experts, top_k, K, size_t(top_k) * size_t(K), sc, true, &a4))
+                           : nvfp4_chunk_rows(L, rows, W.n_experts, top_k, K, size_t(top_k) * size_t(K), sc, true, &a4,
+                                              terms))
                : rows;
   // A deferred reduction (a bank of a staged pass) reads every pair of the call's rows from down_buf: each chunk's
   // pairs at their own place.
   auto pairs_out = [&](int r0) { return defer_reduce ? sc->down_buf + size_t(r0) * top_k * H : sc->down_buf; };
   auto pairs16_out = [&](int r0) { return defer_reduce ? sc->down16 + size_t(r0) * top_k * H : sc->down16; };
+  // kept_pairs (moe_bank_down_grouped_nvfp4_keep): one chunk holds every row, so its binary16 pairs stay in down16 for
+  // the caller's consumer, and the shared sum is left to it.
+  const bool keep = kept_pairs && shared && a4 && capacity >= rows;
+  if (kept_pairs) *kept_pairs = keep;
   if (a4) {  // a prompt pass's groups on NVFP4 inputs, as moe_gate_up's
     for (int r0 = 0; r0 < rows; r0 += capacity) {
       const int rc = std::min(capacity, rows - r0), M = rc * top_k;
@@ -2337,17 +2677,31 @@ void launch_nvfp4_down(const float* act, int ld_act, const ExpertMat& W, const i
       const int mt = max_work_tiles(M, W.n_experts, a4_rows);
       if (rc != rows || !tiles_serve(grouped, a4_rows, rc))
         group_tasks(ec, M, W.n_experts, a4_rows, sc, st, first, opts(L).moe_group_wide);
-      if (stage_inputs(staged, MoeStaged::a4, rc, rows))
-        moe_quant_a4(act + size_t(r0) * top_k * ld_act, ld_act, M, K, sc->a4, L);
+      if (stage_inputs(staged, MoeStaged::a4, rc, rows)) {
+        if (is16) {
+          const bf16* a16 = act16 + size_t(r0) * top_k * ld_act;
+          if (terms == 1) moe_quant_a4_4over6(a16, ld_act, M, K, sc->a4, L);
+          else moe_quant_a4_bf16(a16, ld_act, M, K, sc->a4, L);
+        } else {
+          const float* af = act + size_t(r0) * top_k * ld_act;
+          if (terms == 1) moe_quant_a4_4over6(af, ld_act, M, K, sc->a4, L);
+          else moe_quant_a4(af, ld_act, M, K, sc->a4, L);
+        }
+      }
       if (gt.group_base)
-        moe_w4a4_grouped(false, true, sc->a4, M, W, gt, H, K, top_k, MoeAct{}, false,
-                         out16 ? reinterpret_cast<float*>(pairs16_out(r0)) : pairs_out(r0), H, sc, mt, L, out16,
-                         a4_rows);
-      else
+        moe_w4a4_fast_grouped(false, true, sc->a4, M, W, gt, H, K, top_k, MoeAct{}, false,
+                              out16 ? reinterpret_cast<float*>(pairs16_out(r0)) : pairs_out(r0), H, sc, mt, L, terms,
+                              false, out16, a4_rows);
+      else {
+        if (terms != kMoeA4Terms)
+          throw std::logic_error("launch_nvfp4_down: one-term planes need an ExpertGroupTable");
         moe_w4a4(false, true, sc->a4, M, W, H, K, top_k, MoeAct{}, false,
                  out16 ? reinterpret_cast<float*>(pairs16_out(r0)) : pairs_out(r0), H, sc, mt, L, out16, a4_rows);
+      }
       if (!defer_reduce) {
-        if (shared) {
+        if (keep) {
+          // the pairs stay in down16: the caller sums them (moe_sum_slots_shared, or hc_moe_scatter)
+        } else if (shared) {
           const auto dst = shared.offset(size_t(r0) * H);
           moe_sum_slots_shared(sc->down_buf, ew + size_t(r0) * top_k, rc, top_k, H, dst.x, dst.input, dst.router,
                                dst.expert, L, sc->down16);
@@ -2360,6 +2714,7 @@ void launch_nvfp4_down(const float* act, int ld_act, const ExpertMat& W, const i
     return;
   }
   if (out16) throw std::logic_error("moe_pairs_f16: NVFP4 down pairs off the W4A4 kernel");
+  if (is16) throw std::logic_error("launch_nvfp4_down: bf16 activations require the W4A4 prompt path");
   const int chunk = vec ? std::min(capacity, FLYX_MAX_ROWS) : capacity;
   for (int r0 = 0; r0 < rows; r0 += chunk) {
     const int rc = std::min(chunk, rows - r0);
@@ -3083,6 +3438,32 @@ bool moe_route_pass(const float* x, int ldx, RoundWeight W, int rows, int n_expe
   };
   if (W.b16) pick(W.b16);
   else pick(W.f32);
+  return true;
+}
+
+bool moe_route_pass256_takes(const float* x, int ldx, RoundWeight W, int rows, int n_experts, int K, int top_k,
+                             const Launch& L) {
+  return x && rows >= 256 && !L.round_rows && W.b16 && !W.f32 && n_experts >= 129 && n_experts <= 256 && top_k >= 1 &&
+         top_k <= std::min(n_experts, 32) && K > 0 && K % 32 == 0 && ldx % 4 == 0 &&
+         reinterpret_cast<uintptr_t>(x) % 16 == 0 && reinterpret_cast<uintptr_t>(W.b16) % 16 == 0;
+}
+
+bool moe_route_pass256(const float* x, int ldx, RoundWeight W, int rows, int n_experts, int K, int top_k,
+                       const float* bias, bool gating_sigmoid, bool norm_weights, float norm_eps, float route_scale,
+                       int* idx_out, float* w_out, const Launch& L, const float* logit_bias) {
+  if (!moe_route_pass256_takes(x, ldx, W, rows, n_experts, K, top_k, L)) return false;
+  if (rows >= 512 && K % 64 == 0) {
+    static const bool ready = set_dynamic_smem(k_moe_route_pass256_x64, kRoute256x64SmemBytes);
+    if (ready) {
+      launch_dependent_smem(k_moe_route_pass256_x64, dim3(ceil_div(rows, kRoute256x64Rows)), dim3(512),
+                            kRoute256x64SmemBytes, L, x, ldx, W.b16, n_experts, K, rows, logit_bias, bias, top_k,
+                            int(gating_sigmoid), int(norm_weights), norm_eps, route_scale, idx_out, w_out);
+      return true;
+    }
+  }
+  launch_dependent(k_moe_route_pass256, dim3(ceil_div(rows, kRoute256Rows)), dim3(256), L, x, ldx, W.b16, n_experts, K,
+                   rows, logit_bias, bias, top_k, int(gating_sigmoid), int(norm_weights), norm_eps, route_scale,
+                   idx_out, w_out);
   return true;
 }
 
@@ -4215,6 +4596,106 @@ void moe_bank_down_grouped_nvfp4(const float* act, int ld_act, const ExpertMat& 
                           grouped, -1, false, nullptr, nullptr, gt, shared);
   else
     throw std::runtime_error("moe_bank_down_grouped_nvfp4: K must be multiple of 64");
+}
+
+bool moe_bank_down_grouped_nvfp4_keep(const float* act, int ld_act, const ExpertMat& W_meta,
+                                      const ExpertGroupTable& gt, const int* eidx, const float* ew, int rows, int top_k,
+                                      int H, int K, float* out, int ld_out, bool accumulate, const MoeScratch* sc,
+                                      const Launch& L, int grouped, SharedExpertSum shared) {
+  if (!gt.group_base || gt.group_experts <= 0)
+    throw std::logic_error("moe_bank_down_grouped_nvfp4_keep: missing ExpertGroupTable");
+  if (!shared) throw std::logic_error("moe_bank_down_grouped_nvfp4_keep: no shared expert sum to leave");
+  bool kept = false;
+  if (K % 128 == 0)
+    launch_nvfp4_down<128>(act, ld_act, W_meta, eidx, ew, rows, top_k, H, K, out, ld_out, accumulate, sc, L, nullptr,
+                           grouped, -1, false, nullptr, nullptr, gt, shared, &kept);
+  else if (K % 64 == 0)
+    launch_nvfp4_down<64>(act, ld_act, W_meta, eidx, ew, rows, top_k, H, K, out, ld_out, accumulate, sc, L, nullptr,
+                          grouped, -1, false, nullptr, nullptr, gt, shared, &kept);
+  else
+    throw std::runtime_error("moe_bank_down_grouped_nvfp4_keep: K must be multiple of 64");
+  return kept;
+}
+
+bool moe_nvfp4_act16_takes(const Launch& L, int rows, int n_experts, int top_k, int H, int I, const MoeScratch* sc,
+                           int gu_terms, int dn_terms) {
+  if (rows <= 0 || !nvfp4_prompt(L, rows) || opts(L).moe_nvfp4 != 2 || !moe_w4a4_supported()) return false;
+  if (gu_terms < 1 || gu_terms > kMoeA4Terms || dn_terms < 1 || dn_terms > kMoeA4Terms) return false;
+  if (!sc || !sc->down_buf || !sc->tasks || !sc->n_tasks || !sc->pairs || n_experts > sc->max_experts ||
+      top_k > sc->max_top_k)
+    return false;
+  bool a4_gu = false, a4_dn = false;
+  nvfp4_chunk_rows(L, rows, n_experts, top_k, H, size_t(H), sc, true, &a4_gu, gu_terms);
+  nvfp4_chunk_rows(L, rows, n_experts, top_k, I, size_t(top_k) * size_t(I), sc, true, &a4_dn, dn_terms);
+  return a4_gu && a4_dn;
+}
+
+int moe_bank_gate_up_grouped_nvfp4_act16(const float* x, int ldx, const ExpertMat& W_meta, const ExpertGroupTable& gt,
+                                         const int* eidx, int rows, int top_k, int I, int K, const MoeAct& mact,
+                                         bf16* out, int ld_out, const MoeScratch* sc, const Launch& L,
+                                         const ExpertGroupTable* gt_up, MoeStaged* staged, int grouped_in,
+                                         int terms) {
+  if (!gt.group_base || gt.group_experts <= 0)
+    throw std::logic_error("moe_bank_gate_up_grouped_nvfp4_act16: missing ExpertGroupTable");
+  if (gt_up && (!gt_up->group_base || gt_up->group_experts != gt.group_experts))
+    throw std::logic_error("moe_bank_gate_up_grouped_nvfp4_act16: gt_up requires matching gt ExpertGroupTable");
+  if (W_meta.N != 2 * I && !(gt_up && W_meta.N == I))
+    throw std::logic_error("moe_bank_gate_up_grouped_nvfp4_act16: fused requires packed gate|up (N == 2*I) or "
+                           "separate gt_up (N == I)");
+  if (terms != 1 && terms != 2)
+    throw std::logic_error("moe_bank_gate_up_grouped_nvfp4_act16: terms must be 1 or 2");
+  if (!out) throw std::logic_error("moe_bank_gate_up_grouped_nvfp4_act16: missing bf16 activation output");
+  const ExpertGroupTable gt_up_val = gt_up ? *gt_up : ExpertGroupTable{};
+  if (K % 128 == 0)
+    return launch_nvfp4_gu<128>(x, ldx, W_meta, eidx, rows, top_k, I, K, mact, true, reinterpret_cast<float*>(out),
+                                ld_out, sc, L, -1, staged, gt, gt_up_val, grouped_in, terms, true);
+  if (K % 64 == 0)
+    return launch_nvfp4_gu<64>(x, ldx, W_meta, eidx, rows, top_k, I, K, mact, true, reinterpret_cast<float*>(out),
+                               ld_out, sc, L, -1, staged, gt, gt_up_val, grouped_in, terms, true);
+  throw std::runtime_error("moe_bank_gate_up_grouped_nvfp4_act16: K must be multiple of 64");
+}
+
+void moe_bank_down_grouped_nvfp4_act16(const bf16* act, int ld_act, const ExpertMat& W_meta,
+                                       const ExpertGroupTable& gt, const int* eidx, const float* ew, int rows,
+                                       int top_k, int H, int K, float* out, int ld_out, bool accumulate,
+                                       const MoeScratch* sc, const Launch& L, int grouped, SharedExpertSum shared,
+                                       int terms) {
+  if (!gt.group_base || gt.group_experts <= 0)
+    throw std::logic_error("moe_bank_down_grouped_nvfp4_act16: missing ExpertGroupTable");
+  if (terms != 1 && terms != 2)
+    throw std::logic_error("moe_bank_down_grouped_nvfp4_act16: terms must be 1 or 2");
+  if (!act) throw std::logic_error("moe_bank_down_grouped_nvfp4_act16: missing bf16 activations");
+  if (K % 128 == 0)
+    launch_nvfp4_down<128>(nullptr, ld_act, W_meta, eidx, ew, rows, top_k, H, K, out, ld_out, accumulate, sc, L,
+                           nullptr, grouped, -1, false, nullptr, nullptr, gt, shared, nullptr, terms, act);
+  else if (K % 64 == 0)
+    launch_nvfp4_down<64>(nullptr, ld_act, W_meta, eidx, ew, rows, top_k, H, K, out, ld_out, accumulate, sc, L,
+                          nullptr, grouped, -1, false, nullptr, nullptr, gt, shared, nullptr, terms, act);
+  else
+    throw std::runtime_error("moe_bank_down_grouped_nvfp4_act16: K must be multiple of 64");
+}
+
+bool moe_bank_down_grouped_nvfp4_act16_keep(const bf16* act, int ld_act, const ExpertMat& W_meta,
+                                            const ExpertGroupTable& gt, const int* eidx, const float* ew, int rows,
+                                            int top_k, int H, int K, float* out, int ld_out, bool accumulate,
+                                            const MoeScratch* sc, const Launch& L, int grouped, SharedExpertSum shared,
+                                            int terms) {
+  if (!gt.group_base || gt.group_experts <= 0)
+    throw std::logic_error("moe_bank_down_grouped_nvfp4_act16_keep: missing ExpertGroupTable");
+  if (!shared) throw std::logic_error("moe_bank_down_grouped_nvfp4_act16_keep: no shared expert sum to leave");
+  if (terms != 1 && terms != 2)
+    throw std::logic_error("moe_bank_down_grouped_nvfp4_act16_keep: terms must be 1 or 2");
+  if (!act) throw std::logic_error("moe_bank_down_grouped_nvfp4_act16_keep: missing bf16 activations");
+  bool kept = false;
+  if (K % 128 == 0)
+    launch_nvfp4_down<128>(nullptr, ld_act, W_meta, eidx, ew, rows, top_k, H, K, out, ld_out, accumulate, sc, L,
+                           nullptr, grouped, -1, false, nullptr, nullptr, gt, shared, &kept, terms, act);
+  else if (K % 64 == 0)
+    launch_nvfp4_down<64>(nullptr, ld_act, W_meta, eidx, ew, rows, top_k, H, K, out, ld_out, accumulate, sc, L,
+                          nullptr, grouped, -1, false, nullptr, nullptr, gt, shared, &kept, terms, act);
+  else
+    throw std::runtime_error("moe_bank_down_grouped_nvfp4_act16_keep: K must be multiple of 64");
+  return kept;
 }
 
 bool moe_grouped_blocks_takes(const ExpertMat& W_meta, int rows, int top_k, int K, const MoeScratch* sc,
