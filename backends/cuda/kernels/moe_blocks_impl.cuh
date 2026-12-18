@@ -66,6 +66,20 @@ __device__ __forceinline__ float moe_act_round(const MoeAct& mact, float situ_be
   if constexpr (MACT) return moe_act_val(mact, g, u, e, col, I);
   else return moe_situ(g, u, situ_beta, situ_linear_beta, exact);
 }
+// moe_situ as one function a translation unit holds once, not inlined: the wide (one tile), MMA and gu_nostage kernels
+// call it for each output after their loop over K, rather than holding a copy of its fast and exact forms an output
+// (most of a fused instance's code).  The same operations on the same values: the same bits.  The dp4a, mmq, a16h and
+// two-tile wide kernels keep it inline: called, it took stack or registers there.
+__device__ __noinline__ float moe_situ_call(float g, float u, float beta, float linear_beta, bool exact) {
+  return moe_situ(g, u, beta, linear_beta, exact);
+}
+// moe_act_round through moe_situ_call (MACT's mact activation stays inline: MXFP4's instances alone have it).
+template <bool MACT>
+__device__ __forceinline__ float moe_act_round_call(const MoeAct& mact, float situ_beta, float situ_linear_beta,
+                                                    float g, float u, int e, int col, int I, bool exact) {
+  if constexpr (MACT) return moe_act_val(mact, g, u, e, col, I);
+  else return moe_situ_call(g, u, situ_beta, situ_linear_beta, exact);
+}
 
 __device__ __forceinline__ float moe_a16h_scale(float m) {
   if (!(m > 0.f) || !isfinite(m)) return 1.f;
@@ -1053,16 +1067,18 @@ struct MoeMmaSmem {
   typename F::Local local;
 };
 
-// MACT: gpt-oss's fused activation (moe_act_round), mact at the end where the other instances read none.
-template <class F, bool FUSE_ACT, bool IS_DOWN, int CT, bool MACT = false>
+// MACT: gpt-oss's fused activation (moe_act_round), mact at the end where the other instances read none.  row_div: a
+// pair's staged row is the pair over it (top_k on gate|up, 1 on the down projection, whose rows are its pairs), so
+// unfused gate|up and down share an instance (launch_mma_q8).
+template <class F, bool FUSE_ACT, int CT, bool MACT = false>
 __global__ void __launch_bounds__(32 * kMoeMmaTileWarps * CT)
     k_moe_blocks_q8_mma(Tables T, const int8_t* __restrict__ q8_a, const float* __restrict__ q8_d,
                         const float* __restrict__ q8_s, const uint8_t* __restrict__ W,
                         const uint16_t* __restrict__ D, const float* __restrict__ RS, int N_exp, int I_or_H, int K,
                         const MoeTask* __restrict__ tasks, const int* __restrict__ n_tasks,
-                        const int* __restrict__ pairs, int top_k, float situ_beta, float situ_linear_beta,
+                        const int* __restrict__ pairs, int row_div, float situ_beta, float situ_linear_beta,
                         float* __restrict__ out, int ld_out, int exact_situ, MoeAct mact, ExpertGroupTable gt) {
-  static_assert(!MACT || (FUSE_ACT && !IS_DOWN));
+  static_assert(!MACT || FUSE_ACT);
   pdl_trigger();
   using S = MoeMmaSmem<F, CT>;
   static constexpr int GROUPS = F::kValues / 32;
@@ -1082,7 +1098,7 @@ __global__ void __launch_bounds__(32 * kMoeMmaTileWarps * CT)
   if (tid < nb) {
     const int pid = pairs[tk.p0 + tid];
     sm.pids[tid] = pid;
-    sm.rids[tid] = IS_DOWN ? pid : (pid / top_k);
+    sm.rids[tid] = pid / row_div;
   }
   F::tables(T, sm.local);
   __syncthreads();
@@ -1093,11 +1109,6 @@ __global__ void __launch_bounds__(32 * kMoeMmaTileWarps * CT)
   const int N_work = FUSE_ACT ? I_or_H : N_exp;
   const int n0 = (int(blockIdx.x) * CT + ct) * 8;
   const float rs = RS ? RS[e] : 1.f;
-
-  const int col0 = min(n0 + g, N_exp - 1);
-  const size_t r0_idx = size_t(e) * N_exp + col0;
-  const uint8_t* wn0 = W + r0_idx * blocks * F::kStride;
-  const uint16_t* dn0 = D + r0_idx * blocks * F::kScales;
 
   auto stage = [&](int j, int buf) {
     const int n_s = min(32, units - 32 * j);
@@ -1165,48 +1176,80 @@ __global__ void __launch_bounds__(32 * kMoeMmaTileWarps * CT)
   };
 
   Ahead ahead;
-  if (n0 < N_work) load_ahead(ahead, 0, wn0, dn0);
-  stage(0, 0);
-  for (int j = 0; j < spans; ++j) {
-    cp_async_wait<0>();
-    __syncthreads();
-    if (j + 1 < spans) stage(j + 1, (j + 1) & 1);
-    if (n0 < N_work) compute_half(j, j & 1, wn0, dn0, ahead);
-  }
-
-  // Exact same 32-stream balanced binary tree as k_moe_blocks_q8_dp4a.
-#pragma unroll
-  for (int e4 = 0; e4 < 4; ++e4)
-    sm.tree[ct][wi][lane][e4] =
-        ((acc[0][e4] + acc[1][e4]) + (acc[2][e4] + acc[3][e4])) +
-        ((acc[4][e4] + acc[5][e4]) + (acc[6][e4] + acc[7][e4]));
-  __syncthreads();
-  float vg[4];
-  if (wi == 0) {
-#pragma unroll
-    for (int e4 = 0; e4 < 4; ++e4)
-      vg[e4] = ((sm.tree[ct][0][lane][e4] + sm.tree[ct][1][lane][e4]) +
-                (sm.tree[ct][2][lane][e4] + sm.tree[ct][3][lane][e4])) *
-               rs;
-  }
   if constexpr (FUSE_ACT) {
-    __syncthreads();
-    zero_acc();
-    const size_t r1_idx = size_t(e) * N_exp + min(n0 + g + I_or_H, N_exp - 1);
-    const uint8_t* wn1 = W + r1_idx * blocks * F::kStride;
-    const uint16_t* dn1 = D + r1_idx * blocks * F::kScales;
-    if (n0 < N_work) load_ahead(ahead, 0, wn1, dn1);
-    if (spans == 1) {
-      if (n0 < N_work) compute_half(0, 0, wn1, dn1, ahead);
-    } else {
-      stage(0, 0);
-      for (int j = 0; j < spans; ++j) {
-        cp_async_wait<0>();
+    // The gate's columns, then the up's, through one copy of the span loop (a loop of two, not unrolled): each
+    // column's sums as before, the instance half as long.  The up's pass where K is one span keeps the rows staged.
+    // MACT's (MXFP4's, 64 registers a thread) two passes unrolled, the up's on one span apart: in the loop they kept
+    // more on the stack.
+    float vg[4];
+    auto run_part = [&](int part) {
+      const size_t ri = size_t(e) * N_exp + min(n0 + g + part * I_or_H, N_exp - 1);
+      const uint8_t* wn = W + ri * blocks * F::kStride;
+      const uint16_t* dn = D + ri * blocks * F::kScales;
+      if (part) {
         __syncthreads();
-        if (j + 1 < spans) stage(j + 1, (j + 1) & 1);
-        if (n0 < N_work) compute_half(j, j & 1, wn1, dn1, ahead);
+        zero_acc();
       }
+      if (n0 < N_work) load_ahead(ahead, 0, wn, dn);
+      const bool restage = !part || spans > 1;
+      if (MACT && !restage) {
+        if (n0 < N_work) compute_half(0, 0, wn, dn, ahead);
+      } else {
+        if (restage) stage(0, 0);
+        for (int j = 0; j < spans; ++j) {
+          if (restage) {
+            cp_async_wait<0>();
+            __syncthreads();
+          }
+          if (j + 1 < spans) stage(j + 1, (j + 1) & 1);
+          if (n0 < N_work) compute_half(j, j & 1, wn, dn, ahead);
+        }
+      }
+      // Exact same 32-stream balanced binary tree as k_moe_blocks_q8_dp4a.
+#pragma unroll
+      for (int e4 = 0; e4 < 4; ++e4)
+        sm.tree[ct][wi][lane][e4] =
+            ((acc[0][e4] + acc[1][e4]) + (acc[2][e4] + acc[3][e4])) +
+            ((acc[4][e4] + acc[5][e4]) + (acc[6][e4] + acc[7][e4]));
+      __syncthreads();
+      if (wi == 0) {
+#pragma unroll
+        for (int e4 = 0; e4 < 4; ++e4) {
+          const float v = ((sm.tree[ct][0][lane][e4] + sm.tree[ct][1][lane][e4]) +
+                           (sm.tree[ct][2][lane][e4] + sm.tree[ct][3][lane][e4])) *
+                          rs;
+          if (!part) {
+            vg[e4] = v;
+            continue;
+          }
+          const int r = g + 8 * (e4 >> 1), col = n0 + 2 * t4 + (e4 & 1);
+          if (r < nb && col < N_work)
+            out[size_t(sm.pids[r]) * ld_out + col] = moe_act_round_call<MACT>(
+                mact, situ_beta, situ_linear_beta, vg[e4], v, e_global, col, I_or_H, exact_situ != 0);
+        }
+      }
+    };
+    if constexpr (MACT) {
+      run_part(0);
+      run_part(1);
+    } else {
+#pragma unroll 1
+      for (int part = 0; part < 2; ++part) run_part(part);
     }
+  } else {
+    const size_t r0_idx = size_t(e) * N_exp + min(n0 + g, N_exp - 1);
+    const uint8_t* wn0 = W + r0_idx * blocks * F::kStride;
+    const uint16_t* dn0 = D + r0_idx * blocks * F::kScales;
+    if (n0 < N_work) load_ahead(ahead, 0, wn0, dn0);
+    stage(0, 0);
+    for (int j = 0; j < spans; ++j) {
+      cp_async_wait<0>();
+      __syncthreads();
+      if (j + 1 < spans) stage(j + 1, (j + 1) & 1);
+      if (n0 < N_work) compute_half(j, j & 1, wn0, dn0, ahead);
+    }
+
+    // Exact same 32-stream balanced binary tree as k_moe_blocks_q8_dp4a.
 #pragma unroll
     for (int e4 = 0; e4 < 4; ++e4)
       sm.tree[ct][wi][lane][e4] =
@@ -1217,20 +1260,11 @@ __global__ void __launch_bounds__(32 * kMoeMmaTileWarps * CT)
 #pragma unroll
       for (int e4 = 0; e4 < 4; ++e4) {
         const int r = g + 8 * (e4 >> 1), col = n0 + 2 * t4 + (e4 & 1);
-        if (r < nb && col < N_work) {
-          const float vu = ((sm.tree[ct][0][lane][e4] + sm.tree[ct][1][lane][e4]) +
-                            (sm.tree[ct][2][lane][e4] + sm.tree[ct][3][lane][e4])) *
-                           rs;
-          out[size_t(sm.pids[r]) * ld_out + col] = moe_act_round<MACT>(mact, situ_beta, situ_linear_beta, vg[e4], vu,
-                                                                       e_global, col, I_or_H, exact_situ != 0);
-        }
+        const float vg = ((sm.tree[ct][0][lane][e4] + sm.tree[ct][1][lane][e4]) +
+                          (sm.tree[ct][2][lane][e4] + sm.tree[ct][3][lane][e4])) *
+                         rs;
+        if (r < nb && col < N_work) out[size_t(sm.pids[r]) * ld_out + col] = vg;
       }
-    }
-  } else if (wi == 0) {
-#pragma unroll
-    for (int e4 = 0; e4 < 4; ++e4) {
-      const int r = g + 8 * (e4 >> 1), col = n0 + 2 * t4 + (e4 & 1);
-      if (r < nb && col < N_work) out[size_t(sm.pids[r]) * ld_out + col] = vg[e4];
     }
   }
 }
@@ -1264,17 +1298,18 @@ inline MoeWideLayout moe_wide_layout(int K, int R) {
   return l;
 }
 
-// MACT: gpt-oss's fused activation (moe_act_round), mact at the end where the other instances read none.
-template <class F, bool FUSE_ACT, bool IS_DOWN, int MT, bool MACT = false>
+// MACT: gpt-oss's fused activation (moe_act_round), mact at the end where the other instances read none.  row_div:
+// as k_moe_blocks_q8_mma's.
+template <class F, bool FUSE_ACT, int MT, bool MACT = false>
 __global__ void __launch_bounds__(512 / MT)
     k_moe_blocks_q8_wide(Tables T, const int8_t* __restrict__ q8_a, const float* __restrict__ q8_d,
                          const float* __restrict__ q8_s, const uint8_t* __restrict__ W,
                          const uint16_t* __restrict__ D, const float* __restrict__ RS, int N_exp, int I_or_H, int K,
                          const MoeTask* __restrict__ tasks, const int* __restrict__ n_tasks,
-                         const int* __restrict__ pairs, int top_k, float situ_beta, float situ_linear_beta,
+                         const int* __restrict__ pairs, int row_div, float situ_beta, float situ_linear_beta,
                          MoeWideLayout lay, int sets, float* __restrict__ out, int ld_out, int exact_situ,
                          MoeAct mact, ExpertGroupTable gt) {
-  static_assert(!MACT || (FUSE_ACT && !IS_DOWN));
+  static_assert(!MACT || FUSE_ACT);
   pdl_trigger();
   constexpr int GROUPS = F::kValues / 32, NW = 16 / MT, THREADS = 32 * NW, R = 16 * MT;
   constexpr bool MINS = F::kFlatRun != 0;
@@ -1294,7 +1329,7 @@ __global__ void __launch_bounds__(512 / MT)
   if (tid < nb) {
     const int pid = pairs[tk.p0 + tid];
     pids[tid] = pid;
-    rids[tid] = IS_DOWN ? pid : (pid / top_k);
+    rids[tid] = pid / row_div;
   }
   F::tables(T, local);
   __syncthreads();
@@ -1374,8 +1409,29 @@ __global__ void __launch_bounds__(512 / MT)
     const int n0 = ((int(blockIdx.x) * sets + set) * NW + warp) * 8;
     if (n0 >= N_work) return;
     float vg[MT][4], vu[MT][4];
-    column(n0, 0, vg);
-    if constexpr (FUSE_ACT) column(n0, I_or_H, vu);
+    if constexpr (FUSE_ACT && MT == 2) {
+      // Two tiles' (256 threads): unrolled, the activation inline: the loop below and the called activation took
+      // more than 128 registers or a stack there (two blocks an SM where K leaves room for them).
+      column(n0, 0, vg);
+      column(n0, I_or_H, vu);
+    } else if constexpr (FUSE_ACT) {
+      // The gate's columns, then the up's, through one copy of the column code (a loop of two, not unrolled): each
+      // column's sums as before, the instance half as long.
+#pragma unroll 1
+      for (int part = 0; part < 2; ++part) {
+        float v[MT][4];
+        column(n0, part * I_or_H, v);
+#pragma unroll
+        for (int mi = 0; mi < MT; ++mi)
+#pragma unroll
+          for (int e4 = 0; e4 < 4; ++e4) {
+            if (part) vu[mi][e4] = v[mi][e4];
+            else vg[mi][e4] = v[mi][e4];
+          }
+      }
+    } else {
+      column(n0, 0, vg);
+    }
 #pragma unroll
     for (int mi = 0; mi < MT; ++mi)
 #pragma unroll
@@ -1383,9 +1439,12 @@ __global__ void __launch_bounds__(512 / MT)
         const int r = 16 * mi + g + 8 * (e4 >> 1), col = n0 + 2 * t4 + (e4 & 1);
         if (r >= nb || col >= N_work) continue;
         float& o = out[size_t(pids[r]) * ld_out + col];
-        if constexpr (FUSE_ACT)
+        if constexpr (FUSE_ACT && MT == 2)
           o = moe_act_round<MACT>(mact, situ_beta, situ_linear_beta, vg[mi][e4], vu[mi][e4], e_global, col, I_or_H,
                                   exact_situ != 0);
+        else if constexpr (FUSE_ACT)
+          o = moe_act_round_call<MACT>(mact, situ_beta, situ_linear_beta, vg[mi][e4], vu[mi][e4], e_global, col,
+                                       I_or_H, exact_situ != 0);
         else
           o = vg[mi][e4];
       }
@@ -1495,7 +1554,7 @@ __global__ void __launch_bounds__(128)
       const float u = warp_tree_sum(au[0]) * rs;
       if (lane == 0)
         out[size_t(r * top_k + k_slot) * ld_out + col] =
-            moe_act_round<MACT>(mact, situ_beta, situ_linear_beta, g, u, e, col, I, false);
+            moe_act_round_call<MACT>(mact, situ_beta, situ_linear_beta, g, u, e, col, I, false);
     } else if (lane == 0) {
       out[size_t(r * top_k + k_slot) * ld_out + col] = g;
     }
@@ -1552,14 +1611,15 @@ __global__ void __launch_bounds__(128)
   }
 }
 
-template <class F, bool FUSE_ACT, bool IS_DOWN, bool MACT = false>
+// row_div: as k_moe_blocks_q8_mma's (1 on the down projection).
+template <class F, bool FUSE_ACT, bool MACT = false>
 __global__ void __launch_bounds__(128)
     k_moe_blocks_a16h_grouped(Tables T, const float* __restrict__ x, int ldx, const uint8_t* __restrict__ W,
                               const uint16_t* __restrict__ D, const float* __restrict__ RS, int N_exp, int I_or_H,
                               int K, const MoeTask* __restrict__ tasks, const int* __restrict__ n_tasks,
-                              const int* __restrict__ pairs, int top_k, float situ_beta, float situ_linear_beta,
+                              const int* __restrict__ pairs, int row_div, float situ_beta, float situ_linear_beta,
                               float* __restrict__ out, int ld_out, MoeAct mact) {
-  static_assert(!MACT || (FUSE_ACT && !IS_DOWN));
+  static_assert(!MACT || FUSE_ACT);
   constexpr int BT = 4;
   const int tid_y = int(blockIdx.y);
   if (tid_y >= *n_tasks) return;
@@ -1589,7 +1649,7 @@ __global__ void __launch_bounds__(128)
 #pragma unroll
     for (int b = 0; b < BT; ++b) {
       pids[b] = b < nb ? pairs[tk.p0 + off + b] : 0;
-      rids[b] = IS_DOWN ? pids[b] : (pids[b] / top_k);
+      rids[b] = pids[b] / row_div;
     }
     float row_sc[BT] = {};
     for (int b = 0; b < nb; ++b) {
@@ -1660,6 +1720,9 @@ void launch_mma_q8(const ExpertMat& W, int I_or_H, int K, int top_k, MoeAct mact
                    const ExpertGroupTable* gt = nullptr) {
   const ExpertGroupTable gt_val = gt ? *gt : ExpertGroupTable{};
   const float beta = moe_blocks_beta(mact), lbeta = moe_situ_linear_beta(mact);
+  // A pair's staged row: the pair over top_k on gate|up, the pair itself on the down projection (its rows are the
+  // pairs: a divisor of 1), so unfused gate|up and down share each kernel's instance.
+  const int row_div = IS_DOWN ? 1 : top_k;
   const MoeWideLayout lay = moe_wide_layout<F>(K, rows);
   // The wide kernel where it is faster: always, but for the types that decode cheaply (32 values a block, no minimum:
   // Q4_0, Q5_0, Q8_0, IQ4_NL, MXFP4) over K past one span on 16-row tasks whose experts average fewer than 49 rows
@@ -1680,12 +1743,12 @@ void launch_mma_q8(const ExpertMat& W, int I_or_H, int K, int top_k, MoeAct mact
     auto run = [&](auto mt) {
       constexpr int MT = decltype(mt)::value;
       static const bool ready =
-          set_dynamic_smem(k_moe_blocks_q8_wide<F, FUSE_ACT, IS_DOWN, MT, MACT>, kMoeWideMaxSmem);
+          set_dynamic_smem(k_moe_blocks_q8_wide<F, FUSE_ACT, MT, MACT>, kMoeWideMaxSmem);
       (void)ready;
-      k_moe_blocks_q8_wide<F, FUSE_ACT, IS_DOWN, MT, MACT>
+      k_moe_blocks_q8_wide<F, FUSE_ACT, MT, MACT>
           <<<dim3(ceil_div(N_work, 128 / MT * sets), max_tiles), 512 / MT, lay.bytes, st>>>(
               block_tables(), sc->q8_a, sc->q8_d, sc->q8_s, W.blk.data, W.blk.scales, W.rs, W.N, I_or_H, K, sc->tasks,
-              sc->n_tasks, sc->pairs, top_k, beta, lbeta, lay, sets, out, ld_out, int(exact_situ), mact, gt_val);
+              sc->n_tasks, sc->pairs, row_div, beta, lbeta, lay, sets, out, ld_out, int(exact_situ), mact, gt_val);
     };
     if (rows == 32) run(std::integral_constant<int, 2>{});
     else run(std::integral_constant<int, 1>{});
@@ -1693,14 +1756,14 @@ void launch_mma_q8(const ExpertMat& W, int I_or_H, int K, int top_k, MoeAct mact
   }
   if (rows != 16) throw std::logic_error("moe: tasks of " + std::to_string(rows) + " rows for the 16-row MMA kernel");
   constexpr size_t smem = sizeof(MoeMmaSmem<F, kMoeMmaCT<F>>);
-  static const bool ready = set_dynamic_smem(k_moe_blocks_q8_mma<F, FUSE_ACT, IS_DOWN, kMoeMmaCT<F>, MACT>, smem);
+  static const bool ready = set_dynamic_smem(k_moe_blocks_q8_mma<F, FUSE_ACT, kMoeMmaCT<F>, MACT>, smem);
   (void)ready;
   const int N_work = FUSE_ACT ? I_or_H : W.N;
   const dim3 grid(ceil_div(N_work, 8 * kMoeMmaCT<F>), max_tiles);
-  k_moe_blocks_q8_mma<F, FUSE_ACT, IS_DOWN, kMoeMmaCT<F>, MACT>
+  k_moe_blocks_q8_mma<F, FUSE_ACT, kMoeMmaCT<F>, MACT>
       <<<grid, 32 * kMoeMmaTileWarps * kMoeMmaCT<F>, smem, st>>>(
           block_tables(), sc->q8_a, sc->q8_d, sc->q8_s, W.blk.data, W.blk.scales, W.rs, W.N, I_or_H, K, sc->tasks,
-          sc->n_tasks, sc->pairs, top_k, beta, lbeta, out, ld_out, int(exact_situ), mact, gt_val);
+          sc->n_tasks, sc->pairs, row_div, beta, lbeta, out, ld_out, int(exact_situ), mact, gt_val);
 }
 
 // ---- Prompt passes of more than 16 rows: 64-row tiles (moe_mmq) -------------------------------------------------
@@ -2507,12 +2570,12 @@ void moe_blocks_gu(const float* x, int ldx, const ExpertMat& W, const int* eidx,
     const dim3 grid(ceil_div(N_work, 4), max_tiles);
     if (fuse_act)
       moe_blocks_own<F>(own, "moe_gate_up", [&](auto o) {
-        k_moe_blocks_a16h_grouped<F, true, false, o.value><<<grid, 128, 0, st>>>(
+        k_moe_blocks_a16h_grouped<F, true, o.value><<<grid, 128, 0, st>>>(
             T, x, ldx, W.blk.data, W.blk.scales, W.rs, W.N, I, K, sc->tasks, sc->n_tasks, sc->pairs, top_k, beta,
             lbeta, out, ld_out, mact);
       });
     else
-      k_moe_blocks_a16h_grouped<F, false, false><<<grid, 128, 0, st>>>(
+      k_moe_blocks_a16h_grouped<F, false><<<grid, 128, 0, st>>>(
           T, x, ldx, W.blk.data, W.blk.scales, W.rs, W.N, I, K, sc->tasks, sc->n_tasks, sc->pairs, top_k, beta, lbeta,
           out, ld_out, mact);
     return;
@@ -2567,8 +2630,8 @@ bool moe_blocks_down(const float* act, int ld_act, const ExpertMat& W, const int
   }
   if (W.blk.q8) throw std::runtime_error("moe_down: Q8 block experts require Q8 staging scratch");
   if ((rows > 1 || bank.first >= 0) && sc && sc->tasks && sc->down_buf && max_tiles > 0) {
-    k_moe_blocks_a16h_grouped<F, false, true><<<dim3(ceil_div(H, 4), max_tiles), 128, 0, st>>>(
-        T, act, ld_act, W.blk.data, W.blk.scales, W.rs, H, H, K, sc->tasks, sc->n_tasks, sc->pairs, top_k, 0.f, 0.f,
+    k_moe_blocks_a16h_grouped<F, false><<<dim3(ceil_div(H, 4), max_tiles), 128, 0, st>>>(
+        T, act, ld_act, W.blk.data, W.blk.scales, W.rs, H, H, K, sc->tasks, sc->n_tasks, sc->pairs, 1, 0.f, 0.f,
         sc->down_buf, H, MoeAct{});
     return true;
   }
