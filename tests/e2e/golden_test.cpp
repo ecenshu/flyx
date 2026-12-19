@@ -926,8 +926,8 @@ void tree_round_before_strata(const std::string& model, const std::string& backe
     std::printf("  --   a tree round before strata's switch: the file reads every position\n");
     return;
   }
-  // Auto takes no switch only where strata's kernels do not take the model's attention (the tiny Llama's 8 query
-  // heads a KV head), where an explicit strata is refused; there auto reads every position exactly.
+  // Auto takes no switch only where strata's kernels do not take the model's attention (gpt-oss's sinks), where an
+  // explicit strata is refused; there auto reads every position exactly.
   flyx_seq_size size{};
   const bool no_switch =
       e->api()->seq_size(e->bmodel(), &e->kv_layout(), &size) == 0 && size.strata_from >= o.max_ctx;
@@ -935,18 +935,14 @@ void tree_round_before_strata(const std::string& model, const std::string& backe
   seven.method_arg = 7;
   check(e->api()->seq_size(e->bmodel(), &seven, &size) != 0, "auto with a copy of 7 bits: refused, switch or not");
   // What to expect apart from the backend's own say (strata_supported and the copy's sinks, which auto and an explicit
-  // strata both read): of the models this runs on, the tiny Llama's attention (MiniCPM5-1B's: 8 query heads a KV head
-  // of 128) has no strata kernels, and the tiny gpt-oss's has sinks, which the copy's kernels do not take.
+  // strata both read): of the models this runs on, the tiny gpt-oss has sinks, which the copy's kernels do not take
+  // (hd=128 G=8/16 gained strata kernels in attention_strata.cu).
   bool kernels = true;
   const flyx_model_desc& d = e->model().desc();
   for (int i = 0; i < d.n_blocks; ++i)
-    if (const flyx_block& b = d.blocks[i];
-        b.kind == FLYX_BLOCK_ATTN &&
-        ((b.attn.head_dim == 128 && b.attn.n_heads == 8 * b.attn.n_kv) || b.attn.sinks >= 0))
-      kernels = false;
+    if (const flyx_block& b = d.blocks[i]; b.kind == FLYX_BLOCK_ATTN && b.attn.sinks >= 0) kernels = false;
   check(no_switch != kernels, kernels ? "a model strata has kernels for: auto switches"
-                                     : "a model strata has no kernels for (the tiny Llama's heads, gpt-oss's sinks): "
-                                       "auto takes no switch");
+                                     : "a model strata has no kernels for (gpt-oss's sinks): auto takes no switch");
   EngineOptions strata = o;
   strata.kv_method = "strata";
   std::string why;
@@ -3169,23 +3165,16 @@ int plain_only(const json& g, const std::string& model, const std::string& backe
   }
   int k = 0;
   std::string err;
-  {  // The K/V cache the caller does not choose: binary16 on a Llama (FP8 moves its next tokens visibly), on a gpt-oss
-     // (models/gpt_oss: until a real model's measures say FP8 costs nothing) and where the device has room for it
-     // (Engine::roomy: 32 GB left after the weights), else FP8
+  {  // The K/V cache the caller does not choose: FP8 on every architecture whose kernels support FP8 K/V
+     // (Model::kv_fp8_by_default), regardless of free GPU memory.
     EngineOptions o;
     o.backend = backend;
     o.max_ctx = 512;
     o.speculative = false;
     Engine e;
     check(e.load(model, o, &err), "default K/V cache: load: " + err);
-    const std::string arch = e.model_file().arch();
-    const bool llama = arch == "llama", oss = arch == "gpt-oss", roomy = e.roomy();
-    check(e.options().kv == (llama || oss || roomy ? FLYX_KV_16 : FLYX_KV_FP8),
-          std::string("default K/V cache: ") +
-              (llama   ? "binary16 on a Llama"
-               : oss   ? "binary16 on a gpt-oss"
-               : roomy ? "binary16 with room"
-                       : "FP8 on a Qwen3"));
+    check(e.model().kv_fp8_by_default() && e.options().kv == FLYX_KV_FP8,
+          "default K/V cache: FP8 on " + e.model_file().arch());
   }
   // A file held to its own plain decoding is held to it after a prompt's pass of more than 16 rows too, but where its
   // golden file says its passes round apart from its rounds ("own_through_passes": false: the tiny gpt-oss, whose
@@ -4762,6 +4751,7 @@ int main(int argc, char** argv) {
       EngineOptions hp_opt;
       hp_opt.backend = backend;
       hp_opt.backend_options = plain->options().backend_options;
+      hp_opt.kv = plain->options().kv;
       hp_opt.speculative = false;
       hp_opt.drafter = "none";
       hp_opt.max_ctx = 512;
