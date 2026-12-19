@@ -306,7 +306,8 @@ struct Scratch {
   int* q8_count = nullptr;
   // A round's GEMM in 8 bits whose streams are split among blocks of threads (k_round_blocks_split): each set's sums
   // a tile of 8 columns (round_parts_cap floats), and a counter per tile (round_count_cap), zero between launches.
-  // k_rel_round_gqa and DIRECT_R1 k_moe_nvfp4_mma also share round_count as zero-between-launch combine counters.
+  // k_rel_round_gqa and DIRECT_R1 k_moe_nvfp4_mma also share round_count as zero-between-launch combine counters, and
+  // the NVFP4 experts' prompt tiles (k_moe_w4a4_tiles) its first two as their tile queue, zero between launches too.
   float* round_parts = nullptr;
   size_t round_parts_cap = 0;
   int* round_count = nullptr;
@@ -505,6 +506,13 @@ bool gemm_tuning_compiled_for(int tuning, int cc);
 // Whether kernels launch as programmatic dependents on the GPU of this table unless the options say.
 bool gemm_tuning_pdl(int tuning);
 int gemm_tuning_expert_prefill(int tuning);
+// The tile configuration gemm_w4a4 takes for a prompt pass of M rows on this table's GPU: 4 (the TMA pipeline) from
+// its w4a4_tma_rows where K % 256 == 0, else -1 (gemm_w4a4's own choice).  Every configuration gives the same bits.
+int gemm_w4a4_cfg(int tuning, int M, int K);
+// Whether a Q8_0 prompt pass of `rows` rows on N x K weights takes the per-row INT8 TMA GEMM on this table's GPU (its
+// [[i8_row_tma]] rules, any of them; without any from 512 rows): that path requantizes the weights per row on each call
+// and rounds the rows otherwise than the Q8_0 kernels.
+bool gemm_i8_row_takes(int tuning, int rows, int N, int K);
 // Automatic prefill passes wider than the engine's own for a model of MXFP4 pass experts (mxfp4_pass_model) on the
 // GPU of this table (its wide_prefill rules, inherited as a family): the rule an expert's rows of such a pass fall in
 // (rows * top_k / n_experts on average), its passes' rows and the device memory the weights must leave for them, in
@@ -2282,7 +2290,8 @@ void quantize_rows_nvfp4_bf16(const bf16* x, int ldx, int M, int K, const float*
 // y [M, N] (=|+=) dequant(A) dequant(W)^T on NVFP4 rows A and NVFP4 weights (Q, S, RS).
 // cfg: a tile configuration (0: 128 x 128, 4 stages; 1: 128 x 256, 3; 2: 128 x 128, 2; 3: 128 x 128, 2 stages of 256
 // values of K, where K % 256 == 0, else 2; 4: 256 x 128 on a warp-specialized TMA pipeline, where K % 256 == 0, else
-// 3's rule), all the same bits; -1: 4 where K % 256 == 0, else 2.
+// 3's rule), all the same bits; -1: 2 where K % 256 != 0, else 4 past 512 rows or with glu, else 3 (gemm_w4a4_cfg:
+// a GPU table's own cut).
 // glu non-null: W is a gate|up weight [N = 2 I, K], glu [M][I] = bf16(act(g) u), act glu_act, and glu_amax [M] each
 // row's largest |stored value| (gemm_glu_staged; quantize_rows_nvfp4_bf16 rounds them for the down projection, as
 // vLLM's and SGLang's bf16 SwiGLU rows are rounded), y unused.  y16 non-null (a plain product): the product, or with
