@@ -542,6 +542,7 @@ const std::vector<OptionSpec>& option_specs() {
       flag_opt("dv_conditional", &BackendOptions::dv_conditional),
       flag_opt("fusion", &BackendOptions::fusion),
       kernel_flag_opt("gdn_round", &KernelOptions::gdn_round),
+      kernel_flag_opt("gdn_round_cluster", &KernelOptions::gdn_round_cluster),
       kernel_flag_opt("stacks", &KernelOptions::stacks),
       kernel_flag_opt("round_glu", &KernelOptions::round_glu),
       {"moe_dp4a",
@@ -584,6 +585,21 @@ const std::vector<OptionSpec>& option_specs() {
          return o.kernels.attention != kAttnAuto
                     ? (o.kernels.attention == kAttnSplit ? "attention=split" : "attention=head")
                     : "";
+       }},
+      {"qsa_union",
+       [](const std::string& key, const std::string& val, BackendOptions* o, std::string* err) {
+         if (!check_choice(key, val, {"auto", "off", "f16", "e4m3"}, err)) return false;
+         o->kernels.qsa_union = val == "off"    ? kQsaUnionOff
+                                : val == "f16"  ? kQsaUnionF16
+                                : val == "e4m3" ? kQsaUnionE4m3
+                                                : kQsaUnionAuto;
+         return true;
+       },
+       [](const BackendOptions& o, const BackendOptions& def) -> std::string {
+         if (o.kernels.qsa_union == def.kernels.qsa_union) return "";
+         const int v = o.kernels.qsa_union;
+         return std::string("qsa_union=") +
+                (v == kQsaUnionOff ? "off" : v == kQsaUnionF16 ? "f16" : v == kQsaUnionE4m3 ? "e4m3" : "auto");
        }},
       {"index_prec",
        [](const std::string& key, const std::string& val, BackendOptions* o, std::string* err) {
@@ -897,6 +913,7 @@ const std::vector<OptionSpec>& option_specs() {
        [](const BackendOptions&, const BackendOptions&) -> std::string { return ""; }},
       kernel_flag_opt("moe_mmq", &KernelOptions::moe_mmq),
       kernel_int_choice_opt("moe_nvfp4", &KernelOptions::moe_nvfp4, {"0", "1", "2"}),
+      kernel_int_choice_opt("moe_nvfp4_tile", &KernelOptions::moe_nvfp4_tile, {"16", "64"}),
       kernel_flag_opt("moe_stage_once", &KernelOptions::moe_stage_once),
       kernel_flag_opt("moe_q8_fast", &KernelOptions::moe_q8_fast),
       kernel_flag_opt("moe_w4a4_fast", &KernelOptions::moe_w4a4_fast),

@@ -141,6 +141,8 @@ inline void destroy_side(SideStream& s) {
 //                         skips it after a no-op round (measurement and tests: what the conditional node takes)
 //   fusion=0              the generic implementation of every region, no fused overrides
 //   gdn_round=0           a GDN layer's round as four kernels, not one
+//   gdn_round_cluster=0   that one kernel as one CTA a head, not a cluster of blocks (sm_90 and later; the same bits,
+//                         what GPUs before sm_90 run)
 //   stacks=0              every run of one block type in a stack its own round launch (gemm_blocks_staged_runs)
 //   round_glu=0           a round's GLU in a kernel of its own, not in the gate|up GEMM (block weights, 8 bits)
 //   side_stream=0         a round's narrow GEMMs of a stack after its wide ones, not beside them on a second stream
@@ -148,6 +150,9 @@ inline void destroy_side(SideStream& s) {
 //                         it its rank divides into), not lora_lanes' choice; other bits
 //   lora_glu=0            gate's and up's adapter products in lora_up, not taken by the SwiGLU (one-lane ranks)
 //   attention=split|head  prefill attention in float32 / no KV-head grouping (and no FP8 K/V)
+//   qsa_union=auto|off|f16|e4m3  a prompt pass's QSA attention (head dim 256, FP8 caches, 128 rows or more): the
+//                         BlockUnion kernel on e4m3 tensor cores where its code is sm_90's, else the per-row kernels
+//                         (auto, e4m3); on binary16 tensor cores everywhere (f16); never (off).  Other bits: measurement
 //   index_prec=fp32|fp16|fp8  QSA materialized group-key precision (default: fp8 e4m3 with per-group float32 scale,
 //                         ~1/4 memory; fp16: half memory; fp32: exact)
 //   gemm=rows             every GEMM on the CUDA-core row path

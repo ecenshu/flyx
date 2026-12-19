@@ -133,6 +133,11 @@ inline constexpr int kNvfp4RoundsMma = 0, kNvfp4RoundsVec = 1, kNvfp4RoundsQ8 = 
 // GPU order, expert_cpu_order=gpu).  Another arithmetic contract, not a tuning.  A load resolves it with the rounds
 // (resolve_nvfp4_decode: exact on an NVFP4 expert file under the q8 rounds unless given, else fast).
 inline constexpr int kSituFast = 0, kSituExact = 1;
+// A prompt pass's QSA attention at head dim 256 over FP8 caches (KernelOptions::qsa_union, option qsa_union): the
+// BlockUnion kernel on the e4m3 tensor cores where its code is sm_90's or later, else the per-row kernels (auto, e4m3);
+// on binary16 tensor cores on every GPU (f16); or never (off: every pass on the per-row kernels).  Other bits, not a
+// tuning: measurement and tests.
+inline constexpr int kQsaUnionAuto = -1, kQsaUnionOff = 0, kQsaUnionF16 = 1, kQsaUnionE4m3 = 2;
 struct KernelOptions {
   int tuning = -1;            // GEMM tuning table (gemm_tuning_for), -1 = the defaults
   bool row_gemms = false;     // every GEMM on the CUDA-core row path (debugging)
@@ -146,6 +151,8 @@ struct KernelOptions {
                               // the table's default, gemm_tuning_skinny_l1)
   bool head_cert = true;      // greedy rounds choose with the certified head
   bool gdn_round = true;      // a GDN layer's round in one kernel (up to 4 rows)
+  bool gdn_round_cluster = true;  // ... that kernel in clusters of blocks on sm_90 and later (false: one CTA a head,
+                                  // k_gdn_round_nocluster, the only one below sm_90; the same bits)
   bool stacks = true;         // a stack's run and the next of another block type in one round launch where compiled
                               // (gemm_blocks_staged_runs)
   bool round_glu = true;      // a round's GLU, act(gate) up, in its dp4a gate|up GEMM (gemm_blocks_round_glu_takes)
@@ -218,6 +225,8 @@ struct KernelOptions {
                               // bits; 2 (the default), NVFP4 inputs (kMoeA4Terms FP4 terms) on the block-scaled FP4
                               // tensor cores where they run (moe_w4a4_supported: sm_120a), another arithmetic contract
                               // (numerics.md), else as 1
+  int moe_nvfp4_tile = 64;    // ... moe_nvfp4 1 (and 2 where its FP4 inputs do not run) on bf16 rows: tasks of this
+                              // many rows an expert, 64 (k_moe_nvfp4_mma_wide) or 16 (k_moe_nvfp4_mma).  Same bits
   int warm = kWarmAll;        // rounds: L2 warming on the expert stream, a mask: the next MoE's router (1), loop
                               // controller (2), residual query and norm (4); the next attention's small weights
                               // (16).  0: none.  Same bits
@@ -230,6 +239,7 @@ struct KernelOptions {
   bool side_companion = true; // ... a sink or tap projection beside the wide GEMM that shares its input
   bool side_kv = true;        // ... a sliding-window round's K and V projections beside the q path
   int index_prec = 2;         // materialized QSA group_keys precision: 0 = fp32, 1 = fp16, 2 = fp8 (IndexPrec)
+  int qsa_union = kQsaUnionAuto;  // a prompt pass's QSA BlockUnion kernel and its tensor cores (kQsaUnion*)
   // Prompt-pass MoE options, each the same bits as without it (decode rounds untouched), on by default:
   bool moe_stage_once = true;  // CPU path's staged pass: a projection's inputs staged once for all its banks, and
                                 // the stage buffer sized for a whole pass of cold 8-bit inputs
@@ -1427,6 +1437,9 @@ void qsa_selected_attention(SparseIndex index, const int* selected, const float*
                             bool prefill_tc = false, const int* group_to_slot = nullptr, KvRef far = {},
                             QsaExactWindow exact_win = {}, int decode_tc_parts = 0, const Launch* L = nullptr,
                             bool stage_q8 = false);
+// stage_q8 with prefill_tc (a prompt pass of more than FLYX_MAX_ROWS rows; L's act_group 32, no act_fp4): the rows
+// [first, first + n) also in 8 bits where split_out(*L, first + n, nh hd, true) puts them, k_stage_q8's bits (the
+// BlockUnion kernel writes them in place of `out`, which is then scratch; the others write `out` and stage it).
 // The binary16 parts the QSA decode / narrow tensor-core kernel takes q and p in for `decode_tc_parts` (as
 // qsa_selected_attention's) at a shape: 1 to 3, or 0 where it runs the float32 kernel (more than 8 query heads a KV
 // head, head dims other than 128 and 256).

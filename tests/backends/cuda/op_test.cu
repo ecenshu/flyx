@@ -244,6 +244,8 @@ void run_shard_attention() {
   test_gdn(GdnDims{1, 2, 128, 128, 4}, 300, 1e-5);  // Qwen3.5 head dims, more rows than a conv block
   test_gdn(GdnDims{2, 2, 24, 16, 3}, 9, 1e-5);      // generic kernels (dk not a multiple of 16, ck 3)
   test_gdn(GdnDims{2, 4, 64, 48, 4}, 4, 1e-5);      // one-kernel round path: a partial block of state rows
+  test_gdn(GdnDims{4, 8, 128, 128, 4}, 1, 1e-5);    // one-kernel round path, Qwen3.5 head dims: plain decoding
+  test_gdn(GdnDims{4, 8, 128, 128, 4}, 2, 1e-5);    // ... an MTP round
   test_gdn(GdnDims{4, 8, 128, 128, 4}, 4, 1e-5);    // one-kernel round path, Qwen3.5 head dims
   test_gdn(GdnDims{4, 8, 128, 128, 4}, 8, 1e-5);    // one-kernel round path at its most rows
   test_gdn(GdnDims{4, 8, 128, 128, 4, 0, true}, 4, 1e-5);  // one-kernel round path, Qwen4 sigmoid output gate
@@ -342,9 +344,9 @@ int main(int argc, char** argv) {
      // rows of up to 5120 values), the 1..16-row GEMMs' planes first and plane_gap(K) apart as a session's round set
      // holds them (test_fused_producers takes the other layout too)
     // the block GEMMs' and the attention's tests stage prompt passes in 8 bits, LoopCtrl's runs a prompt pass's GEMM,
-    // gpt_oss's takes the whole of it for its passes
+    // gpt_oss's takes the whole of it for its passes, QSA's prompt pass stages its output in 8 bits
     const bool small = filtered_test && filtered_test != test_attention_family && filtered_test != test_blocks_family &&
-                       filtered_test != test_rel_attention &&
+                       filtered_test != test_rel_attention && filtered_test != test_qsa_all &&
                        filtered_test != test_inkling2_loop_ctrl && filtered_test != test_gpt_oss;
     const int rows = small ? 16 : 1024, width = small ? 5120 : 16384;
     const size_t bytes = scratch_bytes(rows, width, !small, false, true, true, 0);
