@@ -52,7 +52,8 @@ struct DrafterInfo {
 };
 constexpr DrafterInfo kDrafters[] = {
     {Drafter::kMtp, interfaces::DrafterMode::kMtp, "MTP", {.sequential = true, .stop = FLYX_STOP_STEP}},
-    {Drafter::kDFlash2, interfaces::DrafterMode::kDFlash2, "DFlash2", {.block = true, .stop = FLYX_STOP_BLOCK}},
+    {Drafter::kDFlash2, interfaces::DrafterMode::kDFlash2, "DFlash2",
+     {.block = true, .trees_by_default = true, .stop = FLYX_STOP_BLOCK}},
     {Drafter::kDFlash, interfaces::DrafterMode::kDFlash, "DFlash", {.block = true, .stop = FLYX_STOP_BLOCK}},
     {Drafter::kDSpark, interfaces::DrafterMode::kDSpark, "DSpark",
      {.block = true, .trees_by_default = true, .stop = FLYX_STOP_STEP_EARLIER}},
@@ -104,6 +105,16 @@ bool is_tapped_drafter(Drafter d) { return drafter_traits(d).block || drafter_tr
 bool drafts_trees_by_default(Drafter d, bool recurrent) {
   const DrafterTraits& t = drafter_traits(d);
   return t.trees_by_default && (!recurrent || t.trees_beside_recurrence);
+}
+
+bool target_drafts_trees_by_default(const std::vector<flyx_block>& blocks, const std::vector<Drafter>& drafters) {
+  bool recurrent = false;
+  for (const flyx_block& b : blocks) {
+    if (b.kind == FLYX_BLOCK_REL_ATTN || (b.kind == FLYX_BLOCK_MOE && b.moe.sconv >= 0)) return false;
+    recurrent = recurrent || b.kind == FLYX_BLOCK_GDN;
+  }
+  return std::any_of(drafters.begin(), drafters.end(),
+                     [recurrent](Drafter d) { return drafts_trees_by_default(d, recurrent); });
 }
 
 // Width ladder, driven by drafter traits + target structure (drafter_stop: the checkpoints of its adaptive rounds):
@@ -575,6 +586,9 @@ void Model::finish(int hidden, int vocab) {
   desc_.weights = tables_.weights.data();
   desc_.states = tables_.states.data();
   desc_.blocks = tables_.blocks.data();
+  std::vector<Drafter> kinds;
+  for (const DrafterBlock& d : drafters_) kinds.push_back(d.kind);
+  draft_trees_by_default_ = target_drafts_trees_by_default(tables_.blocks, kinds);
 }
 
 namespace {

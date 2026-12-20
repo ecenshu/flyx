@@ -300,10 +300,11 @@ int first_qsa_sink(const flyx_model_desc& d) {
   return sink == INT32_MAX ? 0 : sink;
 }
 
-// A tree round's trunk (round_trunks): its first drafts, the chain one pass of its drafter's block makes (`chain`,
-// Model::block_drafts; 0: as wide as the tree), at most FLYX_SEQUENTIAL_TRUNK drafts, as the drafter's kernel drafts
-// it (ops/draft/ref.h tree_trunk).  So a block that reaches past the tree (DFlash2's of 16 rows) leaves it branches.
-int tree_trunk(int width, int chain) { return std::min({width, chain > 0 ? chain : width, FLYX_SEQUENTIAL_TRUNK}); }
+// A tree round's longest trunk (round_trunks): the most of its first drafts that can be the chain one pass of its
+// drafter's block makes (`chain`, Model::block_drafts: a sequential drafter's FLYX_SEQUENTIAL_TRUNK, EAGLE-4's static
+// trunk; 0: as wide as the tree).  A calibrated tree's own trunk is as long as its best-first order reaches down its
+// chain (ops/draft/ref.h best_first_tree), the rows its round result starts its drafts with (tree_chain_rows).
+int tree_trunk(int width, int chain) { return std::min(width, chain > 0 ? chain : width); }
 
 std::mutex& builtin_backends_mu() {
   static std::mutex mu;
@@ -675,6 +676,25 @@ void Engine::rebuild_dense_cpu_fits() {
   }
 }
 
+namespace {
+// RoundCosts::reset's `narrower`: a drafter's chain round, its next narrower chain; a tree round, its drafter's widest
+// chain no wider than it (as many rows or fewer, and no tree to draft); -1 for plain decoding and where there is none.
+std::vector<int> narrower_rounds(const plan::Plans& p) {
+  std::vector<int> narrower(p.widths.size(), -1);
+  for (size_t i = 0; i < p.widths.size(); ++i) {
+    const int d = p.drafters[i];
+    if (d < 0) continue;
+    const bool tree = p.drafter_trees[i];
+    for (size_t j = 0; j < p.widths.size(); ++j)
+      if (p.drafters[j] == d && !p.drafter_trees[j] &&
+          (tree ? p.widths[j] <= p.widths[i] : p.widths[j] < p.widths[i]) &&
+          (narrower[i] < 0 || p.widths[j] > p.widths[size_t(narrower[i])]))
+        narrower[i] = int(j);
+  }
+  return narrower;
+}
+}  // namespace
+
 bool Engine::seed_unified_round_costs(const plan::UnifiedPlan& decode_plan, const interfaces::ResourceManifest& manifest,
                                       std::string* err) {
   (void)err;
@@ -685,6 +705,7 @@ bool Engine::seed_unified_round_costs(const plan::UnifiedPlan& decode_plan, cons
   round_tokens_.resize(n_plans);
   round_ms_at_ = 64;
   round_trunks_.assign(n_plans, 0);
+  tree_calibration_.resize(model_->drafters());
   for (size_t i = 0; i < n_plans; ++i) {
     if (plans_.drafter_trees[i])
       round_trunks_[i] = tree_trunk(plans_.widths[i], model_->block_drafts(plans_.drafters[i]));
@@ -762,16 +783,10 @@ bool Engine::seed_unified_round_costs(const plan::UnifiedPlan& decode_plan, cons
   }
 
   costs_chosen_ = plans_.widths.size() > 1 || !plans_.given.empty();
-  std::vector<int> narrower(n_plans, -1), lookup_narrower(lookup_ms_.size(), -1);
-  for (size_t i = 0; i < n_plans; ++i) {
-    const int d = plans_.drafters[i];
-    if (d < 0 || plans_.drafter_trees[i]) continue;
-    for (size_t j = 0; j < n_plans; ++j)
-      if (plans_.drafters[j] == d && !plans_.drafter_trees[j] && plans_.widths[j] < plans_.widths[i] &&
-          (narrower[i] < 0 || plans_.widths[j] > plans_.widths[size_t(narrower[i])]))
-        narrower[i] = int(j);
-  }
-  // Ensure strict monotonic prior along each drafter chain before handing to RoundCosts (online observe() refines).
+  const std::vector<int> narrower = narrower_rounds(plans_);
+  std::vector<int> lookup_narrower(lookup_ms_.size(), -1);
+  // Ensure strict monotonic prior along each drafter chain (a tree above its chain) before handing to RoundCosts
+  // (online observe() refines).
   for (size_t i = 0; i < n_plans; ++i) {
     if (narrower[i] >= 0 && round_ms_[i] <= round_ms_[size_t(narrower[i])]) {
       round_ms_[i] = round_ms_[size_t(narrower[i])] + 0.05;
@@ -801,6 +816,7 @@ bool Engine::time_load_rounds(std::string* err, const spec::CalibrationBindings*
   round_tokens_.resize(plans_.widths.size());
   round_ms_at_ = 0;
   round_trunks_.assign(plans_.widths.size(), 0);
+  tree_calibration_.resize(model_->drafters());
   for (size_t i = 0; i < plans_.widths.size(); ++i)
     if (plans_.drafter_trees[i])
       round_trunks_[i] = tree_trunk(plans_.widths[i], model_->block_drafts(plans_.drafters[i]));
@@ -844,17 +860,11 @@ bool Engine::time_load_rounds(std::string* err, const spec::CalibrationBindings*
   if (std::string lost; device_failed(&lost)) return round_refused(FLYX_ERR_DEVICE, err);
   // The costs the controller chooses by from here: these timings, then what the rounds read teach (RoundCosts),
   // where they choose (one plan and no lookup: nothing timed, nothing to learn).  A drafter's wider chain costs no
-  // less than its next narrower one; so does a lookup round of more drafts (given_widths ascend).
+  // less than its next narrower one, a tree no less than its drafter's widest chain no wider than it; so does a lookup
+  // round of more drafts (given_widths ascend).
   costs_chosen_ = plans_.widths.size() > 1 || !plans_.given.empty();
-  std::vector<int> narrower(plans_.widths.size(), -1), lookup_narrower(lookup_ms_.size(), -1);
-  for (size_t i = 0; i < plans_.widths.size(); ++i) {
-    const int d = plans_.drafters[i];
-    if (d < 0 || plans_.drafter_trees[i]) continue;
-    for (size_t j = 0; j < plans_.widths.size(); ++j)
-      if (plans_.drafters[j] == d && !plans_.drafter_trees[j] && plans_.widths[j] < plans_.widths[i] &&
-          (narrower[i] < 0 || plans_.widths[j] > plans_.widths[size_t(narrower[i])]))
-        narrower[i] = int(j);
-  }
+  const std::vector<int> narrower = narrower_rounds(plans_);
+  std::vector<int> lookup_narrower(lookup_ms_.size(), -1);
   for (size_t k = 1; k < lookup_narrower.size(); ++k) lookup_narrower[k] = int(k - 1);
   round_costs_.reset(round_ms_, &round_ms_per_token_, round_ms_at_, &narrower);
   lookup_costs_.reset(lookup_ms_, nullptr, round_ms_at_, &lookup_narrower);
@@ -1082,31 +1092,42 @@ bool Engine::load(const std::string& path, const EngineOptions& opt, std::string
   cached_decode_pool_fragment_room_ = compute_decode_pool_fragment_room();
   if (const char* note = model_->load_note()) log::info("flyx: %s", note);
   const bool strata = kv_method.kind == interfaces::KvMethodKind::kStrata;
-  opt_.draft_trees = opt_.draft_trees || (!opt_.draft_trees_given && opt_.speculative &&
-                                          model_->draft_trees_by_default() && !strata);
-  kv_config_ = {};
-  auto& tiers = kv_config_;
-  tiers.gpu = opt_.kv_gpu;
-  tiers.ram = opt_.kv_ram;
-  tiers.copy_gpu = opt_.kv_copy_gpu;
-  const bool exact = opt_.draft_trees;
-  if (!exact && kv_method.kind != interfaces::KvMethodKind::kExact) {
-    tiers.method = strata ? FLYX_KV_STRATA : FLYX_KV_AUTO;
-    tiers.method_arg = kv_method.bits;
-    if (!strata) {
-      const int start = kv_option_value(interfaces::backend_opt_get_switch(clean_backend_opts), -1);
-      if (start >= 0) tiers.strata_from = start == 0 ? FLYX_STRATA_AT_ZERO : start;
+  // By default only where the controller chooses the width: a pinned one (--width N) drafts the drafter's chain of N
+  // unless trees are asked for (its tree of N, plans.h build), so no tree round would need the exact K/V below.  Trees
+  // on by default stay only where the device holds every weight beside them (load_unified: plan::keeps_draft_trees).
+  const bool trees_asked = opt_.draft_trees;
+  opt_.draft_trees = trees_asked || (!opt_.draft_trees_given && opt_.speculative && opt_.width < 0 &&
+                                     model_->draft_trees_by_default() && !strata);
+  trees_by_default_ = opt_.draft_trees && !trees_asked;
+  trees_leave_weights_off_ = false;
+  // The K/V caches' method follows the trees (a tree round reads its context exactly): set again where the load
+  // leaves its default trees out.
+  const auto configure_kv = [&] {
+    kv_config_ = {};
+    auto& tiers = kv_config_;
+    tiers.gpu = opt_.kv_gpu;
+    tiers.ram = opt_.kv_ram;
+    tiers.copy_gpu = opt_.kv_copy_gpu;
+    const bool exact = opt_.draft_trees;
+    if (!exact && kv_method.kind != interfaces::KvMethodKind::kExact) {
+      tiers.method = strata ? FLYX_KV_STRATA : FLYX_KV_AUTO;
+      tiers.method_arg = kv_method.bits;
+      if (!strata) {
+        const int start = kv_option_value(interfaces::backend_opt_get_switch(clean_backend_opts), -1);
+        if (start >= 0) tiers.strata_from = start == 0 ? FLYX_STRATA_AT_ZERO : start;
+      }
+      auto option = [&](const char* key, int fallback) {
+        return kv_option_value(interfaces::backend_opt_get(clean_backend_opts, key), fallback);
+      };
+      const int bits = kv_method.bits;
+      kv_config_.take_indexer(interfaces::KvIndexerSpec::pair_indexer(
+          "strata-" + std::to_string(bits) + "bit", bits,
+          option("strata_denom", kv_storage::strata_default_denom(bits)),
+          option("strata_least", kv_storage::kStrataLeast), option("strata_most", kv_storage::kStrataMost),
+          option("strata_recent", 0)));
     }
-    auto option = [&](const char* key, int fallback) {
-      return kv_option_value(interfaces::backend_opt_get(clean_backend_opts, key), fallback);
-    };
-    const int bits = kv_method.bits;
-    kv_config_.take_indexer(interfaces::KvIndexerSpec::pair_indexer(
-        "strata-" + std::to_string(bits) + "bit", bits,
-        option("strata_denom", kv_storage::strata_default_denom(bits)),
-        option("strata_least", kv_storage::kStrataLeast), option("strata_most", kv_storage::kStrataMost),
-        option("strata_recent", 0)));
-  }
+  };
+  configure_kv();
   if (opt_.vision && !opt_.mmproj_file.empty() && !model_->vision())
     return *err = "--mmproj " + opt_.mmproj_file + ": file is not a supported vision projector (mmproj)", false;
   if (const std::string modes = activations_summary(model_->desc()); !modes.empty())
@@ -1128,8 +1149,21 @@ bool Engine::load(const std::string& path, const EngineOptions& opt, std::string
   std::future<void> vocab;
   if (opt_.prepare_reply_vocab && chat_.writes_reply_grammars())
     vocab = std::async([this] { grammar(); });
-  const bool loaded = load_unified(clean_backend_opts, to_abi_vision_device(vdev),
-                                   to_abi_vision_quant(vquant), to_abi_draft_weights(cur_dw), ahead.started(), err);
+  const EngineOptions opened_with = opt_;  // what load_unified starts from (it settles the context, K/V precision ...)
+  bool loaded = load_unified(clean_backend_opts, to_abi_vision_device(vdev), to_abi_vision_quant(vquant),
+                             to_abi_draft_weights(cur_dw), ahead.started(), err);
+  if (!loaded && trees_leave_weights_off_) {
+    // The decode layout solved with the default trees left a weight off the device (load_unified stopped there, before
+    // reading any): the same load again with chains alone, whose K/V method no tree round constrains.
+    opt_ = opened_with;
+    opt_.draft_trees = false;
+    trees_by_default_ = trees_leave_weights_off_ = false;
+    load_kv_geometry_.clear();
+    configure_kv();
+    if (err) err->clear();
+    loaded = load_unified(clean_backend_opts, to_abi_vision_device(vdev), to_abi_vision_quant(vquant),
+                          to_abi_draft_weights(cur_dw), ahead.started(), err);
+  }
   if (vocab.valid()) {
     try {
       vocab.get();
@@ -2210,7 +2244,8 @@ bool Engine::load_unified(const std::string& clean_backend_opts, int vdev_abi, i
                      (why.empty() ? std::string() : " (" + why + ")") +
                      ". Use --backend cpu_ref for reference execution.");
   }
-  open_oo.round_rows = plan::expected_round_rows(*model_, opt_.speculative, opt_.width, opt_.adaptive);
+  open_oo.round_rows =
+      plan::expected_round_rows(*model_, opt_.speculative, opt_.width, opt_.adaptive, opt_.draft_trees);
   int opened = api_->open(&model_->desc(), &open_oo, &bm_);
   // A plain refusal (-1: not device or host memory, nor a failed device) of the preferred FP8 caches: the same open
   // with binary16 ones.  The two differ in kv_fp8 alone, so where the second opens the K/V precision is what the
@@ -2832,6 +2867,25 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
       decode_layout_published_ = !pre_decode_plan.layers.empty();
       pre_decode_plan.update_pinned_reads(session_pinned_keys_);
       for (uint64_t k : pre_decode_plan.off_gpu_keys) decode_off_gpu_keys_.insert(k);
+    }
+    // Draft trees on by default stay only where the device holds every weight beside them: here, before a weight is
+    // read, the decode layout solved with their rounds' graphs and rows in the budgets says whether it does.  Where it
+    // does not, Engine::load opens the model again with chains.
+    if (pre_decode_plan.ok && trees_by_default_ && !plan::keeps_draft_trees(false, &pre_decode_plan)) {
+      int dense_gpu = 0, layers = 0;
+      long long experts_gpu = 0, experts = 0;
+      for (size_t li = 1; li + 1 < pre_decode_plan.layers.size(); ++li, ++layers) {
+        dense_gpu += pre_decode_plan.layers[li].dense_on_device;
+        experts_gpu += pre_decode_plan.layers[li].resident_experts;
+        experts += pre_decode_plan.layers[li].total_experts;
+      }
+      log::info("flyx: draft trees left out: beside them the device holds part of the weights (dense layers %d/%d, "
+                "experts %lld/%lld on the GPU), so the model runs chains (--draft-trees keeps trees)",
+                dense_gpu, layers, experts_gpu, experts);
+      trees_leave_weights_off_ = true;
+      resource_plan_error_ = "draft trees on by default leave weights off the device";
+      if (err) *err = resource_plan_error_;
+      return false;
     }
   }
 
