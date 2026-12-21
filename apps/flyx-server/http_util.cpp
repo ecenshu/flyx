@@ -962,7 +962,7 @@ bool authorized(const Server& s, const httplib::Request& req) {
   if (auth.size() > 7 && ascii_iequals_prefix(auth, "Bearer ") &&
       same_key(std::string_view(auth).substr(7), s.cfg.api_key)) return true;
   // Basic auth with empty username and the api key as password.
-  if (auth.size() > 6 && iequals(std::string_view(auth).substr(0, 6), "Basic ")) {
+  if (auth.size() > 6 && ascii_iequals(std::string_view(auth).substr(0, 6), "Basic ")) {
     std::string decoded;
     if (base64_decode(std::string_view(auth).substr(6), &decoded)) {
       const auto colon = decoded.find(':');
